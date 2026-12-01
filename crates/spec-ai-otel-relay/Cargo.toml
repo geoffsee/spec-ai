@@ -1,0 +1,29 @@
+[package]
+name = "spec-ai-otel-relay"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+description = "Sidecar that fans OTLP telemetry from spec-ai out to subscribers over ZeroMQ"
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "spec-ai-otel-relay"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+serde = { workspace = true }
+spec-ai-sidecar = { workspace = true, features = ["zmq"] }
+
+[dev-dependencies]
+spec-ai-otel = { workspace = true, features = ["zmq"] }
+serde_json = { workspace = true }
+prost = "0.14"
+opentelemetry = { version = "0.33", features = ["trace", "metrics", "logs"] }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "logs"] }
+
+[lints]
+workspace = true

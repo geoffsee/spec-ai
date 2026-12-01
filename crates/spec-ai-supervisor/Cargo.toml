@@ -1,0 +1,32 @@
+[package]
+name = "spec-ai-supervisor"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+description = "Governed local job supervision for spec-ai: job contracts, lifecycle state machine, dependency networks, reliable IPC, and a session-bound process guardian"
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "spec-ai-guardian"
+path = "src/bin/spec-ai-guardian.rs"
+
+[dependencies]
+async-trait = { workspace = true }
+blake3 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "io-util", "process"] }
+tracing = { workspace = true }
+uuid = { workspace = true }
+walkdir = { workspace = true }
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

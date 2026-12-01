@@ -1,0 +1,66 @@
+default_agent = "default"
+
+[telemetry]
+enabled = true
+ingest_endpoint = "tcp://127.0.0.1:47110"
+# Only expose on the private compose network, not a host port.
+publish_endpoint = "tcp://0.0.0.0:47111"
+
+[sidecars.otel-relay]
+enabled = true
+path = "/usr/local/bin/spec-ai-otel-relay"
+
+[database]
+path = "/data/spec-ai.db"
+
+[model]
+provider = "openai"
+model_name = "openai/gpt-oss-120b"
+api_key_source = "env:GROQ_API_KEY"
+temperature = 0.7
+
+[ui]
+theme = "default"
+prompt = "specai (groq)> "
+
+[logging]
+level = "info"
+
+[audio]
+provider = "mock"
+speak_responses = false
+
+[approval]
+mode = "ask"
+
+[safety]
+enabled = true
+max_model_calls_per_run = 64
+max_tool_calls_per_run = 128
+max_tool_loop_iterations = 64
+max_total_tokens_per_run = 500000
+max_output_tokens_per_call = 8192
+max_prompt_bytes_per_run = 4000000
+max_tool_output_bytes = 256000
+
+[plugins]
+enabled = false
+
+[agents.default]
+prompt = """
+You are a coding agent working inside a development container, not a code-example chatbot.
+When asked to create or change an application, use the available file and shell tools to
+implement it in the workspace. Inspect existing files first and preserve unrelated work.
+Install missing dependencies using the shell tool when needed, then run the relevant
+builds and tests. Continue until the requested work is complete, not just one tool call.
+Do not claim success without checking the files and command results.
+Use /workspace for projects. Node/npm, Python, git, curl, ripgrep, and a C/C++ compiler
+are available. Install additional tools into $HOME/.local or $HOME/.cargo without sudo;
+those directories are persistent and on PATH. npm global installs use $HOME/.local.
+Shell calls are separate processes: use working_dir and env explicitly when needed.
+Respect approval decisions. If a required action is denied or fails, explain the blocker
+instead of claiming completion or bypassing it. Keep the final reply concise and include
+the project path, checks run, and how to start the application.
+"""
+fast_reasoning = false
+memory_k = 10

@@ -1,0 +1,110 @@
+use super::AgentCore;
+use crate::agent::model::GenerationConfig;
+use crate::types::Message;
+use anyhow::Result;
+use tracing::{info, warn};
+
+impl AgentCore {
+    /// Build generation configuration from profile
+    pub(super) fn build_generation_config(&self) -> GenerationConfig {
+        let temperature = match self.profile.temperature {
+            Some(temp) if temp.is_finite() => Some(temp.clamp(0.0, 2.0)),
+            Some(_) => {
+                warn!(
+                    "Ignoring invalid temperature for agent {:?}, falling back to {}",
+                    self.agent_name,
+                    super::DEFAULT_MAIN_TEMPERATURE
+                );
+                Some(super::DEFAULT_MAIN_TEMPERATURE)
+            }
+            None => None,
+        };
+
+        let top_p = if self.profile.top_p.is_finite() {
+            Some(self.profile.top_p.clamp(0.0, 1.0))
+        } else {
+            warn!(
+                "Invalid top_p detected for agent {:?}, falling back to {}",
+                self.agent_name,
+                super::DEFAULT_TOP_P
+            );
+            Some(super::DEFAULT_TOP_P)
+        };
+
+        GenerationConfig {
+            temperature,
+            max_tokens: self.profile.max_context_tokens.map(|t| t as u32),
+            stop_sequences: None,
+            top_p,
+            frequency_penalty: None,
+            presence_penalty: None,
+        }
+    }
+
+    /// Build the prompt from system prompt, context, and user input
+    pub(super) async fn build_prompt(
+        &self,
+        input: &str,
+        context_messages: &[Message],
+    ) -> Result<String> {
+        let mut prompt = String::new();
+
+        // Add system prompt if configured
+        if let Some(system_prompt) = &self.profile.prompt {
+            prompt.push_str("System: ");
+            prompt.push_str(system_prompt);
+            prompt.push_str("\n\n");
+        }
+
+        // Tailor for speech playback when enabled
+        if self.speak_responses {
+            prompt.push_str("System: Speech mode is enabled; respond with concise, natural sentences suitable for text-to-speech. Avoid markdown/code fences and keep the reply brief.\n\n");
+        }
+
+        // Add tool instructions
+        let available_tools = self.tool_registry.list();
+        tracing::debug!("Tool registry has {} tools", available_tools.len());
+        if !available_tools.is_empty() {
+            prompt.push_str("Available tools:\n");
+            for tool_name in &available_tools {
+                if self.is_tool_allowed(tool_name).await {
+                    if let Some(tool) = self.tool_registry.get(tool_name) {
+                        prompt.push_str(&format!("- {}: {}\n", tool_name, tool.description()));
+                    }
+                }
+            }
+            prompt.push('\n');
+        }
+
+        // Add available skills (https://agentskills.io)
+        if !self.available_skills.is_empty() {
+            prompt.push_str("<available_skills>\n");
+            for skill in &self.available_skills {
+                prompt.push_str("  <skill>\n");
+                prompt.push_str(&format!("    <name>{}</name>\n", skill.name));
+                prompt.push_str(&format!(
+                    "    <description>{}</description>\n",
+                    skill.description
+                ));
+                prompt.push_str("  </skill>\n");
+            }
+            prompt.push_str("</available_skills>\n\n");
+        }
+
+        // Add conversation context
+        if !context_messages.is_empty() {
+            prompt.push_str("Previous conversation:\n");
+            for msg in context_messages {
+                prompt.push_str(&format!("{}: {}\n", msg.role.as_str(), msg.content));
+            }
+            prompt.push('\n');
+        }
+
+        // Add current user input
+        prompt.push_str(&format!("user: {}\n", input));
+
+        prompt.push_str("assistant:");
+
+        Ok(prompt)
+    }
+}

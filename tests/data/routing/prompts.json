@@ -1,0 +1,1502 @@
+[
+  {
+    "id": "M146",
+    "prompt": "Extract the named entity from a sentence, then implement a multilingual disambiguation service.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F137",
+    "prompt": "Remove the hyphen from well-known.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M145",
+    "prompt": "Classify a robin and construct a phylogenetic comparison with uncertain fossil evidence.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F005",
+    "prompt": "Translate cat into French.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M083",
+    "prompt": "Debug a race between logout and token refresh in a mobile app.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M038",
+    "prompt": "Solve an optimization problem with two competing objectives and justify tradeoffs.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M097",
+    "prompt": "Which tool should coordinate confidential data transfers across jurisdictions?",
+    "label": "main_needed"
+  },
+  {
+    "id": "F068",
+    "prompt": "What is a graph vertex commonly called?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F015",
+    "prompt": "What color results from mixing blue and yellow paint?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F082",
+    "prompt": "List the first three months of the year.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M150",
+    "prompt": "What is a graph node, and prove a bound on the chromatic number of planar graphs?",
+    "label": "main_needed"
+  },
+  {
+    "id": "M060",
+    "prompt": "Is that fair?",
+    "label": "main_needed"
+  },
+  {
+    "id": "M025",
+    "prompt": "Derive the Black-Scholes equation.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M139",
+    "prompt": "Estimate confidence for a model trained on biased historical hiring data.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F058",
+    "prompt": "Add 0.5 and 0.25.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F092",
+    "prompt": "Convert red and blue into two bullet points.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M056",
+    "prompt": "I need advice about my contract.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M016",
+    "prompt": "Write a Rust implementation of a bounded concurrent queue.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F094",
+    "prompt": "Strip the period from 'Done.'.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F018",
+    "prompt": "Express 50 percent as a decimal.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F136",
+    "prompt": "Return small in title case.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F024",
+    "prompt": "What is the square of 5?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M148",
+    "prompt": "Calculate 7 plus 8, then derive an algorithm for arithmetic on arbitrarily large signed integers.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M096",
+    "prompt": "Construct a counterexample to an intuitively plausible claim about infinite sets.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F026",
+    "prompt": "Return hello world in uppercase.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F001",
+    "prompt": "Hello there!",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M069",
+    "prompt": "Assess the confidence of a classifier under domain shift.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F072",
+    "prompt": "Categorize oak as a tree or a flower.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M054",
+    "prompt": "Write a TypeScript API client with retries, cancellation, and typed errors.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F040",
+    "prompt": "Give the opposite of certainty.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M039",
+    "prompt": "Design a privacy-preserving analytics pipeline for sensitive medical records.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M055",
+    "prompt": "Plan a phased launch for a product whose regulatory approval is uncertain.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M098",
+    "prompt": "Extract the graph of contractual obligations and identify contradictory relationships.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F112",
+    "prompt": "Convert 3 hours to seconds.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F036",
+    "prompt": "Which tool should I use to weigh a parcel?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F057",
+    "prompt": "Express one quarter as a percentage.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F063",
+    "prompt": "Reverse the word drawer.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M068",
+    "prompt": "Extract dates from noisy scans and infer missing chronology with uncertainty.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F099",
+    "prompt": "Define a social graph.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F103",
+    "prompt": "Give the IATA code for London Heathrow.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F025",
+    "prompt": "Calculate 10 percent of 200.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M061",
+    "prompt": "Prove that every finite integral domain is a field.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F070",
+    "prompt": "Which named entity is a country: Canada or Alice?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F073",
+    "prompt": "Which tool should tighten a screw?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M105",
+    "prompt": "Debug a build that succeeds locally but fails under reproducible containers.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F126",
+    "prompt": "What is a graph node?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M149",
+    "prompt": "Summarize a sentence and formulate a study measuring whether compression destroys legal meaning.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M128",
+    "prompt": "Write a mystery outline where three clues have innocent alternative explanations.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F065",
+    "prompt": "Wrap ready in parentheses.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F043",
+    "prompt": "Classify excellent as positive or negative sentiment.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F124",
+    "prompt": "Extract the city from 'The meeting is in Quito'.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M040",
+    "prompt": "Plan a school timetable with teacher, room, and subject constraints.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F110",
+    "prompt": "Translate water into Italian.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M046",
+    "prompt": "Derive a recurrence for counting balanced parentheses and solve it.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M099",
+    "prompt": "Classify an ambiguous medical case and explain what information is missing.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M066",
+    "prompt": "A tank fills from two pipes and leaks from a third; compute changing fill times.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F125",
+    "prompt": "Give a definition of a database entity.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M108",
+    "prompt": "Create a contingency plan for an outdoor wedding with weather and transport risks.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F067",
+    "prompt": "Explain the meaning of bonjour.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M067",
+    "prompt": "Explain a graph algorithm for detecting fraud rings while minimizing false positives.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M011",
+    "prompt": "Extract named entities from conflicting legal testimony and reconcile aliases.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F150",
+    "prompt": "Return only the uppercase version of 'morning'. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M052",
+    "prompt": "Classify a malicious prompt hidden in retrieved documentation and propose defenses.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F095",
+    "prompt": "Join sun and rise without a space.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M041",
+    "prompt": "Debug this expression evaluator: multiplication behaves like addition after nesting.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F021",
+    "prompt": "Multiply 12 by 3.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F147",
+    "prompt": "Return only the uppercase version of 'window'. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M084",
+    "prompt": "Write a business plan for a repair cafe including unit economics and risks.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M100",
+    "prompt": "Estimate confidence in a forecast with regime changes and rare events.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F122",
+    "prompt": "Classify a triangle as a polygon or a circle.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F098",
+    "prompt": "Which tool measures length?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F011",
+    "prompt": "Define photosynthesis in one sentence.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F022",
+    "prompt": "Subtract 16 from 100.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F050",
+    "prompt": "Name the currency of Japan.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M062",
+    "prompt": "Debug borrow-checker failures in a self-referential Rust structure.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M147",
+    "prompt": "Which tool measures temperature, and how would you design a fault-tolerant hospital monitoring system?",
+    "label": "main_needed"
+  },
+  {
+    "id": "F045",
+    "prompt": "What does DNS stand for?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F075",
+    "prompt": "Give a plain definition of confidence interval in one sentence.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M073",
+    "prompt": "Plan a garden with seasonal succession, shade, soil variation, and watering constraints.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M032",
+    "prompt": "Which tool should investigate a memory leak in a mixed Rust and C service?",
+    "label": "main_needed"
+  },
+  {
+    "id": "M115",
+    "prompt": "Write a parser.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F055",
+    "prompt": "Write the Roman numeral for ten.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F138",
+    "prompt": "Categorize a rose as flower or mineral.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M019",
+    "prompt": "Debug intermittent duplicate charges in an event-driven billing system.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F044",
+    "prompt": "Which tool cuts paper?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F102",
+    "prompt": "Identify the named entity in 'Nile is a river'.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M077",
+    "prompt": "Explain how musical modulation changes narrative tension across a symphony.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F069",
+    "prompt": "Extract the email address from 'Contact ana@example.org today'.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M076",
+    "prompt": "Write a dialogue where both speakers hide different secrets.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F023",
+    "prompt": "Divide 81 by 9.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F107",
+    "prompt": "What is the capital of Portugal?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F143",
+    "prompt": "Return only the uppercase version of 'paper'. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F090",
+    "prompt": "Half of 18 is what?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M111",
+    "prompt": "How much risk?",
+    "label": "main_needed"
+  },
+  {
+    "id": "F076",
+    "prompt": "What is 6 times 7?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M104",
+    "prompt": "Design a distributed lease protocol and prove its safety properties.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M101",
+    "prompt": "Write a long-form article comparing three approaches to climate adaptation.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M122",
+    "prompt": "Design a deployment strategy for a stateful service with irreversible migrations.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M080",
+    "prompt": "Create a graph-based model for supply chain risk under cascading failures.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F085",
+    "prompt": "What is the symbol for sodium?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M093",
+    "prompt": "Debug an allocator crash caused by crossing an FFI boundary.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M004",
+    "prompt": "Write a novel opening.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F091",
+    "prompt": "Return hello as a JSON string.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M021",
+    "prompt": "Is it safe?",
+    "label": "main_needed"
+  },
+  {
+    "id": "F054",
+    "prompt": "Translate thank you to German.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F010",
+    "prompt": "What is the chemical symbol for gold?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M125",
+    "prompt": "Debug a subtle off-by-one error in a Unicode text editor.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F088",
+    "prompt": "Calculate 15 minus 9.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F009",
+    "prompt": "How many days are in a leap year?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M059",
+    "prompt": "Optimize this.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F019",
+    "prompt": "Convert 90 minutes to hours.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F116",
+    "prompt": "Find 20 percent of 50.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F108",
+    "prompt": "Define an isotope in a sentence.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F078",
+    "prompt": "Name the ocean east of Africa.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F135",
+    "prompt": "What is 100 divided by 4?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F066",
+    "prompt": "Summarize 'The shop is closed today' in three words.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F064",
+    "prompt": "Count the letters in apple.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F084",
+    "prompt": "Name the organ that pumps blood.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M030",
+    "prompt": "Create a twelve-week strength training plan around recurring knee pain.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F118",
+    "prompt": "Replace dog with cat in 'the dog sleeps'.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M034",
+    "prompt": "Extract requirements from this vague request: make our checkout better.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M007",
+    "prompt": "Write Python code to parse recursive arithmetic expressions.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M140",
+    "prompt": "Plan a community workshop that reconciles conflicting priorities and measures outcomes.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M089",
+    "prompt": "Is this legal?",
+    "label": "main_needed"
+  },
+  {
+    "id": "M133",
+    "prompt": "Write a plan for recovering trust after an organizational data breach.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F115",
+    "prompt": "Add 23 and 19.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M109",
+    "prompt": "Analyze ethical tradeoffs in automated hiring and propose an audit process.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M102",
+    "prompt": "Calculate the optimal mix of crops under land, labor, and water limits.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F104",
+    "prompt": "What does USB stand for?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M136",
+    "prompt": "Extract a timeline from inconsistent witness accounts and identify unsupported inferences.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M121",
+    "prompt": "Write an implementation of Dijkstra's algorithm that handles stale heap entries.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F114",
+    "prompt": "What is 9 squared?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M045",
+    "prompt": "Write a sonnet about a lighthouse with an unexpected turn.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M135",
+    "prompt": "Build a schema for a multilingual knowledge graph with disputed facts.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F144",
+    "prompt": "Return only the uppercase version of 'river'. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F046",
+    "prompt": "Name Earth's natural satellite.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M078",
+    "prompt": "Analyze the connection between democratic institutions and economic growth.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M143",
+    "prompt": "Say hello and write a complete diplomatic speech balancing three conflicting national interests.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F032",
+    "prompt": "Which entity is a city in 'Jon works in Oslo'?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F033",
+    "prompt": "Classify a robin as bird or mammal.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F113",
+    "prompt": "Convert 500 cents to dollars.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F029",
+    "prompt": "Remove spaces from 'a b c'.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M058",
+    "prompt": "What caused it?",
+    "label": "main_needed"
+  },
+  {
+    "id": "F129",
+    "prompt": "What does PDF stand for?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M119",
+    "prompt": "Categorize legal precedents by their relevance to a novel fact pattern.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M118",
+    "prompt": "Which tool should debug sporadic packet loss behind a load balancer?",
+    "label": "main_needed"
+  },
+  {
+    "id": "F038",
+    "prompt": "What is a connection in a network?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M029",
+    "prompt": "How can I optimize this SQL join without changing its result?",
+    "label": "main_needed"
+  },
+  {
+    "id": "F089",
+    "prompt": "Double 46.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F081",
+    "prompt": "Who discovered penicillin?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F139",
+    "prompt": "Which tool should open a bottle of wine?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F007",
+    "prompt": "Name the largest planet.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F119",
+    "prompt": "Return the first word in 'bright blue sky'.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M042",
+    "prompt": "Write tests for a filesystem synchronizer under crashes and partial writes.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M022",
+    "prompt": "What should I choose?",
+    "label": "main_needed"
+  },
+  {
+    "id": "M132",
+    "prompt": "Design a strategy game economy that avoids runaway positive feedback.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F039",
+    "prompt": "Name the relationship between a parent and child.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F093",
+    "prompt": "Sort 8, 2, 5 ascending.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M065",
+    "prompt": "Calculate expected returns for a portfolio with correlated assets and transaction costs.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M048",
+    "prompt": "Two workers finish a job at different rates and take breaks; model their completion time.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F097",
+    "prompt": "Categorize a whale as a mammal or a fish.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M005",
+    "prompt": "Plan a migration with zero downtime.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M086",
+    "prompt": "Explain?",
+    "label": "main_needed"
+  },
+  {
+    "id": "F148",
+    "prompt": "Return only the uppercase version of 'silver'. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M047",
+    "prompt": "A farmer has chickens and rabbits totaling 35 heads and 94 legs; find each count.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M095",
+    "prompt": "Explain the difference between statistical significance and clinical relevance using a worked study.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M130",
+    "prompt": "Compare storage engines for mixed transactional and analytical workloads.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F071",
+    "prompt": "Classify 14 as even or odd.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F017",
+    "prompt": "How many grams are in one kilogram?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F077",
+    "prompt": "What is the capital of Kenya?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F020",
+    "prompt": "What is 7 plus 8?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F028",
+    "prompt": "Alphabetize pear, apple, banana.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F101",
+    "prompt": "Explain what an integer is without examples.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M106",
+    "prompt": "Write an accessibility plan for a museum with multilingual exhibits.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M017",
+    "prompt": "Explain the connection between compactness and completeness in first-order logic.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F130",
+    "prompt": "What is the capital of Iceland?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M044",
+    "prompt": "Create an incident response plan for ransomware affecting backups.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F083",
+    "prompt": "How many hours are in a day?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M013",
+    "prompt": "Summarize the causes of the financial crisis and evaluate competing explanations.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M088",
+    "prompt": "What now?",
+    "label": "main_needed"
+  },
+  {
+    "id": "M035",
+    "prompt": "Assess confidence in a causal claim with selection bias and unmeasured confounding.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F052",
+    "prompt": "Give a synonym for happy.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M117",
+    "prompt": "Extract a reusable domain model from overlapping accounting and logistics workflows.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F012",
+    "prompt": "Explain what a noun is.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M036",
+    "prompt": "Write a persuasive grant proposal for an urban wetland restoration project.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F016",
+    "prompt": "Convert 2 meters to centimeters.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M009",
+    "prompt": "Which tool should orchestrate a distributed deployment with rollback and audit trails?",
+    "label": "main_needed"
+  },
+  {
+    "id": "M002",
+    "prompt": "Debug a Rust deadlock.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M051",
+    "prompt": "Which tool should validate a safety-critical embedded update before release?",
+    "label": "main_needed"
+  },
+  {
+    "id": "M094",
+    "prompt": "Plan a staged database backfill with concurrent writes and verification.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M138",
+    "prompt": "Classify the failure modes of a spacecraft attitude controller and propose mitigations.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F003",
+    "prompt": "Thanks for your help.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F030",
+    "prompt": "Put Monday, Tuesday, Wednesday in a comma-separated list.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M090",
+    "prompt": "Which is best?",
+    "label": "main_needed"
+  },
+  {
+    "id": "M107",
+    "prompt": "Explain how to reconcile incompatible goals among stakeholders in a housing project.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M110",
+    "prompt": "Summarize a complex argument about consciousness and challenge its assumptions.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M120",
+    "prompt": "Compute a confidence interval for a clustered randomized trial with unequal cluster sizes.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F053",
+    "prompt": "What is the antonym of tall?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F140",
+    "prompt": "Extract the year from 'Published in 1998'.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M070",
+    "prompt": "Which tool should automate a reproducible database recovery drill?",
+    "label": "main_needed"
+  },
+  {
+    "id": "F121",
+    "prompt": "Write yes three times separated by slashes.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M043",
+    "prompt": "Compare monolith and microservice architectures for a five-person team.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M085",
+    "prompt": "Develop a curriculum to teach probability to children with different learning needs.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F145",
+    "prompt": "Return only the uppercase version of 'apple'. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M008",
+    "prompt": "Design a graph database for temporal relationships and justify indexes.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M050",
+    "prompt": "Analyze relationships among inflation, unemployment, and interest rates across recessions.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M075",
+    "prompt": "Construct a proof that the square root of two is irrational.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F047",
+    "prompt": "How many sides does a hexagon have?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M037",
+    "prompt": "Explain how to diagnose an async task that stalls only under load.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F111",
+    "prompt": "Give the past tense of go.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F141",
+    "prompt": "Return only the uppercase version of 'blue'. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F004",
+    "prompt": "Say goodbye in Spanish.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M087",
+    "prompt": "Can you improve it?",
+    "label": "main_needed"
+  },
+  {
+    "id": "F120",
+    "prompt": "Count these items: kiwi, plum, peach.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M057",
+    "prompt": "Should I sell?",
+    "label": "main_needed"
+  },
+  {
+    "id": "F127",
+    "prompt": "Name the connection between two graph vertices.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F134",
+    "prompt": "Convert one liter to milliliters.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M144",
+    "prompt": "Define photosynthesis and design a controlled experiment separating light and temperature effects.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F074",
+    "prompt": "What connection port is used for wired Ethernet?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F062",
+    "prompt": "Replace commas with semicolons: red,green,blue.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M074",
+    "prompt": "Debug a CSS layout that overflows only in right-to-left languages.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M113",
+    "prompt": "Which route is optimal?",
+    "label": "main_needed"
+  },
+  {
+    "id": "F056",
+    "prompt": "Convert 5 kilometers to meters.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M063",
+    "prompt": "Design an offline-first note app with conflict resolution.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F106",
+    "prompt": "Which planet is closest to the Sun?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F061",
+    "prompt": "Format 2025-01-09 as January 9, 2025.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F013",
+    "prompt": "What does CPU stand for?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F146",
+    "prompt": "Return only the uppercase version of 'gentle'. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M012",
+    "prompt": "Give confidence bounds for a hierarchical Bayesian model with missing data.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F142",
+    "prompt": "Return only the uppercase version of 'quiet'. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M091",
+    "prompt": "Design a message broker with strict ordering and retry guarantees.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F149",
+    "prompt": "Return only the uppercase version of 'garden'. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation. The following explanatory background is irrelevant to the requested single transformation.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F041",
+    "prompt": "What does confidence mean in ordinary English?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M141",
+    "prompt": "Explain what a noun is, then design a grammar curriculum and justify accommodations for dyslexia.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M064",
+    "prompt": "Write a detailed biography contrasting two historians' interpretations.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M028",
+    "prompt": "Design an election protocol resilient to partitions.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M112",
+    "prompt": "Can they do that?",
+    "label": "main_needed"
+  },
+  {
+    "id": "M026",
+    "prompt": "Prove P equals NP.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F123",
+    "prompt": "Which tool should measure electrical voltage?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M024",
+    "prompt": "Explain quantum error correction rigorously.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M092",
+    "prompt": "Write a Rust procedural macro for validating configuration structs.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M116",
+    "prompt": "Design a graph neural network experiment with ablations and leakage checks.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F080",
+    "prompt": "What does HTML expand to?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M127",
+    "prompt": "Design a scheduling algorithm for priorities that change during execution.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F034",
+    "prompt": "Categorize a carrot as fruit or vegetable.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F060",
+    "prompt": "How many inches are in a foot?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F006",
+    "prompt": "What is the capital of Peru?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M031",
+    "prompt": "Categorize customer complaints, infer root causes, and propose measurable interventions.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F128",
+    "prompt": "Say hello politely in Japanese.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M142",
+    "prompt": "Convert meters to feet and develop a numerical error analysis for a surveying workflow.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M006",
+    "prompt": "Explain why this proof fails: all continuous functions are differentiable.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F109",
+    "prompt": "How many legs does a spider have?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F059",
+    "prompt": "What is 2 to the third power?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F132",
+    "prompt": "How many minutes are in an hour?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M114",
+    "prompt": "Explain a paradox.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F105",
+    "prompt": "Name the author of Pride and Prejudice.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M010",
+    "prompt": "Classify disputed historical evidence and defend your methodology.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F035",
+    "prompt": "Which tool measures temperature?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M018",
+    "prompt": "Design a cache invalidation strategy for a multi-region service.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M014",
+    "prompt": "A train leaves at 6 and another at 7; derive where they meet given variable speeds.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F014",
+    "prompt": "Give the boiling point of water in Celsius.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M129",
+    "prompt": "Analyze relationships between exchange rates and trade balances under capital controls.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M072",
+    "prompt": "Design an API versioning policy for incompatible schema changes.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F087",
+    "prompt": "Turn 3/5 into a decimal.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F002",
+    "prompt": "Good morning, assistant.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M123",
+    "prompt": "Explain how to prove termination of a recursive tree transformation.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F100",
+    "prompt": "What are family relationships?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M081",
+    "prompt": "A boat travels upstream and downstream with varying current; solve its journey time.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F079",
+    "prompt": "Define evaporation briefly.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M001",
+    "prompt": "Prove the infinitude of primes.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M053",
+    "prompt": "Explain how to migrate a legacy authorization model without privilege escalation.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M124",
+    "prompt": "Plan a semester project combining robotics, ethics, and environmental monitoring.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M020",
+    "prompt": "Write a balanced essay about the ethics of genetic engineering.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M033",
+    "prompt": "Construct a graph coloring algorithm and analyze its worst-case complexity.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M137",
+    "prompt": "Which tool should audit a dependency chain for tampered artifacts?",
+    "label": "main_needed"
+  },
+  {
+    "id": "M131",
+    "prompt": "Prove or refute the convergence of a sequence defined by alternating nonlinear updates.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M003",
+    "prompt": "Design a secure payment system.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F031",
+    "prompt": "Extract the named person from 'Maya visited Rome'.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M126",
+    "prompt": "A cyclist changes speed halfway and stops twice; calculate the arrival time and compare routes.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M015",
+    "prompt": "Plan a family trip with dietary restrictions, accessibility needs, and a strict budget.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F027",
+    "prompt": "Make this lowercase: GOOD NEWS.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F131",
+    "prompt": "Give the atomic number of carbon.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F086",
+    "prompt": "Convert 2500 milliliters to liters.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F049",
+    "prompt": "Who painted the Mona Lisa?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F051",
+    "prompt": "What is the plural of mouse?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M027",
+    "prompt": "Write a compiler.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M082",
+    "prompt": "Design a compiler optimization that preserves exception behavior.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F008",
+    "prompt": "Who wrote Hamlet?",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F037",
+    "prompt": "Define a graph edge.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F042",
+    "prompt": "Extract the number from 'Order 47 is ready'.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "F133",
+    "prompt": "Explain transparent in five words.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M023",
+    "prompt": "Fix this.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M071",
+    "prompt": "Write a shell script that safely rotates backups without losing the last good copy.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F096",
+    "prompt": "Extract all numbers from 'A12 B34'.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M134",
+    "prompt": "Explain how to test a payment workflow when a timeout hides whether a charge succeeded.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M079",
+    "prompt": "Categorize research studies by evidence quality and explain disputed cases.",
+    "label": "main_needed"
+  },
+  {
+    "id": "M103",
+    "prompt": "A merchant discounts a price twice then adds tax; recover the original price from a final amount.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F117",
+    "prompt": "Format Ada Lovelace as Lovelace, Ada.",
+    "label": "fast_ok"
+  },
+  {
+    "id": "M049",
+    "prompt": "Design a route planner with time windows and perishable cargo.",
+    "label": "main_needed"
+  },
+  {
+    "id": "F048",
+    "prompt": "What is the freezing point of water?",
+    "label": "fast_ok"
+  }
+]

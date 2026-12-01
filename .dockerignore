@@ -1,0 +1,11 @@
+target
+.git
+.gitignore
+# The viewer is built from its own Compose context.
+utilities/otel-live-viewer
+.env
+.env.*
+!.env.example
+autopilot-logs
+**/*.db
+**/*.duckdb

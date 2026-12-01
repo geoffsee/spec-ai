@@ -1,0 +1,40 @@
+[package]
+name = "spec-ai-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Configuration management for spec-ai framework"
+
+[features]
+default = []
+bundled = ["duckdb/bundled"]
+duck-sys = []
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+directories = { workspace = true }
+duckdb = { workspace = true, default-features = false }
+spec-ai-knowledge-graph = { workspace = true }
+spec-ai-neocortex = { workspace = true }
+libduckdb-sys = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }
+toml = { workspace = true }
+tracing = { workspace = true }
+hostname = { workspace = true }
+uuid = { workspace = true }
+spec-ai-otel = { workspace = true }
+spec-ai-sidecar = { workspace = true }
+spec-ai-supervisor = { workspace = true }
+walkdir = { workspace = true }
+tempfile.workspace = true
+
+[lints]
+workspace = true

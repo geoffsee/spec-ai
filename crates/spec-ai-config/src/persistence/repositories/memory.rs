@@ -1,0 +1,28 @@
+//! Memory vector repository trait and DuckDB implementation.
+
+use crate::persistence::models::MemoryVector;
+use anyhow::Result;
+use async_trait::async_trait;
+
+/// Trait for memory vector persistence operations.
+#[async_trait]
+pub trait MemoryRepository: Send + Sync {
+    /// Insert a memory vector and return its ID.
+    async fn insert_memory_vector(
+        &self,
+        session_id: &str,
+        message_id: Option<i64>,
+        embedding: &[f32],
+    ) -> Result<i64>;
+
+    /// Recall top-k memory vectors by cosine similarity to query embedding.
+    async fn recall_top_k(
+        &self,
+        session_id: &str,
+        query_embedding: &[f32],
+        k: usize,
+    ) -> Result<Vec<(MemoryVector, f32)>>;
+
+    /// List known session IDs ordered by most recent activity.
+    async fn list_sessions(&self) -> Result<Vec<String>>;
+}

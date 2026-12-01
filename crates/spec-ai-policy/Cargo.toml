@@ -1,0 +1,20 @@
+[package]
+name = "spec-ai-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Policy enforcement for spec-ai framework"
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+spec-ai-config = { workspace = true }
+spec-ai-otel = { workspace = true }
+
+[lints]
+workspace = true

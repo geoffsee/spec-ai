@@ -1,0 +1,35 @@
+[package]
+name = "spec-ai-otel"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+description.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = []
+# OTLP over ZeroMQ to a sidecar relay; requires libzmq.
+zmq = ["dep:spec-ai-sidecar", "dep:opentelemetry-proto", "dep:prost"]
+
+[dependencies]
+opentelemetry = { version = "0.33", features = ["trace", "metrics", "logs"] }
+opentelemetry-appender-tracing = { version = "0.33", features = ["experimental_span_attributes"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "reqwest-blocking-client"] }
+opentelemetry_sdk = { version = "0.33", features = ["trace", "metrics", "logs", "rt-tokio"] }
+hostname = { workspace = true }
+thiserror = "1"
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "logs"], optional = true }
+prost = { version = "0.14", optional = true }
+spec-ai-sidecar = { workspace = true, features = ["zmq"], optional = true }
+tracing = { workspace = true }
+tracing-opentelemetry = "0.34"
+tracing-subscriber = { workspace = true, features = ["registry"] }
+
+[dev-dependencies]
+opentelemetry_sdk = { version = "0.33", features = ["testing"] }
+
+[lints]
+workspace = true

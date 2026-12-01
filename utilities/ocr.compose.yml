@@ -1,0 +1,20 @@
+services:
+  ocr:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: spec-ai:groq
+    env_file:
+      - .env.secrets
+    volumes:
+      - spec-ai-data:/data
+      - ./docker/spec-ai.groq.toml:/etc/spec-ai/config.toml:ro
+      - ${SAMPLE_IMAGE:-./sample.png}:/workspace/sample.png:ro
+    command:
+      - --config
+      - /etc/spec-ai/config.toml
+      - --dangerously-allow-all
+#      - Use only file_extract on /workspace/sample.png and summarize its text.
+
+volumes:
+  spec-ai-data:

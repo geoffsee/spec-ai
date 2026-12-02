@@ -99,7 +99,7 @@ impl EffectHandler for LoggingHandler {
         match effect {
             SimulationEffect::PreStep { step } => {
                 tracing::debug!("[{}] PreStep: {}", self.name, step);
-            }
+            },
             SimulationEffect::PostStep { step, result } => {
                 tracing::debug!(
                     "[{}] PostStep: {} spikes={} rate={:.1}Hz",
@@ -108,7 +108,7 @@ impl EffectHandler for LoggingHandler {
                     result.spike_count,
                     result.population_rate_hz
                 );
-            }
+            },
             SimulationEffect::NeuronSpike {
                 neuron_idx,
                 layer,
@@ -121,7 +121,7 @@ impl EffectHandler for LoggingHandler {
                     layer,
                     neuron_type
                 );
-            }
+            },
             SimulationEffect::SynapseWeightChange {
                 synapse_idx,
                 old_weight,
@@ -134,7 +134,7 @@ impl EffectHandler for LoggingHandler {
                     old_weight,
                     new_weight
                 );
-            }
+            },
             SimulationEffect::StructuralChange { pruned, sprouted } => {
                 tracing::info!(
                     "[{}] StructuralChange: pruned={} sprouted={}",
@@ -142,7 +142,7 @@ impl EffectHandler for LoggingHandler {
                     pruned,
                     sprouted
                 );
-            }
+            },
             SimulationEffect::Telemetry { sample } => {
                 tracing::debug!(
                     "[{}] Telemetry: step={} R={:.3} rate={:.1}Hz label={}",
@@ -152,10 +152,10 @@ impl EffectHandler for LoggingHandler {
                     sample.population_rate_hz,
                     sample.predicted_label()
                 );
-            }
+            },
             SimulationEffect::Custom { name, data } => {
                 tracing::debug!("[{}] Custom: {} = {}", self.name, name, data);
-            }
+            },
         }
     }
 
@@ -196,8 +196,8 @@ impl EffectHandler for MetricsHandler {
             SimulationEffect::PostStep { result, .. } => {
                 self.spike_counts.lock().push(result.spike_count);
                 self.rate_history.lock().push(result.population_rate_hz);
-            }
-            _ => {}
+            },
+            _ => {},
         }
     }
 

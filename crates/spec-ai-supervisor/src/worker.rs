@@ -46,6 +46,32 @@ pub struct WorkerClient {
 #[error("guardian connection closed")]
 pub struct ConnectionClosed;
 
+fn route_replies<R: io::Read>(
+    mut rd: R,
+    in_state: SeqState,
+    pending: Pending,
+    finished: Arc<AtomicBool>,
+    exit_on_loss: bool,
+) {
+    loop {
+        let Ok(Some(frame)) = ipc::read_frame::<ToWorkerMsg, _>(&mut rd, &in_state) else {
+            pending.lock().unwrap().clear();
+            // After the final result the guardian may close the
+            // pipe first; that is a normal exit, not a lost guardian.
+            if exit_on_loss && !finished.load(Ordering::SeqCst) {
+                std::process::exit(EXIT_GUARDIAN_LOST);
+            }
+            return;
+        };
+        if let ToWorkerMsg::Reply { request_id, body } = frame.msg {
+            let waiter = pending.lock().unwrap().remove(&request_id);
+            if let Some(tx) = waiter {
+                let _ = tx.send(body);
+            }
+        }
+    }
+}
+
 impl WorkerClient {
     /// Takes over stdin/stdout, performs the handshake, and waits for
     /// initialization.
@@ -81,7 +107,7 @@ impl WorkerClient {
                 ToWorkerMsg::Init { job_id, body } => WorkerInit { job_id, body },
                 ToWorkerMsg::Reply { .. } => {
                     return Err(io::Error::other("expected init, got reply"));
-                }
+                },
             },
             Ok(None) => return Err(io::Error::other("guardian closed before init")),
             Err(e) => return Err(io::Error::other(e)),
@@ -93,27 +119,7 @@ impl WorkerClient {
         std::thread::Builder::new()
             .name("worker-from-guardian".into())
             .spawn(move || {
-                loop {
-                    match ipc::read_frame::<ToWorkerMsg, _>(&mut rd, &in_state) {
-                        Ok(Some(frame)) => {
-                            if let ToWorkerMsg::Reply { request_id, body } = frame.msg {
-                                let waiter = reader_pending.lock().unwrap().remove(&request_id);
-                                if let Some(tx) = waiter {
-                                    let _ = tx.send(body);
-                                }
-                            }
-                        }
-                        Ok(None) | Err(_) => {
-                            reader_pending.lock().unwrap().clear();
-                            // After the final result the guardian may close the
-                            // pipe first; that is a normal exit, not a lost guardian.
-                            if exit_on_loss && !reader_finished.load(Ordering::SeqCst) {
-                                std::process::exit(EXIT_GUARDIAN_LOST);
-                            }
-                            return;
-                        }
-                    }
-                }
+                route_replies(rd, in_state, reader_pending, reader_finished, exit_on_loss)
             })?;
         let (tx, rx) = mpsc::unbounded_channel();
         let writer = ipc::spawn_writer_unbounded("worker-to-guardian", wr, out_state, rx);

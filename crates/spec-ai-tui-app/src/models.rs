@@ -112,15 +112,7 @@ impl ToolActivity {
                 duration = Duration::from_millis(ms);
             }
             if self.output.is_empty() {
-                for (stream, text) in [
-                    (ToolOutputStream::Stdout, &process.stdout),
-                    (ToolOutputStream::Stderr, &process.stderr),
-                ] {
-                    let text = text.strip_suffix('\n').unwrap_or(text);
-                    if !text.is_empty() {
-                        self.push_output(stream, text);
-                    }
-                }
+                self.push_process_output(process);
             }
         }
         self.duration = Some(duration);
@@ -131,6 +123,18 @@ impl ToolActivity {
         };
         self.result = output;
         self.error = error;
+    }
+
+    fn push_process_output(&mut self, process: &ProcessResult) {
+        for (stream, text) in [
+            (ToolOutputStream::Stdout, &process.stdout),
+            (ToolOutputStream::Stderr, &process.stderr),
+        ] {
+            let text = text.strip_suffix('\n').unwrap_or(text);
+            if !text.is_empty() {
+                self.push_output(stream, text);
+            }
+        }
     }
 
     /// First line explaining a failure: process stderr, or the tool error text.
@@ -207,19 +211,19 @@ impl ToolActivity {
                     format_duration(Duration::from_millis(ms))
                 ));
                 line
-            }
+            },
             "file_read" => text("path").unwrap_or_default().to_string(),
             "file_write" => {
                 let bytes = text("content").map(str::len).unwrap_or_default();
                 format!("{} · {bytes} bytes", text("path").unwrap_or_default())
-            }
+            },
             "search" | "grep" | "rg" => {
                 let pattern = text("pattern").or(text("query")).unwrap_or_default();
                 match text("path").or(text("root")) {
                     Some(path) => format!("{pattern:?} in {path}"),
                     None => format!("{pattern:?}"),
                 }
-            }
+            },
             name if spec_ai_core::jobs::JOB_TOOLS.contains(&name) => text("label")
                 .or(text("job_id"))
                 .map(str::to_string)

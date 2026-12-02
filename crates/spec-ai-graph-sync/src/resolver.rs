@@ -87,12 +87,12 @@ impl ConflictResolver {
                 );
                 our_vector_clock.merge(incoming_vc);
                 ConflictResolution::AcceptRemote
-            }
+            },
             ClockOrder::After => {
                 // Our version is newer, keep local
                 info!("Node {} - our version is newer, keeping local", incoming.id);
                 ConflictResolution::KeepLocal
-            }
+            },
             ClockOrder::Equal => {
                 // Same version, no conflict
                 debug!(
@@ -100,7 +100,7 @@ impl ConflictResolver {
                     incoming.id
                 );
                 ConflictResolution::KeepLocal
-            }
+            },
             ClockOrder::Concurrent => {
                 // True conflict - need to merge
                 warn!("Node {} - concurrent modification detected", incoming.id);
@@ -192,7 +192,7 @@ impl ConflictResolver {
                     our_vector_clock.merge(incoming_vc);
                     ConflictResolution::AcceptRemote
                 }
-            }
+            },
         };
 
         Ok(resolution)
@@ -237,12 +237,12 @@ impl ConflictResolver {
                 );
                 our_vector_clock.merge(incoming_vc);
                 ConflictResolution::AcceptRemote
-            }
+            },
             ClockOrder::After => {
                 // Our version is newer, keep local
                 info!("Edge {} - our version is newer, keeping local", incoming.id);
                 ConflictResolution::KeepLocal
-            }
+            },
             ClockOrder::Equal => {
                 // Same version, no conflict
                 debug!(
@@ -250,7 +250,7 @@ impl ConflictResolver {
                     incoming.id
                 );
                 ConflictResolution::KeepLocal
-            }
+            },
             ClockOrder::Concurrent => {
                 // True conflict - need to merge
                 warn!("Edge {} - concurrent modification detected", incoming.id);
@@ -336,7 +336,7 @@ impl ConflictResolver {
                     our_vector_clock.merge(incoming_vc);
                     ConflictResolution::AcceptRemote
                 }
-            }
+            },
         };
 
         Ok(resolution)
@@ -375,42 +375,8 @@ impl ConflictResolver {
         remote_timestamp: chrono::DateTime<chrono::Utc>,
     ) -> JsonValue {
         match (local, remote) {
-            (JsonValue::Object(local_map), JsonValue::Object(remote_map)) => {
-                let mut merged = serde_json::Map::new();
-
-                // Start with local properties
-                for (key, value) in local_map {
-                    merged.insert(key.clone(), value.clone());
-                }
-
-                // Merge remote properties
-                for (key, remote_value) in remote_map {
-                    if let Some(local_value) = local_map.get(key) {
-                        // Key exists in both - recursively merge or use timestamp
-                        if local_value.is_object() && remote_value.is_object() {
-                            merged.insert(
-                                key.clone(),
-                                self.merge_json_properties(
-                                    local_value,
-                                    remote_value,
-                                    local_timestamp,
-                                    remote_timestamp,
-                                ),
-                            );
-                        } else {
-                            // Use timestamp to decide
-                            if remote_timestamp > local_timestamp {
-                                merged.insert(key.clone(), remote_value.clone());
-                            }
-                        }
-                    } else {
-                        // Key only in remote, add it
-                        merged.insert(key.clone(), remote_value.clone());
-                    }
-                }
-
-                JsonValue::Object(merged)
-            }
+            (JsonValue::Object(local_map), JsonValue::Object(remote_map)) => self
+                .merge_object_properties(local_map, remote_map, local_timestamp, remote_timestamp),
             (JsonValue::Array(local_arr), JsonValue::Array(remote_arr)) => {
                 // For arrays, merge and deduplicate
                 let mut merged_arr = local_arr.clone();
@@ -420,7 +386,7 @@ impl ConflictResolver {
                     }
                 }
                 JsonValue::Array(merged_arr)
-            }
+            },
             _ => {
                 // For scalar values, use timestamp
                 if remote_timestamp > local_timestamp {
@@ -428,8 +394,49 @@ impl ConflictResolver {
                 } else {
                     local.clone()
                 }
+            },
+        }
+    }
+
+    fn merge_object_properties(
+        &self,
+        local_map: &serde_json::Map<String, JsonValue>,
+        remote_map: &serde_json::Map<String, JsonValue>,
+        local_timestamp: chrono::DateTime<chrono::Utc>,
+        remote_timestamp: chrono::DateTime<chrono::Utc>,
+    ) -> JsonValue {
+        let mut merged = serde_json::Map::new();
+
+        // Start with local properties
+        for (key, value) in local_map {
+            merged.insert(key.clone(), value.clone());
+        }
+
+        // Merge remote properties
+        for (key, remote_value) in remote_map {
+            if let Some(local_value) = local_map.get(key) {
+                // Key exists in both - recursively merge or use timestamp
+                if local_value.is_object() && remote_value.is_object() {
+                    merged.insert(
+                        key.clone(),
+                        self.merge_json_properties(
+                            local_value,
+                            remote_value,
+                            local_timestamp,
+                            remote_timestamp,
+                        ),
+                    );
+                } else if remote_timestamp > local_timestamp {
+                    // Use timestamp to decide
+                    merged.insert(key.clone(), remote_value.clone());
+                }
+            } else {
+                // Key only in remote, add it
+                merged.insert(key.clone(), remote_value.clone());
             }
         }
+
+        JsonValue::Object(merged)
     }
 
     /// Detect semantic conflicts (application-specific logic)
@@ -472,19 +479,19 @@ impl ConflictResolver {
             "entity" => {
                 // For entities, merge properties but preserve local identifiers
                 self.merge_preserving_keys(local, remote, &["id", "created_by"])
-            }
+            },
             "concept" => {
                 // For concepts, prefer remote definitions
                 remote.clone()
-            }
+            },
             "fact" => {
                 // For facts, combine evidence from both
                 self.merge_combining_arrays(local, remote, &["evidence", "sources"])
-            }
+            },
             _ => {
                 // Default: prefer newer (remote in conflict scenarios)
                 remote.clone()
-            }
+            },
         }
     }
 
@@ -513,35 +520,35 @@ impl ConflictResolver {
         remote: &JsonValue,
         array_keys: &[&str],
     ) -> JsonValue {
-        if let (JsonValue::Object(local_map), JsonValue::Object(remote_map)) = (local, remote) {
-            let mut merged = local_map.clone();
+        let (JsonValue::Object(local_map), JsonValue::Object(remote_map)) = (local, remote) else {
+            return remote.clone();
+        };
+        let mut merged = local_map.clone();
 
-            for (key, remote_value) in remote_map {
-                if array_keys.contains(&key.as_str()) {
-                    // Combine arrays
-                    if let Some(JsonValue::Array(local_arr)) = merged.get(key) {
-                        if let JsonValue::Array(remote_arr) = remote_value {
-                            let mut combined = local_arr.clone();
-                            for item in remote_arr {
-                                if !combined.contains(item) {
-                                    combined.push(item.clone());
-                                }
-                            }
-                            merged.insert(key.clone(), JsonValue::Array(combined));
-                        }
-                    } else {
-                        merged.insert(key.clone(), remote_value.clone());
-                    }
-                } else {
-                    // Overwrite with remote value
-                    merged.insert(key.clone(), remote_value.clone());
+        for (key, remote_value) in remote_map {
+            if !array_keys.contains(&key.as_str()) {
+                // Overwrite with remote value
+                merged.insert(key.clone(), remote_value.clone());
+                continue;
+            }
+            let Some(JsonValue::Array(local_arr)) = merged.get(key) else {
+                merged.insert(key.clone(), remote_value.clone());
+                continue;
+            };
+            let JsonValue::Array(remote_arr) = remote_value else {
+                continue;
+            };
+            // Combine arrays
+            let mut combined = local_arr.clone();
+            for item in remote_arr {
+                if !combined.contains(item) {
+                    combined.push(item.clone());
                 }
             }
-
-            JsonValue::Object(merged)
-        } else {
-            remote.clone()
+            merged.insert(key.clone(), JsonValue::Array(combined));
         }
+
+        JsonValue::Object(merged)
     }
 }
 

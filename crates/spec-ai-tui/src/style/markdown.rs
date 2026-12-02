@@ -490,7 +490,7 @@ fn replace_math_commands(input: &str) -> String {
                 output.push_str(name);
                 rest = &command[len..];
                 continue;
-            }
+            },
         };
         output.push_str(replacement);
         rest = &command[len..];
@@ -515,7 +515,7 @@ fn render_scripts(input: &str) -> String {
                     output.push(marker);
                     rest = script;
                     continue;
-                }
+                },
             }
         } else {
             let mut chars = script.char_indices();
@@ -559,105 +559,105 @@ fn script_character(c: char, marker: char) -> Option<char> {
             } else {
                 '₀'
             }
-        }
+        },
         '1' => {
             if superscript {
                 '¹'
             } else {
                 '₁'
             }
-        }
+        },
         '2' => {
             if superscript {
                 '²'
             } else {
                 '₂'
             }
-        }
+        },
         '3' => {
             if superscript {
                 '³'
             } else {
                 '₃'
             }
-        }
+        },
         '4' => {
             if superscript {
                 '⁴'
             } else {
                 '₄'
             }
-        }
+        },
         '5' => {
             if superscript {
                 '⁵'
             } else {
                 '₅'
             }
-        }
+        },
         '6' => {
             if superscript {
                 '⁶'
             } else {
                 '₆'
             }
-        }
+        },
         '7' => {
             if superscript {
                 '⁷'
             } else {
                 '₇'
             }
-        }
+        },
         '8' => {
             if superscript {
                 '⁸'
             } else {
                 '₈'
             }
-        }
+        },
         '9' => {
             if superscript {
                 '⁹'
             } else {
                 '₉'
             }
-        }
+        },
         '+' => {
             if superscript {
                 '⁺'
             } else {
                 '₊'
             }
-        }
+        },
         '-' => {
             if superscript {
                 '⁻'
             } else {
                 '₋'
             }
-        }
+        },
         '=' => {
             if superscript {
                 '⁼'
             } else {
                 '₌'
             }
-        }
+        },
         '(' => {
             if superscript {
                 '⁽'
             } else {
                 '₍'
             }
-        }
+        },
         ')' => {
             if superscript {
                 '⁾'
             } else {
                 '₎'
             }
-        }
+        },
         'n' if superscript => 'ⁿ',
         'i' if superscript => 'ⁱ',
         'a' if !superscript => 'ₐ',

@@ -116,18 +116,20 @@ impl JobRuntime {
                     .saturating_sub(4096),
             }
             .encode();
-            if let Ok(page) = self
+            let Ok(page) = self
                 .backend
                 .read_output(session, &record.id, Some(&cursor), 4096)
-            {
-                let lines: Vec<&str> = page.stderr.lines().collect();
-                let tail = &lines[lines.len().saturating_sub(STDERR_LINES)..];
-                if !tail.is_empty() {
-                    text.push_str("  stderr:\n");
-                    for line in tail {
-                        text.push_str(&format!("    {line}\n"));
-                    }
-                }
+            else {
+                continue;
+            };
+            let lines: Vec<&str> = page.stderr.lines().collect();
+            let tail = &lines[lines.len().saturating_sub(STDERR_LINES)..];
+            if tail.is_empty() {
+                continue;
+            }
+            text.push_str("  stderr:\n");
+            for line in tail {
+                text.push_str(&format!("    {line}\n"));
             }
         }
         text.push_str(
@@ -329,7 +331,7 @@ impl JobRuntime {
                 } else {
                     accepted
                 }
-            }
+            },
             ApprovalMode::Auto => {
                 let Some(budget) = budget else {
                     return Ok(false);
@@ -353,7 +355,7 @@ impl JobRuntime {
                         .ok()
                         .and_then(|v| v["approve"].as_bool())
                         .unwrap_or(false)
-            }
+            },
         };
         if let Some(sender) = services.event_sender.read().unwrap().as_ref() {
             let _ = sender.send(RunEvent::ApprovalDecision {
@@ -558,11 +560,11 @@ impl JobRuntime {
                     self.grants.lock().unwrap().remove(&key);
                 }
                 Ok(json!({"job":out.record,"existing":out.existing}))
-            }
+            },
             Err(e) => {
                 self.grants.lock().unwrap().remove(&key);
                 Err(e.into())
-            }
+            },
         }
     }
 
@@ -583,63 +585,9 @@ impl JobRuntime {
             .context("graph requires invocation identity")?;
         let _serial = self.submissions.lock().await;
         let mut keys = Vec::new();
-        let preparation: Result<()> = async {
-            for node in &mut graph.nodes {
-                node.submission.invocation_key = Some(format!("{identity}:{}", node.key));
-                node.submission.owner = Owner {
-                    session_id: services.session_id.clone(),
-                    run_id: context.run_id.clone(),
-                    parent_job: None,
-                };
-                let existing = self
-                    .backend
-                    .list(&services.session_id)
-                    .iter()
-                    .any(|r| r.invocation_key == node.submission.invocation_key);
-                if existing {
-                    if matches!(node.submission.payload, JobPayload::Agent(_))
-                        && node.submission.limits.budget.is_none()
-                    {
-                        node.submission.limits.budget = Some(BudgetAllowance {
-                            model_calls: 2,
-                            tool_calls: 4,
-                            total_tokens: 16_000,
-                            prompt_bytes: 32_000,
-                        });
-                    }
-                    continue;
-                }
-                let tool = match node.submission.payload {
-                    JobPayload::Agent(_) => "spawn_agent",
-                    JobPayload::Process(_) => "start_process",
-                };
-                ensure!(
-                    self.approve(
-                        &services,
-                        None,
-                        tool,
-                        &serde_json::to_value(&node.submission.payload)?,
-                        false,
-                        None
-                    )
-                    .await?,
-                    "graph node approval denied"
-                );
-                if let Some(grant) = self
-                    .prepare_grant(services.clone(), &mut node.submission, context)
-                    .await?
-                {
-                    let key = (
-                        services.session_id.clone(),
-                        node.submission.invocation_key.clone().unwrap(),
-                    );
-                    self.grants.lock().unwrap().insert(key.clone(), grant);
-                    keys.push(key);
-                }
-            }
-            Ok(())
-        }
-        .await;
+        let preparation = self
+            .prepare_graph(&services, &mut graph, context, identity, &mut keys)
+            .await;
         if let Err(e) = preparation {
             for key in keys {
                 self.grants.lock().unwrap().remove(&key);
@@ -649,13 +597,14 @@ impl JobRuntime {
         match self.backend.submit_graph(graph).await {
             Ok(out) => {
                 for (_, outcome) in &out {
-                    if outcome.record.is_terminal() {
-                        if let Some(key) = &outcome.record.invocation_key {
-                            self.grants
-                                .lock()
-                                .unwrap()
-                                .remove(&(services.session_id.clone(), key.clone()));
-                        }
+                    if !outcome.record.is_terminal() {
+                        continue;
+                    }
+                    if let Some(key) = &outcome.record.invocation_key {
+                        self.grants
+                            .lock()
+                            .unwrap()
+                            .remove(&(services.session_id.clone(), key.clone()));
                     }
                 }
                 Ok(Value::Array(
@@ -663,14 +612,78 @@ impl JobRuntime {
                         .map(|(key, o)| json!({"key":key,"job":o.record,"existing":o.existing}))
                         .collect(),
                 ))
-            }
+            },
             Err(e) => {
                 for key in keys {
                     self.grants.lock().unwrap().remove(&key);
                 }
                 Err(e.into())
+            },
+        }
+    }
+
+    async fn prepare_graph(
+        &self,
+        services: &Arc<ParentServices>,
+        graph: &mut JobGraphSubmission,
+        context: &ToolExecutionContext,
+        identity: &str,
+        keys: &mut Vec<(String, String)>,
+    ) -> Result<()> {
+        for node in &mut graph.nodes {
+            node.submission.invocation_key = Some(format!("{identity}:{}", node.key));
+            node.submission.owner = Owner {
+                session_id: services.session_id.clone(),
+                run_id: context.run_id.clone(),
+                parent_job: None,
+            };
+            let existing = self
+                .backend
+                .list(&services.session_id)
+                .iter()
+                .any(|r| r.invocation_key == node.submission.invocation_key);
+            if existing {
+                if matches!(node.submission.payload, JobPayload::Agent(_))
+                    && node.submission.limits.budget.is_none()
+                {
+                    node.submission.limits.budget = Some(BudgetAllowance {
+                        model_calls: 2,
+                        tool_calls: 4,
+                        total_tokens: 16_000,
+                        prompt_bytes: 32_000,
+                    });
+                }
+                continue;
+            }
+            let tool = match node.submission.payload {
+                JobPayload::Agent(_) => "spawn_agent",
+                JobPayload::Process(_) => "start_process",
+            };
+            ensure!(
+                self.approve(
+                    services,
+                    None,
+                    tool,
+                    &serde_json::to_value(&node.submission.payload)?,
+                    false,
+                    None
+                )
+                .await?,
+                "graph node approval denied"
+            );
+            if let Some(grant) = self
+                .prepare_grant(services.clone(), &mut node.submission, context)
+                .await?
+            {
+                let key = (
+                    services.session_id.clone(),
+                    node.submission.invocation_key.clone().unwrap(),
+                );
+                self.grants.lock().unwrap().insert(key.clone(), grant);
+                keys.push(key);
             }
         }
+        Ok(())
     }
 
     pub async fn apply(
@@ -723,7 +736,7 @@ impl JobRuntime {
                 let config: GenerationConfig = serde_json::from_value(request["config"].clone())?;
                 let response = Self::model(&grant.services, &grant.budget, prompt, config).await?;
                 Ok(serde_json::to_value(response)?)
-            }
+            },
             Some("tool") => {
                 let name = request["name"].as_str().context("missing tool name")?;
                 let mut args = request["args"].clone();
@@ -853,7 +866,7 @@ impl JobRuntime {
                     result.error.as_deref(),
                 )?;
                 Ok(serde_json::to_value(result)?)
-            }
+            },
             _ => Err(anyhow!("unsupported worker RPC")),
         }
     }
@@ -897,10 +910,10 @@ fn scoped_path(root: &Path, path: &str) -> Result<PathBuf> {
                     "path escapes worker workspace"
                 );
                 break;
-            }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 ancestor = ancestor.parent().context("invalid workspace path")?;
-            }
+            },
             Err(e) => return Err(e.into()),
         }
     }

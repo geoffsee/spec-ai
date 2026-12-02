@@ -119,7 +119,7 @@ impl TranscriptionProvider for VttRsProvider {
                         message: format!("Failed to create transcription service: {}", e),
                     });
                     return;
-                }
+                },
             };
 
             // Start the transcription service
@@ -131,7 +131,7 @@ impl TranscriptionProvider for VttRsProvider {
                         message: format!("Failed to start transcription: {}", e),
                     });
                     return;
-                }
+                },
             };
 
             // Track statistics
@@ -159,18 +159,18 @@ impl TranscriptionProvider for VttRsProvider {
                                 text,
                                 timestamp: std::time::SystemTime::now(),
                             });
-                        }
+                        },
                         vtt_rs::TranscriptionEvent::Error { chunk_id, error } => {
                             let _ = tx.send(TranscriptionEvent::Error {
                                 chunk_id,
                                 message: error,
                             });
-                        }
+                        },
                     },
                     None => {
                         // Channel closed, transcription stopped
                         break;
-                    }
+                    },
                 }
             }
 

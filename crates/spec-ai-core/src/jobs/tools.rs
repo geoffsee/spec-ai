@@ -103,12 +103,12 @@ impl JobTool {
                     return Ok(submitted);
                 }
                 settle_launch(&runtime, session, submitted).await
-            }
+            },
             "submit_job_graph" => {
                 runtime
                     .submit_graph(services, serde_json::from_value(args)?, &context)
                     .await
-            }
+            },
             "list_jobs" => Ok(serde_json::to_value(runtime.backend.list(session))?),
             "get_job" => Ok(serde_json::to_value(runtime.backend.get(session, &id()?)?)?),
             "read_job_output" => Ok(serde_json::to_value(
@@ -144,14 +144,14 @@ impl JobTool {
                     )
                     .await?;
                 Ok(json!({"jobs":jobs,"complete":complete}))
-            }
+            },
             "cancel_job" => {
                 let out = runtime
                     .backend
                     .cancel(session, &id()?, ReasonCode::CancelRequested)
                     .await?;
                 Ok(json!({"job":out.record,"already_terminal":out.already_terminal}))
-            }
+            },
             "apply_job_artifact" => {
                 runtime
                     .apply(
@@ -161,7 +161,7 @@ impl JobTool {
                         args["force"].as_bool().unwrap_or(false),
                     )
                     .await
-            }
+            },
             _ => unreachable!(),
         }
     }
@@ -205,23 +205,23 @@ impl Tool for JobTool {
         match self.name {
             "spawn_agent" => {
                 "Start a supervised LLM worker using an explicit profile, task, context, input manifest and narrowed tools. Return immediately; no automatic artifact application."
-            }
+            },
             "start_process" => {
                 "Start a supervised background command. Shell syntax requires shell=true. Return a job handle immediately."
-            }
+            },
             "list_jobs" => "List this session's supervised jobs and dependency states.",
             "get_job" => "Get a job's state, activity, usage, result and artifacts.",
             "read_job_output" => {
                 "Read bounded stdout/stderr pages, with an opaque cursor and truncation markers."
-            }
+            },
             "wait_job" => "Wait for jobs to finish. A waiting timeout does not cancel jobs.",
             "cancel_job" => "Request cancellation and process-group cleanup, idempotently.",
             "submit_job_graph" => {
                 "Atomically submit a dependency network. Each node has key, submission (payload tagged kind=agent/process, limits, owner), and after edges {key,condition}. Owners are assigned by the parent. Unknown keys and cycles reject the whole graph."
-            }
+            },
             "apply_job_artifact" => {
                 "Apply one manifested artifact through parent approval and destination digest checks. force requires a fresh human decision."
-            }
+            },
             _ => "",
         }
     }
@@ -242,7 +242,7 @@ impl Tool for JobTool {
                 properties["tools"] = json!({"type":"array","items":{"type":"string"}});
                 properties["allow_shell"] = json!({"type":"boolean"});
                 vec!["profile", "task"]
-            }
+            },
             "start_process" => {
                 properties["program"] = json!({"type":"string"});
                 properties["args"] = json!({"type":"array","items":{"type":"string"}});
@@ -251,11 +251,11 @@ impl Tool for JobTool {
                 properties["env"] =
                     json!({"type":"object","additionalProperties":{"type":"string"}});
                 vec!["program"]
-            }
+            },
             "submit_job_graph" => {
                 properties = json!({"nodes":{"type":"array","items":{"type":"object","properties":{"key":{"type":"string"},"submission":{"type":"object"},"after":{"type":"array","items":{"type":"object","properties":{"key":{"type":"string"},"condition":{"type":"string","enum":["succeeded","completed"]}},"required":["key"]}}},"required":["key","submission"]}}});
                 vec!["nodes"]
-            }
+            },
             "apply_job_artifact" => vec!["job_id", "path"],
             "get_job" | "read_job_output" | "cancel_job" => vec!["job_id"],
             _ => vec![],

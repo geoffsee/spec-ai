@@ -81,7 +81,7 @@ impl<P: SyncPersistence> SyncEngine<P> {
                         Ok(SyncType::Full) | Ok(SyncType::RequestFull) => "full",
                         Ok(SyncType::Incremental) | Ok(SyncType::RequestIncremental) => {
                             "incremental"
-                        }
+                        },
                         Ok(_) => "other",
                         Err(_) => "error",
                     },
@@ -264,7 +264,7 @@ impl<P: SyncPersistence> SyncEngine<P> {
                     } else {
                         node_ids.insert(entry.entity_id);
                     }
-                }
+                },
                 "edge" => {
                     if entry.operation == "delete" {
                         let vc = VectorClock::from_json(&entry.vector_clock)?;
@@ -277,8 +277,8 @@ impl<P: SyncPersistence> SyncEngine<P> {
                     } else {
                         edge_ids.insert(entry.entity_id);
                     }
-                }
-                _ => {}
+                },
+                _ => {},
             }
         }
 
@@ -361,7 +361,7 @@ impl<P: SyncPersistence> SyncEngine<P> {
                     if applied {
                         stats.nodes_applied += 1;
                     }
-                }
+                },
                 Err(e) if e.to_string().contains("conflict") => {
                     stats.conflicts_detected += 1;
                     // Get existing node for conflict resolution
@@ -388,43 +388,11 @@ impl<P: SyncPersistence> SyncEngine<P> {
                     );
 
                     // Try to resolve conflict
-                    match resolution {
-                        Ok(ConflictResolution::AcceptRemote) => {
-                            // Apply the remote version
-                            self.update_node_from_synced(node)?;
-                            stats.conflicts_resolved += 1;
-                            stats.nodes_applied += 1;
-                        }
-                        Ok(ConflictResolution::KeepLocal) => {
-                            // Keep our version, no action needed
-                            stats.conflicts_resolved += 1;
-                        }
-                        Ok(ConflictResolution::Merged(merged_value)) => {
-                            // Apply the merged version
-                            if let Ok(merged_node) =
-                                serde_json::from_value::<SyncedNode>(merged_value)
-                            {
-                                self.update_node_from_synced(&merged_node)?;
-                                stats.conflicts_resolved += 1;
-                                stats.nodes_applied += 1;
-                            }
-                        }
-                        Ok(ConflictResolution::RequiresManualReview) => {
-                            tracing::warn!("Node {} conflict requires manual review", node.id);
-                            // Don't count as resolved
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to resolve conflict for node {}: {}",
-                                node.id,
-                                e
-                            );
-                        }
-                    }
-                }
+                    self.apply_node_resolution(node, resolution, &mut stats)?;
+                },
                 Err(e) => {
                     tracing::warn!("Failed to apply node {}: {}", node.id, e);
-                }
+                },
             }
         }
 
@@ -435,7 +403,7 @@ impl<P: SyncPersistence> SyncEngine<P> {
                     if applied {
                         stats.edges_applied += 1;
                     }
-                }
+                },
                 Err(e) if e.to_string().contains("conflict") => {
                     stats.conflicts_detected += 1;
                     // Get existing edge for conflict resolution
@@ -462,43 +430,11 @@ impl<P: SyncPersistence> SyncEngine<P> {
                     );
 
                     // Try to resolve conflict
-                    match resolution {
-                        Ok(ConflictResolution::AcceptRemote) => {
-                            // Apply the remote version
-                            self.update_edge_from_synced(edge)?;
-                            stats.conflicts_resolved += 1;
-                            stats.edges_applied += 1;
-                        }
-                        Ok(ConflictResolution::KeepLocal) => {
-                            // Keep our version, no action needed
-                            stats.conflicts_resolved += 1;
-                        }
-                        Ok(ConflictResolution::Merged(merged_value)) => {
-                            // Apply the merged version
-                            if let Ok(merged_edge) =
-                                serde_json::from_value::<SyncedEdge>(merged_value)
-                            {
-                                self.update_edge_from_synced(&merged_edge)?;
-                                stats.conflicts_resolved += 1;
-                                stats.edges_applied += 1;
-                            }
-                        }
-                        Ok(ConflictResolution::RequiresManualReview) => {
-                            tracing::warn!("Edge {} conflict requires manual review", edge.id);
-                            // Don't count as resolved
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to resolve conflict for edge {}: {}",
-                                edge.id,
-                                e
-                            );
-                        }
-                    }
-                }
+                    self.apply_edge_resolution(edge, resolution, &mut stats)?;
+                },
                 Err(e) => {
                     tracing::warn!("Failed to apply edge {}: {}", edge.id, e);
-                }
+                },
             }
         }
 
@@ -509,7 +445,7 @@ impl<P: SyncPersistence> SyncEngine<P> {
                     if applied {
                         stats.tombstones_applied += 1;
                     }
-                }
+                },
                 Err(e) => {
                     tracing::warn!(
                         "Failed to apply tombstone for {} {}: {}",
@@ -517,7 +453,7 @@ impl<P: SyncPersistence> SyncEngine<P> {
                         tombstone.entity_id,
                         e
                     );
-                }
+                },
             }
         }
 
@@ -582,7 +518,7 @@ impl<P: SyncPersistence> SyncEngine<P> {
             Err(e) => {
                 tracing::warn!("Failed to serialize vector clock for conflict log: {}", e);
                 return;
-            }
+            },
         };
 
         let local_json = local_version.and_then(|v| serde_json::to_value(v).ok());
@@ -614,6 +550,80 @@ impl<P: SyncPersistence> SyncEngine<P> {
         }
     }
 
+    fn apply_node_resolution(
+        &self,
+        node: &SyncedNode,
+        resolution: Result<ConflictResolution>,
+        stats: &mut SyncStats,
+    ) -> Result<()> {
+        match resolution {
+            Ok(ConflictResolution::AcceptRemote) => {
+                // Apply the remote version
+                self.update_node_from_synced(node)?;
+                stats.conflicts_resolved += 1;
+                stats.nodes_applied += 1;
+            },
+            Ok(ConflictResolution::KeepLocal) => {
+                // Keep our version, no action needed
+                stats.conflicts_resolved += 1;
+            },
+            Ok(ConflictResolution::Merged(merged_value)) => {
+                // Apply the merged version
+                let Ok(merged_node) = serde_json::from_value::<SyncedNode>(merged_value) else {
+                    return Ok(());
+                };
+                self.update_node_from_synced(&merged_node)?;
+                stats.conflicts_resolved += 1;
+                stats.nodes_applied += 1;
+            },
+            Ok(ConflictResolution::RequiresManualReview) => {
+                tracing::warn!("Node {} conflict requires manual review", node.id);
+                // Don't count as resolved
+            },
+            Err(e) => {
+                tracing::warn!("Failed to resolve conflict for node {}: {}", node.id, e);
+            },
+        }
+        Ok(())
+    }
+
+    fn apply_edge_resolution(
+        &self,
+        edge: &SyncedEdge,
+        resolution: Result<ConflictResolution>,
+        stats: &mut SyncStats,
+    ) -> Result<()> {
+        match resolution {
+            Ok(ConflictResolution::AcceptRemote) => {
+                // Apply the remote version
+                self.update_edge_from_synced(edge)?;
+                stats.conflicts_resolved += 1;
+                stats.edges_applied += 1;
+            },
+            Ok(ConflictResolution::KeepLocal) => {
+                // Keep our version, no action needed
+                stats.conflicts_resolved += 1;
+            },
+            Ok(ConflictResolution::Merged(merged_value)) => {
+                // Apply the merged version
+                let Ok(merged_edge) = serde_json::from_value::<SyncedEdge>(merged_value) else {
+                    return Ok(());
+                };
+                self.update_edge_from_synced(&merged_edge)?;
+                stats.conflicts_resolved += 1;
+                stats.edges_applied += 1;
+            },
+            Ok(ConflictResolution::RequiresManualReview) => {
+                tracing::warn!("Edge {} conflict requires manual review", edge.id);
+                // Don't count as resolved
+            },
+            Err(e) => {
+                tracing::warn!("Failed to resolve conflict for edge {}: {}", edge.id, e);
+            },
+        }
+        Ok(())
+    }
+
     /// Apply a single synced node with conflict detection.
     async fn apply_synced_node(
         &self,
@@ -634,15 +644,15 @@ impl<P: SyncPersistence> SyncEngine<P> {
                     self.update_node_from_synced(node)?;
                     our_vector_clock.merge(incoming_vc);
                     Ok(true)
-                }
+                },
                 ClockOrder::Before | ClockOrder::Equal => {
                     // Our version is newer or equal, skip
                     Ok(false)
-                }
+                },
                 ClockOrder::Concurrent => {
                     // Conflict - let resolver handle it
                     anyhow::bail!("conflict detected for node {}", node.id);
-                }
+                },
             }
         } else {
             // Node doesn't exist, insert it
@@ -669,11 +679,11 @@ impl<P: SyncPersistence> SyncEngine<P> {
                     self.update_edge_from_synced(edge)?;
                     our_vector_clock.merge(incoming_vc);
                     Ok(true)
-                }
+                },
                 ClockOrder::Before | ClockOrder::Equal => Ok(false),
                 ClockOrder::Concurrent => {
                     anyhow::bail!("conflict detected for edge {}", edge.id);
-                }
+                },
             }
         } else {
             self.insert_edge_from_synced(edge)?;
@@ -697,17 +707,17 @@ impl<P: SyncPersistence> SyncEngine<P> {
                     &vc_str,
                     &tombstone.deleted_by,
                 )?;
-            }
+            },
             "edge" => {
                 self.persistence.graph_mark_edge_deleted(
                     tombstone.entity_id,
                     &vc_str,
                     &tombstone.deleted_by,
                 )?;
-            }
+            },
             _ => {
                 anyhow::bail!("unknown entity type: {}", tombstone.entity_type);
-            }
+            },
         }
 
         our_vector_clock.merge(&tombstone.vector_clock);

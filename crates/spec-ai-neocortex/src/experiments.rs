@@ -409,7 +409,7 @@ impl ExperimentSuite {
                 "decoder_rl_training" => mechanisms.decoder_rl_training = false,
                 "discrete_to_continuous_coupling" => {
                     mechanisms.discrete_to_continuous_coupling = false
-                }
+                },
                 "surprise_to_dopamine" => mechanisms.surprise_to_dopamine = false,
                 _ => continue,
             };

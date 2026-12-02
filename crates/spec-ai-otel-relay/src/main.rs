@@ -118,7 +118,7 @@ fn main() {
                             payload.len()
                         );
                     }
-                }
+                },
                 _ => rejected += 1,
             }
         }

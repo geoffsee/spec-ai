@@ -168,11 +168,11 @@ impl PluginRegistry {
             Ok(()) => {
                 entry.state = PluginState::Active;
                 Ok(())
-            }
+            },
             Err(e) => {
                 entry.state = PluginState::Error;
                 Err(e)
-            }
+            },
         }
     }
 

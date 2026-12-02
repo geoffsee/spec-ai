@@ -76,7 +76,7 @@ async fn start_server_inner(
                 host, port
             );
             drop(_listener); // Release the port before starting the actual server
-        }
+        },
         Err(_) => {
             // Port is in use - try to detect and join existing mesh
             println!(
@@ -107,14 +107,14 @@ async fn start_server_inner(
                         "Could not find available port after {} attempts",
                         max_attempts
                     );
-                }
+                },
                 _ => {
                     eprintln!("Error: Port {} is in use by another process", port);
                     eprintln!("Please specify a different port with --port");
                     std::process::exit(1);
-                }
+                },
             }
-        }
+        },
     }
 
     // Load configuration

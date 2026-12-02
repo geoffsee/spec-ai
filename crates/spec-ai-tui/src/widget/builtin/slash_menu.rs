@@ -322,22 +322,23 @@ impl StatefulWidget for SlashMenu {
             // Draw description
             let desc_x = menu_area.x + 1 + name.len() as u16 + 1;
             let remaining = inner_width.saturating_sub(name.len() + 1);
-            if remaining > 0 {
-                let mut desc_text = cmd.description.clone();
-                if is_selected {
-                    if !desc_text.is_empty() {
-                        desc_text.push(' ');
-                    }
-                    desc_text.push_str("Tab=switch");
-                }
-                let desc: String = desc_text.chars().take(remaining).collect();
-                let desc_style = if is_selected {
-                    self.selected_style.fg(Color::White)
-                } else {
-                    self.desc_style
-                };
-                buf.set_string(desc_x, y, &desc, desc_style);
+            if remaining == 0 {
+                continue;
             }
+            let mut desc_text = cmd.description.clone();
+            if is_selected {
+                if !desc_text.is_empty() {
+                    desc_text.push(' ');
+                }
+                desc_text.push_str("Tab=switch");
+            }
+            let desc: String = desc_text.chars().take(remaining).collect();
+            let desc_style = if is_selected {
+                self.selected_style.fg(Color::White)
+            } else {
+                self.desc_style
+            };
+            buf.set_string(desc_x, y, &desc, desc_style);
         }
 
         // Draw scroll indicators if needed

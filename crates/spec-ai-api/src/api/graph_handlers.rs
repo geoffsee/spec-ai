@@ -188,7 +188,7 @@ pub async fn list_nodes(
                 count,
             })
             .into_response()
-        }
+        },
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse::new("database_error", e.to_string())),
@@ -259,7 +259,7 @@ pub async fn create_node(
                 )
                     .into_response(),
             }
-        }
+        },
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse::new("database_error", e.to_string())),
@@ -282,15 +282,15 @@ pub async fn update_node(
                 Json(ErrorResponse::new("not_found", "Node not found")),
             )
                 .into_response();
-        }
+        },
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorResponse::new("database_error", e.to_string())),
             )
                 .into_response();
-        }
-        Ok(Some(_)) => {}
+        },
+        Ok(Some(_)) => {},
     }
 
     match state
@@ -312,7 +312,7 @@ pub async fn update_node(
                 .into_response(),
                 _ => StatusCode::NO_CONTENT.into_response(),
             }
-        }
+        },
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse::new("database_error", e.to_string())),
@@ -368,7 +368,7 @@ pub async fn list_edges(
                 count,
             })
             .into_response()
-        }
+        },
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse::new("database_error", e.to_string())),
@@ -445,7 +445,7 @@ pub async fn create_edge(
                 )
                     .into_response(),
             }
-        }
+        },
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse::new("database_error", e.to_string())),
@@ -563,7 +563,7 @@ pub async fn bootstrap_graph(
                 )),
             )
                 .into_response();
-        }
+        },
     };
 
     tracing::info!("Bootstrapping knowledge graph from: {:?}", cwd);
@@ -607,7 +607,7 @@ pub async fn bootstrap_graph(
                 }),
             )
                 .into_response()
-        }
+        },
         Err(e) => {
             tracing::error!("Bootstrap failed: {}", e);
             (
@@ -615,6 +615,6 @@ pub async fn bootstrap_graph(
                 Json(ErrorResponse::new("bootstrap_error", e.to_string())),
             )
                 .into_response()
-        }
+        },
     }
 }

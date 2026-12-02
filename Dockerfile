@@ -40,7 +40,7 @@ COPY --from=builder /opt/spec-ai /usr/local/bin/spec-ai
 COPY --from=builder /opt/spec-ai-otel-relay /usr/local/bin/spec-ai-otel-relay
 COPY --from=ocr-export /export/onnx /opt/nemotron-ocr
 COPY --from=ocr-export /export/source/LICENSE /opt/nemotron-ocr/LICENSE
-COPY utilities/docker/spec-ai.groq.toml /etc/spec-ai/config.toml
+COPY utilities/container/spec-ai.groq.toml /etc/spec-ai/config.toml
 ENV OPENAI_API_BASE=https://api.groq.com/openai/v1
 ENV NEMOTRON_OCR_MODEL_DIR=/opt/nemotron-ocr
 ENV HOME=/home/specai

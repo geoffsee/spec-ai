@@ -53,41 +53,44 @@ pub fn wrap_text(text: &str, max_width: usize, prefix: &str) -> Vec<String> {
             continuation_width
         };
 
-        if current_width == 0 {
-            if word_width <= line_max {
+        if current_width != 0 {
+            if current_width + 1 + word_width <= line_max {
+                current_line.push(' ');
                 current_line.push_str(word);
-                current_width = word_width;
+                current_width += 1 + word_width;
             } else {
-                // Word too long, break it
-                let mut chars = word.chars().peekable();
-                while chars.peek().is_some() {
-                    let chunk: String = chars.by_ref().take(line_max).collect();
-                    if !current_line.is_empty() {
-                        if is_first_line {
-                            result.push(current_line);
-                        } else {
-                            result.push(format!("{}{}", prefix, current_line));
-                        }
-                        is_first_line = false;
-                    }
-                    current_line = chunk;
-                    current_width = UnicodeWidthStr::width(current_line.as_str());
+                // Wrap to new line
+                if is_first_line {
+                    result.push(current_line);
+                } else {
+                    result.push(format!("{}{}", prefix, current_line));
                 }
+                is_first_line = false;
+                current_line = word.to_string();
+                current_width = word_width;
             }
-        } else if current_width + 1 + word_width <= line_max {
-            current_line.push(' ');
+            continue;
+        }
+
+        if word_width <= line_max {
             current_line.push_str(word);
-            current_width += 1 + word_width;
-        } else {
-            // Wrap to new line
-            if is_first_line {
-                result.push(current_line);
-            } else {
-                result.push(format!("{}{}", prefix, current_line));
-            }
-            is_first_line = false;
-            current_line = word.to_string();
             current_width = word_width;
+            continue;
+        }
+        // Word too long, break it
+        let mut chars = word.chars().peekable();
+        while chars.peek().is_some() {
+            let chunk: String = chars.by_ref().take(line_max).collect();
+            if !current_line.is_empty() {
+                if is_first_line {
+                    result.push(current_line);
+                } else {
+                    result.push(format!("{}{}", prefix, current_line));
+                }
+                is_first_line = false;
+            }
+            current_line = chunk;
+            current_width = UnicodeWidthStr::width(current_line.as_str());
         }
     }
 

@@ -24,37 +24,17 @@ pub(super) async fn run(
                 native.close().await;
                 let _ = done.send(());
                 return;
-            }
+            },
             request => {
                 let (request, done) = match request {
                     Request::Speak(config, text, done) => {
                         (Request::Speak(config, text, None), done)
-                    }
+                    },
                     request => (request, None),
                 };
                 let mut replacement = None;
                 let result = {
-                    let operation = async {
-                        match request {
-                            Request::Prepare(config) => match config.provider.as_str() {
-                                "lfm-rust" => native.ready(&config).await,
-                                "say" => {
-                                    native.close().await;
-                                    Ok(())
-                                }
-                                other => Err(unsupported(other)),
-                            },
-                            Request::Speak(config, text, _) => match config.provider.as_str() {
-                                "lfm-rust" => native.speak(&config, &text).await,
-                                "say" => {
-                                    native.close().await;
-                                    legacy_say(&text).await
-                                }
-                                other => Err(unsupported(other)),
-                            },
-                            _ => unreachable!(),
-                        }
-                    };
+                    let operation = perform_request(&mut native, request);
                     tokio::pin!(operation);
                     tokio::select! {
                         result = &mut operation => Some(result),
@@ -88,11 +68,33 @@ pub(super) async fn run(
                     }
                     continue;
                 }
-            }
+            },
         }
         pending = rx.recv().await;
     }
     native.close().await;
+}
+
+async fn perform_request(native: &mut super::native::Native, request: Request) -> Result<()> {
+    match request {
+        Request::Prepare(config) => match config.provider.as_str() {
+            "lfm-rust" => native.ready(&config).await,
+            "say" => {
+                native.close().await;
+                Ok(())
+            },
+            other => Err(unsupported(other)),
+        },
+        Request::Speak(config, text, _) => match config.provider.as_str() {
+            "lfm-rust" => native.speak(&config, &text).await,
+            "say" => {
+                native.close().await;
+                legacy_say(&text).await
+            },
+            other => Err(unsupported(other)),
+        },
+        _ => unreachable!(),
+    }
 }
 
 fn unsupported(provider: &str) -> anyhow::Error {
@@ -145,12 +147,7 @@ impl Playback {
             if !flag.load(Ordering::Relaxed) {
                 // The final samples have reached the output callback, but the
                 // device still has a short buffer to drain before stream teardown.
-                for _ in 0..20 {
-                    if flag.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                drain_audio_buffer(&flag);
             }
             tracing::info!(
                 rendered_audio_s = rendered.load(Ordering::Relaxed) as f64 / f64::from(RATE),
@@ -212,7 +209,7 @@ impl Iterator for PcmSource {
                 Ok(samples) => {
                     self.samples = samples.into_iter();
                     self.samples.next()?
-                }
+                },
                 Err(mpsc::error::TryRecvError::Empty) => return Some(0.0),
                 Err(mpsc::error::TryRecvError::Disconnected) => return None,
             }
@@ -239,6 +236,15 @@ impl Source for PcmSource {
     }
     fn total_duration(&self) -> Option<Duration> {
         None
+    }
+}
+
+fn drain_audio_buffer(flag: &AtomicBool) {
+    for _ in 0..20 {
+        if flag.load(Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

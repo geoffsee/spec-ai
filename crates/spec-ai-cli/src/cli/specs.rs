@@ -55,12 +55,10 @@ pub fn collect_spec_files(path: &PathBuf) -> Result<Vec<PathBuf>> {
             walker = walker.follow_links(false).max_depth(5);
         }
         for entry in walker.into_iter().filter_map(|e| e.ok()) {
-            if entry.file_type().is_file() {
-                if let Some(ext) = entry.path().extension() {
-                    if ext == "spec" {
-                        specs.push(entry.path().to_path_buf());
-                    }
-                }
+            if entry.file_type().is_file()
+                && entry.path().extension().is_some_and(|ext| ext == "spec")
+            {
+                specs.push(entry.path().to_path_buf());
             }
         }
         specs.sort();
@@ -244,7 +242,7 @@ pub async fn run_specs_command(
                 std::process::exit(1);
             }
             return Err(e);
-        }
+        },
     };
 
     cli.set_approval_override(approval_override);
@@ -260,22 +258,22 @@ pub async fn run_specs_command(
                 if !success {
                     all_success = false;
                 }
-            }
+            },
             Err(e) => {
                 eprintln!("Error running spec '{}': {:#}", spec_path.display(), e);
                 all_success = false;
-            }
+            },
         }
     }
 
     // Specs share one session: wait for its jobs, then clean up before process::exit.
     match cli.wait_for_session_jobs().await {
-        Ok(true) => {}
+        Ok(true) => {},
         Ok(false) => all_success = false,
         Err(e) => {
             eprintln!("Error waiting for jobs: {e:#}");
             all_success = false;
-        }
+        },
     }
     if let Err(e) = cli.shutdown_jobs().await {
         eprintln!("Error: {e:#}");

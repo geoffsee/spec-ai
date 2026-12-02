@@ -66,6 +66,45 @@ credentials, agent profiles, and other settings.
 
 ## Contributing
 
+### Local checks
+
+Install the pinned Rust toolchain and nextest:
+
+```sh
+rustup toolchain install
+cargo install cargo-nextest --locked
+bash scripts/setup-hooks.sh
+```
+
+Alternatively, if you use [direnv](https://direnv.net/), run `direnv allow`
+to select the tracked hooks through `.envrc`. Hook setup changes only this
+clone's `core.hooksPath`; existing files in `.git/hooks` are left untouched.
+
+Pre-commit checks formatting. Pre-push runs these gates in order:
+
+```sh
+cargo lint
+cargo test-ci
+cargo test-doc
+```
+
+Use `cargo fmt-check` to check formatting and `cargo fmt --all` to apply it.
+`cargo test-ci` runs the workspace's all-feature, all-target nextest suite
+without interactive progress or input handling. It does not stop at the first
+failure or retry failed tests. JUnit results are written to
+`target/nextest/ci/results.xml`. Doctests run separately because nextest does
+not support them. Tests marked ignored still require their documented
+terminal, model, or other external resources.
+
+All-feature checks build bundled DuckDB and optional native integrations.
+You need a C/C++ toolchain; on Linux, audio and ZeroMQ integrations may also
+require development packages (for example, `libasound2-dev`, `libzmq3-dev`,
+and `pkg-config`). macOS speech support builds its Metal-backed dependency.
+The shared Cargo configuration requests downloaded ONNX Runtime binaries.
+For builds using system DuckDB instead, merge the optional settings from
+`.cargo/config.toml.example` into the existing configuration, rather than
+replacing it.
+
 Contributions are welcome. Open an issue or pull request on
 [GitHub](https://github.com/geoffsee/spec-ai) to report bugs, propose
 features, or submit changes.

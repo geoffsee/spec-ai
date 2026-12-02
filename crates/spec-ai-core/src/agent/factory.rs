@@ -44,7 +44,7 @@ pub fn create_provider(config: &ModelConfig) -> Result<Arc<dyn ModelProvider>> {
                 MockProvider::default()
             };
             Ok(Arc::new(provider))
-        }
+        },
 
         #[cfg(feature = "openai")]
         ProviderKind::OpenAI => {
@@ -65,7 +65,7 @@ pub fn create_provider(config: &ModelConfig) -> Result<Arc<dyn ModelProvider>> {
             }
 
             Ok(Arc::new(provider))
-        }
+        },
 
         #[cfg(feature = "anthropic")]
         ProviderKind::Anthropic => {
@@ -86,7 +86,7 @@ pub fn create_provider(config: &ModelConfig) -> Result<Arc<dyn ModelProvider>> {
             }
 
             Ok(Arc::new(provider))
-        }
+        },
 
         #[cfg(feature = "ollama")]
         ProviderKind::Ollama => {
@@ -103,7 +103,7 @@ pub fn create_provider(config: &ModelConfig) -> Result<Arc<dyn ModelProvider>> {
             }
 
             Ok(Arc::new(provider))
-        }
+        },
 
         #[cfg(feature = "mlx")]
         ProviderKind::MLX => {
@@ -122,7 +122,7 @@ pub fn create_provider(config: &ModelConfig) -> Result<Arc<dyn ModelProvider>> {
             };
 
             Ok(Arc::new(provider))
-        }
+        },
 
         #[cfg(feature = "lmstudio")]
         ProviderKind::LMStudio => {
@@ -137,7 +137,7 @@ pub fn create_provider(config: &ModelConfig) -> Result<Arc<dyn ModelProvider>> {
             };
 
             Ok(Arc::new(provider))
-        }
+        },
     }
 }
 

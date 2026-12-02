@@ -35,10 +35,11 @@ impl SkillScanner {
                 .into_iter()
                 .filter_map(|e| e.ok())
             {
-                if entry.file_name() == "SKILL.md" {
-                    if let Ok(metadata) = self.parse_skill_file(entry.path()) {
-                        skills.push(metadata);
-                    }
+                if entry.file_name() != "SKILL.md" {
+                    continue;
+                }
+                if let Ok(metadata) = self.parse_skill_file(entry.path()) {
+                    skills.push(metadata);
                 }
             }
         }

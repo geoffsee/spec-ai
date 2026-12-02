@@ -96,7 +96,7 @@ pub fn apply_actions(state: &mut DemoState, actions: Vec<Action>) {
             Action::OpenLogsForProcess(idx) => {
                 state.viewing_logs = Some(idx);
                 state.log_scroll = 0;
-            }
+            },
             Action::CloseLogViewer => state.viewing_logs = None,
             Action::ScrollLogs(delta) => {
                 if delta > 0 {
@@ -104,21 +104,21 @@ pub fn apply_actions(state: &mut DemoState, actions: Vec<Action>) {
                 } else {
                     state.log_scroll = state.log_scroll.saturating_sub((-delta) as usize);
                 }
-            }
+            },
 
             Action::ToggleProcessPanel => {
                 state.show_process_panel = !state.show_process_panel;
                 state.show_history = false;
-            }
+            },
             Action::ToggleHistory => {
                 state.show_history = !state.show_history;
                 state.show_process_panel = false;
-            }
+            },
             Action::CloseOverlays => {
                 state.show_process_panel = false;
                 state.show_history = false;
                 state.viewing_logs = None;
-            }
+            },
             Action::SelectProcess(idx) => state.selected_process = idx,
             Action::SelectSession(idx) => state.selected_session = idx,
 
@@ -132,23 +132,23 @@ pub fn apply_actions(state: &mut DemoState, actions: Vec<Action>) {
                     state.messages = state.sessions[idx].messages.clone();
                     state.scroll_offset = 0;
                 }
-            }
+            },
             Action::SaveSessionMessages => {
                 if state.current_session == 0 {
                     state.sessions[0].messages = state.messages.clone();
                     state.sessions[0].message_count = state.messages.len();
                 }
-            }
+            },
 
             Action::ToggleProcessStatus(idx) => {
                 if let Some(proc) = state.processes.get_mut(idx) {
                     match proc.status {
                         ProcessStatus::Running => proc.status = ProcessStatus::Stopped,
                         ProcessStatus::Stopped => proc.status = ProcessStatus::Running,
-                        _ => {}
+                        _ => {},
                     }
                 }
-            }
+            },
             Action::KillProcess(idx) => {
                 if let Some(proc) = state.processes.get_mut(idx) {
                     if proc.status == ProcessStatus::Running
@@ -158,7 +158,7 @@ pub fn apply_actions(state: &mut DemoState, actions: Vec<Action>) {
                         proc.exit_code = Some(-9);
                     }
                 }
-            }
+            },
             Action::RemoveProcess(idx) => {
                 if idx < state.processes.len() {
                     state.processes.remove(idx);
@@ -167,7 +167,7 @@ pub fn apply_actions(state: &mut DemoState, actions: Vec<Action>) {
                         state.selected_process -= 1;
                     }
                 }
-            }
+            },
 
             Action::AddMessage(msg) => state.messages.push(msg),
             Action::ClearMessages => state.messages.clear(),
@@ -177,18 +177,18 @@ pub fn apply_actions(state: &mut DemoState, actions: Vec<Action>) {
                 } else {
                     state.scroll_offset = state.scroll_offset.saturating_sub((-delta) as u16);
                 }
-            }
+            },
 
             Action::StartStreaming => {
                 state.streaming = Some(String::new());
                 state.stream_index = 0;
-            }
+            },
             Action::ProgressStreaming(chunk) => {
                 if let Some(ref mut s) = state.streaming {
                     s.push_str(&chunk);
                 }
                 state.stream_index += 1;
-            }
+            },
             Action::CompleteStreaming(response) => {
                 state.streaming = None;
                 state.stream_index = 0;
@@ -200,7 +200,7 @@ pub fn apply_actions(state: &mut DemoState, actions: Vec<Action>) {
                 state
                     .messages
                     .push(ChatMessage::new("assistant", &response, &timestamp));
-            }
+            },
             Action::AddToolExecution(tool) => state.tools.push(tool),
             Action::ProgressTool(idx) => {
                 if let Some(tool) = state.tools.get_mut(idx) {
@@ -209,7 +209,7 @@ pub fn apply_actions(state: &mut DemoState, actions: Vec<Action>) {
                     }
                     tool.duration_ms = Some(tool.duration_ms.unwrap() + 100);
                 }
-            }
+            },
             Action::CompleteTool(idx, content) => {
                 if let Some(tool) = state.tools.get_mut(idx) {
                     tool.status = ToolStatus::Success;
@@ -224,30 +224,30 @@ pub fn apply_actions(state: &mut DemoState, actions: Vec<Action>) {
                         .messages
                         .push(ChatMessage::tool(&tool.name, &content, &timestamp));
                 }
-            }
+            },
 
             Action::StartListening => {
                 state.listening = true;
                 state.listen_index = 0;
                 state.listen_log.clear();
-            }
+            },
             Action::StopListening => {
                 state.listening = false;
                 state.listen_index = 0;
-            }
+            },
             Action::ProgressListening(transcript) => {
                 state.listen_index += 1;
                 state.listen_log.push(transcript);
                 if state.listen_log.len() > 6 {
                     state.listen_log.remove(0);
                 }
-            }
+            },
             Action::AddListenLog(msg) => {
                 state.listen_log.push(msg);
                 if state.listen_log.len() > 6 {
                     state.listen_log.remove(0);
                 }
-            }
+            },
 
             Action::ChangeFocus(panel) => {
                 state.focus = panel;
@@ -256,7 +256,7 @@ pub fn apply_actions(state: &mut DemoState, actions: Vec<Action>) {
                 } else {
                     state.editor.focused = false;
                 }
-            }
+            },
             Action::ResetScroll => state.scroll_offset = 0,
 
             Action::NextOnboardingStep => {
@@ -268,7 +268,7 @@ pub fn apply_actions(state: &mut DemoState, actions: Vec<Action>) {
                     state.onboarding.step = OnboardingStep::Confirm;
                     state.onboarding.confirm_cursor = 0;
                 }
-            }
+            },
             Action::PrevOnboardingStep => {
                 if state.onboarding.step == OnboardingStep::Model {
                     state.onboarding.step = OnboardingStep::Provider;
@@ -276,19 +276,19 @@ pub fn apply_actions(state: &mut DemoState, actions: Vec<Action>) {
                 } else if state.onboarding.step == OnboardingStep::Confirm {
                     state.onboarding.step = OnboardingStep::Model;
                 }
-            }
+            },
             Action::SelectProvider(idx) => {
                 state.onboarding.selected_provider = idx;
                 state.onboarding.reset_model_cursor();
-            }
+            },
             Action::SelectModelKind(idx) => state.onboarding.selected_kind = idx,
             Action::ToggleVoice => state.onboarding.voice_enabled = !state.onboarding.voice_enabled,
             Action::ToggleFileWrite => {
                 let _ = toggle_file_write(&mut state.onboarding.selected_tools);
-            }
+            },
             Action::CyclePolicy => {
                 state.onboarding.policy_mode = state.onboarding.policy_mode.next()
-            }
+            },
             Action::ShowPolicyModal => state.onboarding.show_policy_modal = true,
             Action::HidePolicyModal => state.onboarding.show_policy_modal = false,
             Action::FinalizeOnboarding => finalize_onboarding(state),
@@ -298,27 +298,27 @@ pub fn apply_actions(state: &mut DemoState, actions: Vec<Action>) {
                 state.reasoning[0] = r0;
                 state.reasoning[1] = r1;
                 state.reasoning[2] = r2;
-            }
+            },
             Action::UpdateIdleReasoning(r0, r1, r2) => {
                 state.reasoning[0] = r0;
                 state.reasoning[1] = r1;
                 state.reasoning[2] = r2;
-            }
+            },
             Action::UpdateStreamingReasoning(r0, r1, r2) => {
                 state.reasoning[0] = r0;
                 state.reasoning[1] = r1;
                 state.reasoning[2] = r2;
-            }
+            },
             Action::UpdateToolReasoning(r0, r1, r2) => {
                 state.reasoning[0] = r0;
                 state.reasoning[1] = r1;
                 state.reasoning[2] = r2;
-            }
+            },
             Action::UpdateListeningReasoning(r0, r1, r2) => {
                 state.reasoning[0] = r0;
                 state.reasoning[1] = r1;
                 state.reasoning[2] = r2;
-            }
+            },
         }
     }
 }
@@ -365,35 +365,35 @@ pub fn handle_event_pure(event: Event, state: &DemoState) -> (Vec<Action>, bool)
                     KeyCode::Esc | KeyCode::Char('q') => {
                         actions.push(Action::CloseLogViewer);
                         return (actions, true);
-                    }
+                    },
                     KeyCode::Up | KeyCode::Char('k') => {
                         actions.push(Action::ScrollLogs(1));
                         return (actions, true);
-                    }
+                    },
                     KeyCode::Down | KeyCode::Char('j') => {
                         actions.push(Action::ScrollLogs(-1));
                         return (actions, true);
-                    }
+                    },
                     KeyCode::PageUp => {
                         actions.push(Action::ScrollLogs(10));
                         return (actions, true);
-                    }
+                    },
                     KeyCode::PageDown => {
                         actions.push(Action::ScrollLogs(-10));
                         return (actions, true);
-                    }
+                    },
                     KeyCode::Char('g') => {
                         // Jump to top (oldest logs)
                         if let Some(proc) = state.processes.get(proc_idx) {
                             actions.push(Action::ScrollLogs(proc.output_lines.len() as i32));
                         }
                         return (actions, true);
-                    }
+                    },
                     KeyCode::Char('G') => {
                         // Jump to bottom (newest logs)
                         actions.push(Action::ScrollLogs(-(state.log_scroll as i32)));
                         return (actions, true);
-                    }
+                    },
                     _ => return (actions, true), // Consume all keys when log view is open
                 }
             }
@@ -404,7 +404,7 @@ pub fn handle_event_pure(event: Event, state: &DemoState) -> (Vec<Action>, bool)
                     KeyCode::Esc => {
                         actions.push(Action::CloseOverlays);
                         return (actions, true);
-                    }
+                    },
                     KeyCode::Up | KeyCode::Char('k') => {
                         if state.show_process_panel {
                             actions.push(Action::SelectProcess(
@@ -416,7 +416,7 @@ pub fn handle_event_pure(event: Event, state: &DemoState) -> (Vec<Action>, bool)
                             ));
                         }
                         return (actions, true);
-                    }
+                    },
                     KeyCode::Down | KeyCode::Char('j') => {
                         if state.show_process_panel {
                             let max = state.processes.len().saturating_sub(1);
@@ -428,7 +428,7 @@ pub fn handle_event_pure(event: Event, state: &DemoState) -> (Vec<Action>, bool)
                                 .push(Action::SelectSession((state.selected_session + 1).min(max)));
                         }
                         return (actions, true);
-                    }
+                    },
                     KeyCode::Enter => {
                         if state.show_history && state.selected_session < state.sessions.len() {
                             if state.selected_session != state.current_session {
@@ -452,7 +452,7 @@ pub fn handle_event_pure(event: Event, state: &DemoState) -> (Vec<Action>, bool)
                             }
                         }
                         return (actions, true);
-                    }
+                    },
                     KeyCode::Char('s') if state.show_process_panel => {
                         if state.selected_process < state.processes.len() {
                             actions.push(Action::ToggleProcessStatus(state.selected_process));
@@ -469,7 +469,7 @@ pub fn handle_event_pure(event: Event, state: &DemoState) -> (Vec<Action>, bool)
                             }
                         }
                         return (actions, true);
-                    }
+                    },
                     KeyCode::Char('x') if state.show_process_panel => {
                         if state.selected_process < state.processes.len() {
                             actions.push(Action::KillProcess(state.selected_process));
@@ -481,7 +481,7 @@ pub fn handle_event_pure(event: Event, state: &DemoState) -> (Vec<Action>, bool)
                             }
                         }
                         return (actions, true);
-                    }
+                    },
                     KeyCode::Char('d') if state.show_process_panel => {
                         if state.selected_process < state.processes.len() {
                             if let Some(proc) = state.processes.get(state.selected_process) {
@@ -498,17 +498,17 @@ pub fn handle_event_pure(event: Event, state: &DemoState) -> (Vec<Action>, bool)
                             }
                         }
                         return (actions, true);
-                    }
+                    },
                     _ => return (actions, true), // Consume all keys when overlay is open
                 }
             }
-        }
+        },
         Event::Tick => {
             // Will be handled by on_tick_pure
-        }
+        },
         _ => {
             consumed = false;
-        }
+        },
     }
 
     (actions, consumed)
@@ -525,13 +525,13 @@ fn handle_onboarding_event_pure(event: Event, state: &DemoState) -> (Vec<Action>
                     actions.push(Action::SelectProvider(
                         state.onboarding.selected_provider.saturating_sub(1),
                     ));
-                }
+                },
                 KeyCode::Down | KeyCode::Char('j') => {
                     let max = state.onboarding.providers.len().saturating_sub(1);
                     actions.push(Action::SelectProvider(
                         (state.onboarding.selected_provider + 1).min(max),
                     ));
-                }
+                },
                 KeyCode::Enter => {
                     actions.push(Action::NextOnboardingStep);
                     if let Some(provider) = state.onboarding.current_provider() {
@@ -541,42 +541,42 @@ fn handle_onboarding_event_pure(event: Event, state: &DemoState) -> (Vec<Action>
                             models, provider.name
                         )));
                     }
-                }
-                _ => {}
+                },
+                _ => {},
             },
             OnboardingStep::Model => match key.code {
                 KeyCode::Enter => {
                     if state.onboarding.current_model().is_some() {
                         actions.push(Action::NextOnboardingStep);
                     }
-                }
+                },
                 KeyCode::Esc | KeyCode::Left => {
                     actions.push(Action::PrevOnboardingStep);
-                }
-                _ => {}
+                },
+                _ => {},
             },
             OnboardingStep::Confirm => match key.code {
                 KeyCode::Enter | KeyCode::Char(' ') => match state.onboarding.confirm_cursor {
                     0 => {
                         actions.push(Action::ToggleVoice);
-                    }
+                    },
                     1 => {
                         actions.push(Action::ToggleFileWrite);
-                    }
+                    },
                     2 => {
                         actions.push(Action::CyclePolicy);
-                    }
+                    },
                     _ => {
                         actions.push(Action::FinalizeOnboarding);
-                    }
+                    },
                 },
                 KeyCode::Char('p') => {
                     actions.push(Action::ShowPolicyModal);
-                }
-                _ => {}
+                },
+                _ => {},
             },
         },
-        _ => {}
+        _ => {},
     }
 
     (actions, true)
@@ -620,35 +620,35 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                     KeyCode::Esc | KeyCode::Char('q') => {
                         state.viewing_logs = None;
                         return true;
-                    }
+                    },
                     KeyCode::Up | KeyCode::Char('k') => {
                         state.log_scroll = state.log_scroll.saturating_add(1);
                         return true;
-                    }
+                    },
                     KeyCode::Down | KeyCode::Char('j') => {
                         state.log_scroll = state.log_scroll.saturating_sub(1);
                         return true;
-                    }
+                    },
                     KeyCode::PageUp => {
                         state.log_scroll = state.log_scroll.saturating_add(10);
                         return true;
-                    }
+                    },
                     KeyCode::PageDown => {
                         state.log_scroll = state.log_scroll.saturating_sub(10);
                         return true;
-                    }
+                    },
                     KeyCode::Char('g') => {
                         // Jump to top (oldest logs)
                         if let Some(proc) = state.processes.get(proc_idx) {
                             state.log_scroll = proc.output_lines.len().saturating_sub(1);
                         }
                         return true;
-                    }
+                    },
                     KeyCode::Char('G') => {
                         // Jump to bottom (newest logs)
                         state.log_scroll = 0;
                         return true;
-                    }
+                    },
                     _ => return true, // Consume all keys when log view is open
                 }
             }
@@ -660,7 +660,7 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                         state.show_process_panel = false;
                         state.show_history = false;
                         return true;
-                    }
+                    },
                     KeyCode::Up | KeyCode::Char('k') => {
                         if state.show_process_panel {
                             state.selected_process = state.selected_process.saturating_sub(1);
@@ -668,7 +668,7 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                             state.selected_session = state.selected_session.saturating_sub(1);
                         }
                         return true;
-                    }
+                    },
                     KeyCode::Down | KeyCode::Char('j') => {
                         if state.show_process_panel {
                             let max = state.processes.len().saturating_sub(1);
@@ -678,7 +678,7 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                             state.selected_session = (state.selected_session + 1).min(max);
                         }
                         return true;
-                    }
+                    },
                     KeyCode::Enter => {
                         if state.show_history && state.selected_session < state.sessions.len() {
                             // Switch to selected session
@@ -718,7 +718,7 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                             }
                         }
                         return true;
-                    }
+                    },
                     KeyCode::Char('s') if state.show_process_panel => {
                         // Toggle stop/continue for selected process
                         if state.selected_process < state.processes.len() {
@@ -731,16 +731,16 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                                         proc.pid,
                                         truncate(&proc.command, 30)
                                     );
-                                }
+                                },
                                 ProcessStatus::Stopped => {
                                     proc.status = ProcessStatus::Running;
                                     state.status = format!("Continued PID {}", proc.pid);
-                                }
-                                _ => {}
+                                },
+                                _ => {},
                             }
                         }
                         return true;
-                    }
+                    },
                     KeyCode::Char('x') if state.show_process_panel => {
                         // Kill selected process (x for terminate)
                         if state.selected_process < state.processes.len() {
@@ -754,7 +754,7 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                             }
                         }
                         return true;
-                    }
+                    },
                     KeyCode::Char('d') if state.show_process_panel => {
                         // Remove completed/failed process from list
                         if state.selected_process < state.processes.len() {
@@ -773,7 +773,7 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                             }
                         }
                         return true;
-                    }
+                    },
                     _ => return true, // Consume all keys when overlay is open
                 }
             }
@@ -791,7 +791,7 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                                     .to_string();
                         }
                         return true;
-                    }
+                    },
                     KeyCode::Char('h') => {
                         // Toggle history panel
                         state.show_history = !state.show_history;
@@ -801,18 +801,18 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                                 "Session history (↑↓ select, Enter switch, Esc close)".to_string();
                         }
                         return true;
-                    }
+                    },
                     KeyCode::Char('l') => {
                         // Clear chat
                         state.messages.clear();
                         state.status = "Chat cleared".to_string();
                         return true;
-                    }
+                    },
                     KeyCode::Char('a') => {
                         // Toggle mock listening mode
                         toggle_listening(state);
                         return true;
-                    }
+                    },
                     KeyCode::Char('r') => {
                         // Simulate tool running
                         state.tools.push(ToolExecution {
@@ -823,7 +823,7 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                         state.reasoning[1] = "◆ Tools: rg (running...)".to_string();
                         state.status = "Running tool...".to_string();
                         return true;
-                    }
+                    },
                     KeyCode::Char('s') => {
                         // Start streaming simulation
                         if state.streaming.is_none() {
@@ -832,7 +832,7 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                             state.status = "Streaming...".to_string();
                         }
                         return true;
-                    }
+                    },
                     KeyCode::Char('p') => {
                         // Simulate model prompting for user input
                         let timestamp = format!(
@@ -849,8 +849,8 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                         ));
                         state.status = "Awaiting user response...".to_string();
                         return true;
-                    }
-                    _ => {}
+                    },
+                    _ => {},
                 }
             }
 
@@ -861,12 +861,12 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                         let count = filtered_command_count(state);
                         state.slash_menu.next(count);
                         return true;
-                    }
+                    },
                     KeyCode::Up => {
                         let count = filtered_command_count(state);
                         state.slash_menu.prev(count);
                         return true;
-                    }
+                    },
                     KeyCode::Tab => {
                         if complete_slash_command(state) {
                             return true;
@@ -874,13 +874,13 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                         let count = filtered_command_count(state);
                         state.slash_menu.next(count);
                         return true;
-                    }
+                    },
                     KeyCode::BackTab => {
                         let count = filtered_command_count(state);
                         state.slash_menu.prev(count);
                         return true;
-                    }
-                    _ => {}
+                    },
+                    _ => {},
                 }
             }
 
@@ -899,7 +899,7 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                             } else if !state.editor.show_slash_menu && was_showing {
                                 state.slash_menu.hide();
                             }
-                        }
+                        },
                         EditorAction::Submit(text) => {
                             // If input is a slash command, execute it directly
                             let trimmed = text.trim();
@@ -929,24 +929,24 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                                 state.stream_index = 0;
                                 state.status = "Generating response...".to_string();
                             }
-                        }
+                        },
                         EditorAction::SlashCommand(cmd) => {
                             // Execute the slash command
                             execute_slash_command(&cmd, state);
                             state.editor.clear();
                             state.slash_menu.hide();
-                        }
+                        },
                         EditorAction::SlashMenuNext => {
                             let count = filtered_command_count(state);
                             state.slash_menu.next(count);
-                        }
+                        },
                         EditorAction::SlashMenuPrev => {
                             let count = filtered_command_count(state);
                             state.slash_menu.prev(count);
-                        }
+                        },
                         EditorAction::Escape => {
                             // Do nothing, slash menu already closed
-                        }
+                        },
                         EditorAction::Ignored => {
                             // Handle keys not handled by editor
                             match key.code {
@@ -954,25 +954,25 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                                     // Switch to chat panel
                                     state.focus = Panel::Agent;
                                     state.editor.focused = false;
-                                }
+                                },
                                 KeyCode::PageUp => {
                                     state.scroll_offset = state.scroll_offset.saturating_add(5);
-                                }
+                                },
                                 KeyCode::PageDown => {
                                     state.scroll_offset = state.scroll_offset.saturating_sub(5);
-                                }
-                                _ => {}
+                                },
+                                _ => {},
                             }
-                        }
+                        },
                     }
-                }
+                },
                 Panel::Agent => {
                     match key.code {
                         KeyCode::Tab => {
                             // Tab always switches to input
                             state.focus = Panel::Input;
                             state.editor.focused = true;
-                        }
+                        },
                         KeyCode::Down | KeyCode::Char('j') => {
                             // Scroll down, or switch to input if at bottom
                             if state.scroll_offset > 0 {
@@ -981,27 +981,27 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                                 state.focus = Panel::Input;
                                 state.editor.focused = true;
                             }
-                        }
+                        },
                         KeyCode::Up | KeyCode::Char('k') => {
                             state.scroll_offset = state.scroll_offset.saturating_add(1);
-                        }
+                        },
                         KeyCode::PageUp => {
                             state.scroll_offset = state.scroll_offset.saturating_add(10);
-                        }
+                        },
                         KeyCode::PageDown => {
                             state.scroll_offset = state.scroll_offset.saturating_sub(10);
-                        }
+                        },
                         KeyCode::Char('g') => {
                             state.scroll_offset = 100; // Top
-                        }
+                        },
                         KeyCode::Char('G') => {
                             state.scroll_offset = 0; // Bottom
-                        }
-                        _ => {}
+                        },
+                        _ => {},
                     }
-                }
+                },
             }
-        }
+        },
         Event::Paste(_) => {
             // Handle paste when input is focused
             if state.focus == Panel::Input {
@@ -1013,18 +1013,18 @@ pub fn handle_event(event: Event, state: &mut DemoState) -> bool {
                         } else if !state.editor.show_slash_menu && was_showing {
                             state.slash_menu.hide();
                         }
-                    }
-                    _ => {}
+                    },
+                    _ => {},
                 }
             }
-        }
+        },
         Event::Resize { .. } => {
             // Terminal will handle resize
-        }
+        },
         Event::Tick => {
             // Handle tick for animations
-        }
-        _ => {}
+        },
+        _ => {},
     }
 
     true
@@ -1042,13 +1042,13 @@ fn handle_onboarding_event(event: Event, state: &mut DemoState) -> bool {
                     state.onboarding.selected_provider =
                         state.onboarding.selected_provider.saturating_sub(1);
                     state.onboarding.reset_model_cursor();
-                }
+                },
                 KeyCode::Down | KeyCode::Char('j') => {
                     let max = state.onboarding.providers.len().saturating_sub(1);
                     state.onboarding.selected_provider =
                         (state.onboarding.selected_provider + 1).min(max);
                     state.onboarding.reset_model_cursor();
-                }
+                },
                 KeyCode::Enter => {
                     state.onboarding.step = OnboardingStep::Model;
                     state.onboarding.reset_model_cursor();
@@ -1058,8 +1058,8 @@ fn handle_onboarding_event(event: Event, state: &mut DemoState) -> bool {
                         state.status =
                             format!("Pulled {} models for {} (step 2/3)", models, provider.name);
                     }
-                }
-                _ => {}
+                },
+                _ => {},
             },
             OnboardingStep::Model => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -1073,15 +1073,15 @@ fn handle_onboarding_event(event: Event, state: &mut DemoState) -> bool {
                         let new_idx = current.saturating_sub(1);
                         state.onboarding.selected_models.insert(kind, new_idx);
                     }
-                }
+                },
                 KeyCode::Left => {
                     state.onboarding.selected_kind =
                         state.onboarding.selected_kind.saturating_sub(1);
-                }
+                },
                 KeyCode::Right => {
                     let max = state.onboarding.provider_kinds().len().saturating_sub(1);
                     state.onboarding.selected_kind = (state.onboarding.selected_kind + 1).min(max);
-                }
+                },
                 KeyCode::Down | KeyCode::Char('j') => {
                     if let Some(kind) = state.onboarding.current_kind() {
                         let models = state.onboarding.models_for_current();
@@ -1101,7 +1101,7 @@ fn handle_onboarding_event(event: Event, state: &mut DemoState) -> bool {
                                 .insert(kind, (current + 1).min(max));
                         }
                     }
-                }
+                },
                 KeyCode::Enter => {
                     let model_name = state.onboarding.current_model().map(|m| m.name.clone());
                     if let Some(model_name) = model_name {
@@ -1115,34 +1115,34 @@ fn handle_onboarding_event(event: Event, state: &mut DemoState) -> bool {
                     } else {
                         state.status = "No models detected for this provider".to_string();
                     }
-                }
+                },
                 KeyCode::Esc | KeyCode::Left => {
                     state.onboarding.step = OnboardingStep::Provider;
                     state.onboarding.reset_model_cursor();
                     state.status = "Back to provider selection (step 1/3)".to_string();
-                }
-                _ => {}
+                },
+                _ => {},
             },
             OnboardingStep::Confirm => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     state.onboarding.confirm_cursor =
                         state.onboarding.confirm_cursor.saturating_sub(1);
-                }
+                },
                 KeyCode::Down | KeyCode::Char('j') => {
                     let max = state.onboarding.confirm_options_len().saturating_sub(1);
                     state.onboarding.confirm_cursor =
                         (state.onboarding.confirm_cursor + 1).min(max);
-                }
+                },
                 KeyCode::Esc | KeyCode::Left => {
                     state.onboarding.step = OnboardingStep::Model;
                     state.status = "Back to model selection (step 2/3)".to_string();
-                }
+                },
                 KeyCode::Char('p') => {
                     state.onboarding.show_policy_modal = true;
                     state.status =
                         "Policy editor open (←/→ policy, t toggle file_write, Enter to close)"
                             .to_string();
-                }
+                },
                 KeyCode::Enter | KeyCode::Char(' ') => match state.onboarding.confirm_cursor {
                     0 => {
                         state.onboarding.voice_enabled = !state.onboarding.voice_enabled;
@@ -1154,7 +1154,7 @@ fn handle_onboarding_event(event: Event, state: &mut DemoState) -> bool {
                                 "disabled"
                             }
                         );
-                    }
+                    },
                     1 => {
                         let enabled = toggle_file_write(&mut state.onboarding.selected_tools);
                         state.status = if enabled {
@@ -1162,17 +1162,17 @@ fn handle_onboarding_event(event: Event, state: &mut DemoState) -> bool {
                         } else {
                             "Removed file_write tool (demo)".to_string()
                         };
-                    }
+                    },
                     2 => {
                         state.onboarding.policy_mode = state.onboarding.policy_mode.next();
                         state.status = format!("Policy: {}", state.onboarding.policy_mode.label());
-                    }
+                    },
                     _ => finalize_onboarding(state),
                 },
-                _ => {}
+                _ => {},
             },
         },
-        _ => {}
+        _ => {},
     }
 
     true
@@ -1194,7 +1194,7 @@ fn handle_policy_modal_event(event: Event, state: &mut DemoState) -> bool {
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') => {
                 state.onboarding.policy_mode = state.onboarding.policy_mode.next();
                 state.status = format!("Policy set to {}", state.onboarding.policy_mode.label());
-            }
+            },
             KeyCode::Char('t') => {
                 let enabled = toggle_file_write(&mut state.onboarding.selected_tools);
                 state.status = if enabled {
@@ -1202,14 +1202,14 @@ fn handle_policy_modal_event(event: Event, state: &mut DemoState) -> bool {
                 } else {
                     "Removed file_write tool (policy editor)".to_string()
                 };
-            }
+            },
             KeyCode::Enter | KeyCode::Esc => {
                 state.onboarding.show_policy_modal = false;
                 state.status = "Policy editor closed".to_string();
-            }
-            _ => {}
+            },
+            _ => {},
         },
-        _ => {}
+        _ => {},
     }
 
     true
@@ -1374,14 +1374,14 @@ pub fn on_tick(state: &mut DemoState) {
                          → crates/spec-ai-cli/src/main.rs: fn main()\n\
                          → crates/spec-ai-api/src/lib.rs: pub fn run()\n\
                          Showing top matches..."
-                    }
+                    },
                     "file_read" => {
                         "Reading: crates/spec-ai-tui/src/lib.rs (first 40 lines)\n\
                          use spec_ai_tui::app::App;\n\
                          use spec_ai_tui::buffer::Buffer;\n\
                          use spec_ai_tui::geometry::Rect;\n\
                          pub struct DemoApp; ..."
-                    }
+                    },
                     _ => "Tool execution finished successfully.",
                 };
                 state
@@ -1457,17 +1457,17 @@ pub fn on_tick(state: &mut DemoState) {
                     state.reasoning[0] = "◇ Ready".to_string();
                     state.reasoning[1] = waiting_hint.to_string();
                     state.reasoning[2] = proc_info;
-                }
+                },
                 1 => {
                     state.reasoning[0] = "◇ Idle".to_string();
                     state.reasoning[1] = context_hint.to_string();
                     state.reasoning[2] = messages_hint;
-                }
+                },
                 _ => {
                     state.reasoning[0] = "◇ Ready".to_string();
                     state.reasoning[1] = tools_hint;
                     state.reasoning[2] = shortcuts_hint.to_string();
-                }
+                },
             }
         }
     }
@@ -1592,17 +1592,17 @@ fn execute_slash_command(cmd: &str, state: &mut DemoState) {
                 &timestamp,
             ));
             state.status = "Help displayed".to_string();
-        }
+        },
         "clear" => {
             state.messages.clear();
             state.status = "Chat cleared".to_string();
-        }
+        },
         "model" => {
             state.status = "Model selection not implemented".to_string();
-        }
+        },
         "theme" => {
             state.status = "Theme selection not implemented".to_string();
-        }
+        },
         "tools" => {
             state.messages.push(ChatMessage::new(
                 "system",
@@ -1613,13 +1613,13 @@ fn execute_slash_command(cmd: &str, state: &mut DemoState) {
                 &timestamp,
             ));
             state.status = "Tools listed".to_string();
-        }
+        },
         "listen" => {
             toggle_listening(state);
-        }
+        },
         _ => {
             state.status = format!("Unknown command: /{}", selected_cmd);
-        }
+        },
     }
 }
 

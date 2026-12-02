@@ -37,17 +37,17 @@ pub fn handle_event(
                     KeyCode::Char('s') => {
                         let _ = backend_tx.send(BackendRequest::SpeechToggle { mode: None });
                         return true;
-                    }
+                    },
                     KeyCode::Char('o') => {
                         state.activities_expanded = !state.activities_expanded;
                         return true;
-                    }
+                    },
                     KeyCode::Char('l') if state.pending_approval.is_none() => {
                         state.clear_chat();
                         state.status = "Chat cleared".into();
                         return true;
-                    }
-                    _ => {}
+                    },
+                    _ => {},
                 }
             }
 
@@ -75,20 +75,20 @@ pub fn handle_event(
                 PanelFocus::Input => handle_input_key(&event, key, state, backend_tx),
                 PanelFocus::Chat => handle_chat_key(key, state),
             }
-        }
+        },
         Event::Paste(_) if state.focus == PanelFocus::Input => {
             let was_showing = state.editor.show_slash_menu;
             if let EditorAction::Handled = state.editor.handle_event(&event) {
                 sync_slash_menu_visibility(state, was_showing);
             }
-        }
+        },
         Event::Tick => {
             on_tick(state);
-        }
+        },
         Event::Resize { .. } => {
             state.drain_backend_events();
-        }
-        _ => {}
+        },
+        _ => {},
     }
 
     !state.quit
@@ -108,21 +108,21 @@ fn handle_chat_key(key: &KeyEvent, state: &mut AppState) {
                 state.focus = PanelFocus::Input;
                 state.editor.focused = true;
             }
-        }
+        },
         KeyCode::Up | KeyCode::Char('k') => {
             state.scroll_offset = state.scroll_offset.saturating_add(1);
-        }
+        },
         KeyCode::PageUp => {
             state.scroll_offset = state.scroll_offset.saturating_add(8);
-        }
+        },
         KeyCode::PageDown => {
             state.scroll_offset = state.scroll_offset.saturating_sub(8);
-        }
+        },
         KeyCode::Tab => {
             state.focus = PanelFocus::Input;
             state.editor.focused = true;
-        }
-        _ => {}
+        },
+        _ => {},
     }
 }
 
@@ -141,11 +141,11 @@ fn handle_input_key(
                     state.pending_images.len()
                 );
                 return;
-            }
-            Ok(None) => {}
+            },
+            Ok(None) => {},
             Err(err) => {
                 state.status = format!("Status: clipboard image error: {}", err);
-            }
+            },
         }
     }
 
@@ -153,53 +153,53 @@ fn handle_input_key(
     match state.editor.handle_event(event) {
         EditorAction::Handled => {
             sync_slash_menu_visibility(state, was_showing);
-        }
+        },
         EditorAction::Submit(text) => {
             submit_text(state, backend_tx, text);
-        }
+        },
         EditorAction::SlashCommand(cmd) => {
             submit_text(state, backend_tx, format!("/{}", cmd));
-        }
+        },
         EditorAction::SlashMenuNext => {
             if complete_slash_command(state) {
                 return;
             }
             let count = filtered_command_count(state);
             state.slash_menu.next(count);
-        }
+        },
         EditorAction::SlashMenuPrev => {
             let count = filtered_command_count(state);
             state.slash_menu.prev(count);
-        }
+        },
         EditorAction::Escape => {
             state.editor.show_slash_menu = false;
             state.editor.slash_query.clear();
             state.slash_menu.hide();
-        }
+        },
         EditorAction::Ignored => match key.code {
             KeyCode::Up if !state.editor.show_slash_menu => {
                 state.focus = PanelFocus::Chat;
                 state.editor.focused = false;
-            }
+            },
             KeyCode::Up if state.editor.show_slash_menu => {
                 let count = filtered_command_count(state);
                 state.slash_menu.prev(count);
-            }
+            },
             KeyCode::Down if state.editor.show_slash_menu => {
                 let count = filtered_command_count(state);
                 state.slash_menu.next(count);
-            }
+            },
             KeyCode::PageUp => {
                 state.scroll_offset = state.scroll_offset.saturating_add(5);
-            }
+            },
             KeyCode::PageDown => {
                 state.scroll_offset = state.scroll_offset.saturating_sub(5);
-            }
+            },
             KeyCode::Tab => {
                 state.focus = PanelFocus::Chat;
                 state.editor.focused = false;
-            }
-            _ => {}
+            },
+            _ => {},
         },
     }
 }

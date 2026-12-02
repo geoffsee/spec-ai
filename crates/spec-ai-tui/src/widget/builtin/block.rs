@@ -246,10 +246,10 @@ impl Widget for Block {
                 TitleAlignment::Left => area.x + 2,
                 TitleAlignment::Center => {
                     area.x + (area.width.saturating_sub(title_display.len() as u16)) / 2
-                }
+                },
                 TitleAlignment::Right => {
                     area.right().saturating_sub(title_display.len() as u16 + 2)
-                }
+                },
             };
 
             buf.set_string(title_x, area.y, &title_display, self.title_style);

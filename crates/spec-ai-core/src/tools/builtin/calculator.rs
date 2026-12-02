@@ -29,21 +29,21 @@ impl MathTool {
                     anyhow::bail!("Division by zero");
                 }
                 Ok(a / b)
-            }
+            },
             "power" | "**" => Ok(a.powf(b)),
             "modulo" | "%" => {
                 if b == 0.0 {
                     anyhow::bail!("Modulo by zero");
                 }
                 Ok(a % b)
-            }
+            },
             // Unary functions – operate on `a`, ignore `b`
             "sqrt" => {
                 if a < 0.0 {
                     anyhow::bail!("Cannot compute square root of a negative number");
                 }
                 Ok(a.sqrt())
-            }
+            },
             "abs" => Ok(a.abs()),
             "exp" => Ok(a.exp()),
             "ln" => {
@@ -51,19 +51,19 @@ impl MathTool {
                     anyhow::bail!("Natural logarithm is only defined for positive values");
                 }
                 Ok(a.ln())
-            }
+            },
             "log10" => {
                 if a <= 0.0 {
                     anyhow::bail!("Base-10 logarithm is only defined for positive values");
                 }
                 Ok(a.log10())
-            }
+            },
             "log2" => {
                 if a <= 0.0 {
                     anyhow::bail!("Base-2 logarithm is only defined for positive values");
                 }
                 Ok(a.log2())
-            }
+            },
             "sin" => Ok(a.sin()),
             "cos" => Ok(a.cos()),
             "tan" => Ok(a.tan()),
@@ -72,13 +72,13 @@ impl MathTool {
                     anyhow::bail!("asin is only defined for inputs between -1 and 1");
                 }
                 Ok(a.asin())
-            }
+            },
             "acos" => {
                 if !(-1.0..=1.0).contains(&a) {
                     anyhow::bail!("acos is only defined for inputs between -1 and 1");
                 }
                 Ok(a.acos())
-            }
+            },
             "atan" => Ok(a.atan()),
             "sinh" => Ok(a.sinh()),
             "cosh" => Ok(a.cosh()),

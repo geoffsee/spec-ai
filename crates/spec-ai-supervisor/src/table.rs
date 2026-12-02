@@ -199,12 +199,12 @@ impl JobTable {
                 if task.profile.trim().is_empty() {
                     return Err(SupervisorError::Invalid("agent profile is required".into()));
                 }
-            }
+            },
             JobPayload::Process(task) => {
                 if task.program.trim().is_empty() {
                     return Err(SupervisorError::Invalid("program is empty".into()));
                 }
-            }
+            },
         }
         Ok(())
     }
@@ -459,6 +459,45 @@ impl JobTable {
         Ok(record.annotate(kind, now_ms)?)
     }
 
+    fn dependency_status(&self, record: &JobRecord) -> (bool, Option<(JobId, JobState)>) {
+        let mut blocked = false;
+        for dep in &record.depends_on {
+            let Some(dep_record) = self.jobs.get(&dep.job_id) else {
+                return (blocked, Some((dep.job_id.clone(), JobState::Interrupted)));
+            };
+            match edge_status(dep.condition, dep_record) {
+                EdgeStatus::Satisfied => {},
+                EdgeStatus::Pending => blocked = true,
+                EdgeStatus::Unsatisfiable => {
+                    return (blocked, Some((dep.job_id.clone(), dep_record.state)));
+                },
+            }
+        }
+        (blocked, None)
+    }
+
+    fn skip_dependent(
+        &mut self,
+        id: &JobId,
+        (dep_id, dep_state): (JobId, JobState),
+        now_ms: u64,
+    ) -> Option<JobEvent> {
+        let message = format!("dependency {dep_id} ended {dep_state}");
+        let event = self
+            .transition(
+                id,
+                JobState::Skipped,
+                ReasonCode::DependencyFailed,
+                Some(message),
+                now_ms,
+            )
+            .ok()?;
+        if let Some(r) = self.jobs.get_mut(id) {
+            r.cleanup_complete = true;
+        }
+        Some(event)
+    }
+
     /// Advances the dependency network: skips queued jobs whose dependencies
     /// can no longer be satisfied (cascading), and moves ready jobs to
     /// `Starting` while live capacity remains.
@@ -480,42 +519,14 @@ impl JobTable {
                 let Some(record) = self.jobs.get(&id) else {
                     continue;
                 };
-                let mut blocked = false;
-                let mut failed: Option<(JobId, JobState)> = None;
-                for dep in &record.depends_on {
-                    match self.jobs.get(&dep.job_id) {
-                        Some(dep_record) => match edge_status(dep.condition, dep_record) {
-                            EdgeStatus::Satisfied => {}
-                            EdgeStatus::Pending => blocked = true,
-                            EdgeStatus::Unsatisfiable => {
-                                failed = Some((dep.job_id.clone(), dep_record.state));
-                                break;
-                            }
-                        },
-                        None => {
-                            failed = Some((dep.job_id.clone(), JobState::Interrupted));
-                            break;
-                        }
-                    }
-                }
-                if let Some((dep_id, dep_state)) = failed {
-                    let message = format!("dependency {dep_id} ended {dep_state}");
-                    if let Ok(event) = self.transition(
-                        &id,
-                        JobState::Skipped,
-                        ReasonCode::DependencyFailed,
-                        Some(message),
-                        now_ms,
-                    ) {
-                        if let Some(r) = self.jobs.get_mut(&id) {
-                            r.cleanup_complete = true;
-                        }
-                        out.push(Scheduled {
-                            event,
-                            launch: false,
-                        });
-                        skipped_any = true;
-                    }
+                let (blocked, failed) = self.dependency_status(record);
+                if let Some(dependency) = failed {
+                    let event = self.skip_dependent(&id, dependency, now_ms);
+                    skipped_any |= event.is_some();
+                    out.extend(event.map(|event| Scheduled {
+                        event,
+                        launch: false,
+                    }));
                     continue;
                 }
                 if blocked || self.active_count() >= self.config.max_active {
@@ -632,7 +643,7 @@ mod tests {
             Admission::Rejected(r, _) => {
                 assert_eq!(r.state, JobState::Rejected);
                 assert_eq!(r.reason, ReasonCode::CapacityExceeded);
-            }
+            },
             other => panic!("unexpected {other:?}"),
         }
         // Only one may be live at once.

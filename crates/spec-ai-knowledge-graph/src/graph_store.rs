@@ -483,7 +483,7 @@ impl KnowledgeGraphStore {
                 )?;
                 let query = stmt.query(params![session_id, src, tgt])?;
                 Self::collect_graph_edges(query)?
-            }
+            },
             (Some(src), None) => {
                 let mut stmt = conn.prepare(
                     "SELECT id, session_id, source_id, target_id, edge_type, predicate, properties, weight,
@@ -492,7 +492,7 @@ impl KnowledgeGraphStore {
                 )?;
                 let query = stmt.query(params![session_id, src])?;
                 Self::collect_graph_edges(query)?
-            }
+            },
             (None, Some(tgt)) => {
                 let mut stmt = conn.prepare(
                     "SELECT id, session_id, source_id, target_id, edge_type, predicate, properties, weight,
@@ -501,7 +501,7 @@ impl KnowledgeGraphStore {
                 )?;
                 let query = stmt.query(params![session_id, tgt])?;
                 Self::collect_graph_edges(query)?
-            }
+            },
             (None, None) => {
                 let mut stmt = conn.prepare(
                     "SELECT id, session_id, source_id, target_id, edge_type, predicate, properties, weight,
@@ -510,7 +510,7 @@ impl KnowledgeGraphStore {
                 )?;
                 let query = stmt.query(params![session_id])?;
                 Self::collect_graph_edges(query)?
-            }
+            },
         };
 
         Ok(edges)
@@ -709,30 +709,25 @@ impl KnowledgeGraphStore {
             let edges = match direction {
                 TraversalDirection::Outgoing => {
                     self.list_graph_edges(session_id, Some(current_id), None)?
-                }
+                },
                 TraversalDirection::Incoming => {
                     self.list_graph_edges(session_id, None, Some(current_id))?
-                }
+                },
                 TraversalDirection::Both => {
                     let mut out_edges =
                         self.list_graph_edges(session_id, Some(current_id), None)?;
                     let in_edges = self.list_graph_edges(session_id, None, Some(current_id))?;
                     out_edges.extend(in_edges);
                     out_edges
-                }
+                },
             };
 
             for edge in edges {
                 let next_id = match direction {
                     TraversalDirection::Outgoing => edge.target_id,
                     TraversalDirection::Incoming => edge.source_id,
-                    TraversalDirection::Both => {
-                        if edge.source_id == current_id {
-                            edge.target_id
-                        } else {
-                            edge.source_id
-                        }
-                    }
+                    TraversalDirection::Both if edge.source_id == current_id => edge.target_id,
+                    TraversalDirection::Both => edge.source_id,
                 };
 
                 if !visited.contains(&next_id) {
@@ -1240,7 +1235,7 @@ impl KnowledgeGraphStore {
                         .and_then(|v| v.as_u64())
                         .or(Some(60)),
                 })
-            }
+            },
             Err(duckdb::Error::QueryReturnedNoRows) => Ok(GraphSyncConfig::default()),
             Err(e) => Err(e.into()),
         }

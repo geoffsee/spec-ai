@@ -113,19 +113,21 @@ impl BootstrapPlugin for UniversalCodePlugin {
 
 impl UniversalCodePlugin {
     fn contains_code_files(&self, repo_root: &Path) -> bool {
-        if let Ok(entries) = fs::read_dir(repo_root) {
-            for entry in entries.flatten() {
-                if let Ok(metadata) = entry.metadata() {
-                    if metadata.is_file() {
-                        if let Some(ext) = entry.path().extension() {
-                            if let Some(ext_str) = ext.to_str() {
-                                if CODE_EXTENSIONS.contains(&ext_str.to_lowercase().as_str()) {
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                }
+        let Ok(entries) = fs::read_dir(repo_root) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.is_file()
+                && entry
+                    .path()
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| CODE_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
+            {
+                return true;
             }
         }
         false
@@ -183,36 +185,34 @@ impl UniversalCodePlugin {
             let rel_path = self.to_relative_string(path, repo_root);
 
             // Classify by extension
-            if let Some(ext) = path.extension() {
-                if let Some(ext_str) = ext.to_str() {
-                    let lower_ext = ext_str.to_lowercase();
+            if let Some(ext_str) = path.extension().and_then(|ext| ext.to_str()) {
+                let lower_ext = ext_str.to_lowercase();
 
-                    // Detect language
-                    let lang = match lower_ext.as_str() {
-                        "rs" => "rust",
-                        "py" => "python",
-                        "ts" | "tsx" => "typescript",
-                        "js" | "jsx" => "javascript",
-                        "go" => "go",
-                        "java" => "java",
-                        "cpp" | "cc" | "cxx" => "c++",
-                        "c" => "c",
-                        "rb" => "ruby",
-                        "php" => "php",
-                        "swift" => "swift",
-                        "kt" => "kotlin",
-                        "cs" => "csharp",
-                        "h" | "hpp" => "c/c++",
-                        _ => continue,
-                    };
-                    *language_counts.entry(lang.to_string()).or_insert(0) += 1;
+                // Detect language
+                let lang = match lower_ext.as_str() {
+                    "rs" => "rust",
+                    "py" => "python",
+                    "ts" | "tsx" => "typescript",
+                    "js" | "jsx" => "javascript",
+                    "go" => "go",
+                    "java" => "java",
+                    "cpp" | "cc" | "cxx" => "c++",
+                    "c" => "c",
+                    "rb" => "ruby",
+                    "php" => "php",
+                    "swift" => "swift",
+                    "kt" => "kotlin",
+                    "cs" => "csharp",
+                    "h" | "hpp" => "c/c++",
+                    _ => continue,
+                };
+                *language_counts.entry(lang.to_string()).or_insert(0) += 1;
 
-                    // Classify by type
-                    if CODE_EXTENSIONS.contains(&lower_ext.as_str()) {
-                        classification.source_code.push(rel_path.clone());
-                    } else if DOC_EXTENSIONS.contains(&lower_ext.as_str()) {
-                        classification.documentation.push(rel_path.clone());
-                    }
+                // Classify by type
+                if CODE_EXTENSIONS.contains(&lower_ext.as_str()) {
+                    classification.source_code.push(rel_path.clone());
+                } else if DOC_EXTENSIONS.contains(&lower_ext.as_str()) {
+                    classification.documentation.push(rel_path.clone());
                 }
             }
 
@@ -305,33 +305,34 @@ impl UniversalCodePlugin {
 
         // Check docs directory
         let docs_dir = repo_root.join("docs");
-        if docs_dir.exists() {
-            if let Ok(entries) = fs::read_dir(&docs_dir) {
-                for entry in entries.flatten() {
-                    if documents.len() >= MAX_DOCUMENTS {
-                        break;
-                    }
-                    let path = entry.path();
-                    if let Some(ext) = path.extension() {
-                        if let Some(ext_str) = ext.to_str() {
-                            if DOC_EXTENSIONS.contains(&ext_str.to_lowercase().as_str()) {
-                                if let Ok(content) = fs::read_to_string(&path) {
-                                    let preview = content.chars().take(1024).collect::<String>();
-                                    let title = path
-                                        .file_stem()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("doc")
-                                        .to_string();
-                                    documents.push(DocumentInfo {
-                                        path: self.to_relative_string(&path, repo_root),
-                                        title,
-                                        preview,
-                                    });
-                                }
-                            }
-                        }
-                    }
+        if docs_dir.exists()
+            && let Ok(entries) = fs::read_dir(&docs_dir)
+        {
+            for entry in entries.flatten() {
+                if documents.len() >= MAX_DOCUMENTS {
+                    break;
                 }
+                let path = entry.path();
+                let Some(ext_str) = path.extension().and_then(|ext| ext.to_str()) else {
+                    continue;
+                };
+                if !DOC_EXTENSIONS.contains(&ext_str.to_lowercase().as_str()) {
+                    continue;
+                }
+                let Ok(content) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let preview = content.chars().take(1024).collect::<String>();
+                let title = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("doc")
+                    .to_string();
+                documents.push(DocumentInfo {
+                    path: self.to_relative_string(&path, repo_root),
+                    title,
+                    preview,
+                });
             }
         }
 
@@ -366,11 +367,12 @@ impl UniversalCodePlugin {
 
         for (manifest_file, framework_keywords) in manifest_files {
             let path = repo_root.join(manifest_file);
-            if let Ok(content) = fs::read_to_string(path) {
-                for keyword in framework_keywords {
-                    if content.to_lowercase().contains(keyword) {
-                        frameworks.insert(keyword.to_string());
-                    }
+            let Ok(content) = fs::read_to_string(path) else {
+                continue;
+            };
+            for keyword in framework_keywords {
+                if content.to_lowercase().contains(keyword) {
+                    frameworks.insert(keyword.to_string());
                 }
             }
         }

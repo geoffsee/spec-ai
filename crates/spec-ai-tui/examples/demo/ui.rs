@@ -91,7 +91,7 @@ fn render_chat(state: &DemoState, area: Rect, buf: &mut Buffer) {
                     Style::new().fg(Color::Magenta).bold(),
                     format!("⚙ {}", name),
                 )
-            }
+            },
             _ => (Style::new().fg(Color::White), msg.role.clone()),
         };
 
@@ -368,7 +368,7 @@ fn render_status(state: &DemoState, area: Rect, buf: &mut Buffer) {
         s if s.contains("Error") || s.contains("Unknown") => Style::new().fg(Color::Red),
         s if s.contains("Running") || s.contains("Streaming") || s.contains("Generating") => {
             Style::new().fg(Color::Yellow)
-        }
+        },
         _ => Style::new().fg(Color::Green),
     };
 
@@ -1027,7 +1027,7 @@ fn render_onboarding_footer(state: &DemoState, area: Rect, buf: &mut Buffer) {
         OnboardingStep::Provider => format!("Detected {} provider(s) in config", provider_count),
         OnboardingStep::Model => {
             format!("{} model(s) across chat/fast/embeddings/audio", model_count)
-        }
+        },
         OnboardingStep::Confirm => "Press Enter to lock settings and start".to_string(),
     };
 

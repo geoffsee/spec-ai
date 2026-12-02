@@ -96,11 +96,11 @@ impl PluginLoader {
                     stats.loaded += 1;
                     stats.tools_loaded += tool_count;
                     info!("Loaded plugin: {} ({} tools)", path.display(), tool_count);
-                }
+                },
                 Err(e) => {
                     stats.failed += 1;
                     error!("Failed to load plugin {}: {}", path.display(), e);
-                }
+                },
             }
         }
 

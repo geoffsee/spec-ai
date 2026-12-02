@@ -387,26 +387,26 @@ impl AudioTranscriptionTool {
                 } else {
                     format!("{} (confidence: {:.1}%)", text, confidence * 100.0)
                 }
-            }
+            },
             TranscriptionEvent::Noise {
                 description,
                 intensity,
             } => {
                 format!("[NOISE: {} (intensity: {:.1})]", description, intensity)
-            }
+            },
             TranscriptionEvent::Tone { emotion, text } => {
                 format!("[TONE: {}] {}", emotion, text)
-            }
+            },
             TranscriptionEvent::Partial { text, is_final } => {
                 if *is_final {
                     format!("[FINAL] {}", text)
                 } else {
                     format!("[PARTIAL] {}...", text)
                 }
-            }
+            },
             TranscriptionEvent::System { message } => {
                 format!("[SYSTEM] {}", message)
-            }
+            },
         }
     }
 

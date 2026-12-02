@@ -84,7 +84,7 @@ impl AgentCore {
                     },
                     mode,
                 }
-            }
+            },
             ApprovalMode::Auto => self.auto_approve_tool_call(tool_name, args, safety).await?,
         };
 
@@ -156,7 +156,7 @@ impl AgentCore {
                     reason: format!("auto approval model call failed: {}", err),
                     mode: ApprovalMode::Auto,
                 });
-            }
+            },
         };
 
         if let Some(tool_calls) = response.tool_calls {
@@ -178,7 +178,7 @@ impl AgentCore {
                     reason: format!("auto approval returned malformed JSON: {}", err),
                     mode: ApprovalMode::Auto,
                 });
-            }
+            },
         };
 
         let approved = match parsed.get("approve").and_then(Value::as_bool) {
@@ -190,7 +190,7 @@ impl AgentCore {
                         .to_string(),
                     mode: ApprovalMode::Auto,
                 });
-            }
+            },
         };
 
         let reason = parsed
@@ -507,42 +507,8 @@ impl AgentCore {
         }
 
         if tool_name == "search" {
-            if let Ok(value) = serde_json::from_str::<Value>(sanitized) {
-                let query = value.get("query").and_then(|v| v.as_str()).unwrap_or("");
-
-                if let Some(results) = value.get("results").and_then(|v| v.as_array()) {
-                    if results.is_empty() {
-                        return if query.is_empty() {
-                            "Search returned no results.".to_string()
-                        } else {
-                            format!("Search for {:?} returned no results.", query)
-                        };
-                    }
-
-                    let mut lines = Vec::new();
-                    if query.is_empty() {
-                        lines.push("Search results:".to_string());
-                    } else {
-                        lines.push(format!("Search results for {:?}:", query));
-                    }
-
-                    for entry in results.iter().take(5) {
-                        let path = entry
-                            .get("path")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("<unknown>");
-                        let line = entry.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let snippet = entry
-                            .get("snippet")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .replace('\n', " ");
-
-                        lines.push(format!("- {}:{} - {}", path, line, snippet));
-                    }
-
-                    return lines.join("\n");
-                }
+            if let Some(response) = Self::format_search_response(sanitized) {
+                return response;
             }
         }
 
@@ -576,6 +542,44 @@ impl AgentCore {
         }
 
         sanitized.to_string()
+    }
+
+    fn format_search_response(sanitized: &str) -> Option<String> {
+        let value = serde_json::from_str::<Value>(sanitized).ok()?;
+        let query = value.get("query").and_then(|v| v.as_str()).unwrap_or("");
+
+        let results = value.get("results").and_then(|v| v.as_array())?;
+        if results.is_empty() {
+            return Some(if query.is_empty() {
+                "Search returned no results.".to_string()
+            } else {
+                format!("Search for {:?} returned no results.", query)
+            });
+        }
+
+        let mut lines = Vec::new();
+        if query.is_empty() {
+            lines.push("Search results:".to_string());
+        } else {
+            lines.push(format!("Search results for {:?}:", query));
+        }
+
+        for entry in results.iter().take(5) {
+            let path = entry
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<unknown>");
+            let line = entry.get("line").and_then(|v| v.as_u64()).unwrap_or(0);
+            let snippet = entry
+                .get("snippet")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .replace('\n', " ");
+
+            lines.push(format!("- {}:{} - {}", path, line, snippet));
+        }
+
+        Some(lines.join("\n"))
     }
 
     pub fn available_skills(&self) -> &[crate::agent::skills::SkillMetadata] {
@@ -625,31 +629,27 @@ impl AgentCore {
     /// Generate and store an embedding for arbitrary text (e.g., transcriptions)
     /// Returns the embedding_id if successful, None otherwise
     pub async fn generate_embedding(&self, text: &str) -> Option<i64> {
-        if let Some(client) = &self.embeddings_client {
-            if !text.trim().is_empty() {
-                match client.embed_batch(&[text]).await {
-                    Ok(mut embeddings) => {
-                        if let Some(embedding) = embeddings.pop() {
-                            if !embedding.is_empty() {
-                                match self.persistence.insert_memory_vector(
-                                    &self.session_id,
-                                    None, // No message_id for transcriptions
-                                    &embedding,
-                                ) {
-                                    Ok(emb_id) => return Some(emb_id),
-                                    Err(err) => {
-                                        warn!("Failed to persist embedding: {}", err);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        warn!("Failed to generate embedding: {}", err);
-                    }
-                }
-            }
+        let client = self.embeddings_client.as_ref()?;
+        if text.trim().is_empty() {
+            return None;
         }
-        None
+        let mut embeddings = match client.embed_batch(&[text]).await {
+            Ok(embeddings) => embeddings,
+            Err(err) => {
+                warn!("Failed to generate embedding: {}", err);
+                return None;
+            },
+        };
+        let embedding = embeddings.pop().filter(|embedding| !embedding.is_empty())?;
+        match self
+            .persistence
+            .insert_memory_vector(&self.session_id, None, &embedding)
+        {
+            Ok(emb_id) => Some(emb_id),
+            Err(err) => {
+                warn!("Failed to persist embedding: {}", err);
+                None
+            },
+        }
     }
 }

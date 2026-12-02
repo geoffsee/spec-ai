@@ -98,7 +98,7 @@ async fn handle_sync_request_inner(
                         payload: None,
                     }),
                 );
-            }
+            },
         }
     } else {
         VectorClock::new()
@@ -123,7 +123,7 @@ async fn handle_sync_request_inner(
                     payload: None,
                 }),
             );
-        }
+        },
     };
 
     // Perform sync based on strategy
@@ -146,9 +146,9 @@ async fn handle_sync_request_inner(
                             payload: None,
                         }),
                     );
-                }
+                },
             }
-        }
+        },
         SyncType::Incremental => {
             match sync_engine
                 .sync_incremental(
@@ -168,9 +168,9 @@ async fn handle_sync_request_inner(
                             payload: None,
                         }),
                     );
-                }
+                },
             }
-        }
+        },
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -180,7 +180,7 @@ async fn handle_sync_request_inner(
                     payload: None,
                 }),
             );
-        }
+        },
     };
 
     (
@@ -250,7 +250,7 @@ pub async fn get_sync_status(
                 })),
             )
                 .into_response();
-        }
+        },
     };
 
     // Get vector clock
@@ -265,7 +265,7 @@ pub async fn get_sync_status(
                     })),
                 )
                     .into_response();
-            }
+            },
         };
 
     let vector_clock = sync_state
@@ -352,7 +352,7 @@ pub async fn list_sync_configs(
                             e
                         );
                         Default::default()
-                    }
+                    },
                 };
 
                 let last_sync_at = match persistence.graph_sync_state_get_metadata(
@@ -369,7 +369,7 @@ pub async fn list_sync_configs(
                             e
                         );
                         None
-                    }
+                    },
                 };
 
                 configs.push(serde_json::json!({
@@ -389,7 +389,7 @@ pub async fn list_sync_configs(
                     "graphs": configs
                 })),
             )
-        }
+        },
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
@@ -527,7 +527,7 @@ pub async fn list_conflicts(State(state): State<AppState>) -> impl IntoResponse 
                 .collect();
 
             (StatusCode::OK, Json(conflicts)).into_response()
-        }
+        },
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({

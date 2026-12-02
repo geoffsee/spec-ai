@@ -264,7 +264,7 @@ impl Tool for FileReadTool {
                 FileReadFormat::Text => {
                     let text = String::from_utf8_lossy(&bytes).to_string();
                     ("utf-8", text, actual_bytes)
-                }
+                },
                 FileReadFormat::Base64 => (
                     "base64",
                     general_purpose::STANDARD.encode(&bytes),

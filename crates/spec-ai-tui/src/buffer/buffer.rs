@@ -180,13 +180,14 @@ impl Buffer {
         let copy_area = self.area.intersect(&area);
         for y in copy_area.y..copy_area.bottom() {
             for x in copy_area.x..copy_area.right() {
-                if let Some(old_cell) = self.get(x, y) {
-                    let local_x = (x - area.x) as usize;
-                    let local_y = (y - area.y) as usize;
-                    let idx = local_y * area.width as usize + local_x;
-                    if idx < new_cells.len() {
-                        new_cells[idx] = old_cell.clone();
-                    }
+                let Some(old_cell) = self.get(x, y) else {
+                    continue;
+                };
+                let local_x = (x - area.x) as usize;
+                let local_y = (y - area.y) as usize;
+                let idx = local_y * area.width as usize + local_x;
+                if idx < new_cells.len() {
+                    new_cells[idx] = old_cell.clone();
                 }
             }
         }

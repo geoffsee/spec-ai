@@ -89,7 +89,7 @@ impl PromptUserTool {
                 Ok(resp) => return Ok(resp),
                 Err(err) => {
                     self.write_warning(&format!("{}", err)).await?;
-                }
+                },
             }
         }
     }
@@ -125,17 +125,17 @@ impl PromptUserTool {
                 if trimmed.eq_ignore_ascii_case("/end") {
                     break;
                 }
-                if trimmed.eq_ignore_ascii_case("/skip") {
-                    if let Some(res) = self.empty_fallback(args)? {
-                        return Ok(res);
-                    }
-                    self.write_warning(
-                        "This prompt is required. Please provide content before finishing.",
-                    )
-                    .await?;
+                if !trimmed.eq_ignore_ascii_case("/skip") {
+                    lines.push(trimmed.to_string());
                     continue;
                 }
-                lines.push(trimmed.to_string());
+                if let Some(res) = self.empty_fallback(args)? {
+                    return Ok(res);
+                }
+                self.write_warning(
+                    "This prompt is required. Please provide content before finishing.",
+                )
+                .await?;
             }
 
             if lines.is_empty() {
@@ -226,22 +226,22 @@ impl PromptUserTool {
                 section.push_str(
                     "Enter text over multiple lines. Type '/end' on its own line when finished.\n",
                 );
-            }
+            },
             PromptInputType::Boolean => {
                 section.push_str("Respond with yes/no, true/false, or y/n.\n");
-            }
+            },
             PromptInputType::Number => {
                 section.push_str("Enter a numeric value.\n");
-            }
+            },
             PromptInputType::SingleSelect | PromptInputType::MultiSelect => {
                 section.push_str(
                     "Choose by number, label, or short code. Separate multiple choices with commas.\n",
                 );
-            }
+            },
             PromptInputType::Json => {
                 section.push_str("Provide a JSON value (object, array, string, etc.).\n");
-            }
-            PromptInputType::Text => {}
+            },
+            PromptInputType::Text => {},
         }
 
         stdout.write_all(section.as_bytes()).await?;
@@ -266,25 +266,25 @@ impl PromptUserTool {
             PromptInputType::Text => self.normalize_text_value(raw.to_string(), args, false, false),
             PromptInputType::MultilineText => {
                 self.normalize_text_value(raw.to_string(), args, false, false)
-            }
+            },
             PromptInputType::Boolean => {
                 let value = parse_bool(raw)
                     .ok_or_else(|| anyhow!("Could not interpret '{}' as yes/no", raw))?;
                 Ok(NormalizedResponse::from_bool(value))
-            }
+            },
             PromptInputType::Number => {
                 let value: f64 = raw
                     .parse()
                     .map_err(|_| anyhow!("Could not interpret '{}' as a number", raw))?;
                 self.normalize_number_value(value, args, false, false)
-            }
+            },
             PromptInputType::SingleSelect => self.resolve_single_selection(raw, args, false, false),
             PromptInputType::MultiSelect => self.resolve_multi_selection(raw, args, false, false),
             PromptInputType::Json => {
                 let value: Value = serde_json::from_str(raw)
                     .map_err(|err| anyhow!("Invalid JSON input: {}", err))?;
                 Ok(NormalizedResponse::from_json(value))
-            }
+            },
         }
     }
 
@@ -295,29 +295,21 @@ impl PromptUserTool {
                     anyhow!("prefilled_response must be a string for text prompts")
                 })?;
                 self.normalize_text_value(text, args, false, true)
-            }
+            },
             PromptInputType::Boolean => {
                 let as_bool = match value {
                     Value::Bool(b) => Some(b),
                     Value::String(s) => parse_bool(&s),
-                    Value::Number(n) => {
-                        if let Some(i) = n.as_i64() {
-                            if i == 0 {
-                                Some(false)
-                            } else if i == 1 {
-                                Some(true)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    }
+                    Value::Number(n) => match n.as_i64() {
+                        Some(0) => Some(false),
+                        Some(1) => Some(true),
+                        _ => None,
+                    },
                     _ => None,
                 }
                 .ok_or_else(|| anyhow!("prefilled_response must be boolean"))?;
                 Ok(NormalizedResponse::from_prefilled_bool(as_bool))
-            }
+            },
             PromptInputType::Number => {
                 let numeric = match &value {
                     Value::Number(num) => num.as_f64(),
@@ -326,13 +318,13 @@ impl PromptUserTool {
                 }
                 .ok_or_else(|| anyhow!("prefilled_response must be numeric"))?;
                 self.normalize_number_value(numeric, args, false, true)
-            }
+            },
             PromptInputType::SingleSelect => {
                 if value.is_null() && !args.required {
                     return Ok(NormalizedResponse::empty());
                 }
                 self.match_prefilled_selection(value, args, false, true)
-            }
+            },
             PromptInputType::MultiSelect => self.match_prefilled_multi(value, args, false, true),
             PromptInputType::Json => Ok(NormalizedResponse::from_prefilled_json(value)),
         }
@@ -662,7 +654,7 @@ impl Tool for PromptUserTool {
                 Ok(mut resp) => {
                     resp.used_prefill = true;
                     resp
-                }
+                },
                 Err(err) => return Ok(ToolResult::failure(err.to_string())),
             }
         } else {

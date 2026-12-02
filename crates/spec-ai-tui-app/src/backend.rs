@@ -233,7 +233,7 @@ async fn run_backend_loop(
                 let session = cli_state.agent.session_id().to_string();
                 send_job_control(&jobs, &session, &input, event_tx).await;
                 continue;
-            }
+            },
             BackendRequest::SpeechToggle { mode } => (
                 format!(
                     "/speak {}",
@@ -249,7 +249,7 @@ async fn run_backend_loop(
                 let _ = cli_state.shutdown_jobs().await;
                 let _ = done.send(());
                 return Ok(());
-            }
+            },
         };
         let command = parse_command(&input);
         let request_kind = command_kind_label(&command);
@@ -364,14 +364,14 @@ async fn run_backend_loop(
                         token_usage: cli_state.last_token_usage.clone(),
                         status: cli_state.status_message.clone(),
                     });
-                }
+                },
                 Err(err) => {
                     cli_state.status_message = "Status: error".into();
                     let _ = event_tx.send(BackendEvent::Error {
                         context: input,
                         message: format!("{err:#}"),
                     });
-                }
+                },
             }
         } else {
             let result = cli_state.handle_line(&input).await;
@@ -426,14 +426,14 @@ async fn run_backend_loop(
                         token_usage: cli_state.last_token_usage.clone(),
                         status: cli_state.status_message.clone(),
                     });
-                }
+                },
                 Err(err) => {
                     cli_state.status_message = "Status: error".into();
                     let _ = event_tx.send(BackendEvent::Error {
                         context: input,
                         message: format!("{err:#}"),
                     });
-                }
+                },
             }
         }
         spec_ai_otel::instrument::record_counter(
@@ -536,11 +536,11 @@ async fn execute_interactive_command(
                 .agent
                 .run_step_with_attachments(text, images)
                 .await
-        }
+        },
         Command::RunSpec(path) => {
             let spec = AgentSpec::from_file(path)?;
             cli_state.agent.run_spec(&spec).await
-        }
+        },
         _ => anyhow::bail!("Not an agent command"),
     }
 }
@@ -559,7 +559,7 @@ fn forward_run_event(
             first_delta_ms.get_or_insert_with(|| started.elapsed().as_secs_f64() * 1000.0);
             *chunk_count += 1;
             vec![BackendEvent::StreamDelta { content }]
-        }
+        },
         RunEvent::ToolCall {
             tool_name,
             arguments,
@@ -583,7 +583,7 @@ fn forward_run_event(
         }],
         RunEvent::ToolOutput { stream, chunk, .. } => {
             vec![BackendEvent::ActivityOutput { stream, chunk }]
-        }
+        },
         RunEvent::ToolResult {
             tool_name,
             success,
@@ -636,7 +636,7 @@ fn initialize_cli_state(
             }
             // Return full error chain for other errors
             anyhow::bail!("{:#}", e)
-        }
+        },
     }
 }
 
@@ -693,7 +693,7 @@ fn status_message_for_command(command: &Command) -> String {
         Command::ListAgents => "Status: listing agents".to_string(),
         Command::MemoryShow(Some(limit)) => {
             format!("Status: showing last {} messages", limit)
-        }
+        },
         Command::MemoryShow(None) => "Status: showing recent messages".to_string(),
         Command::SessionNew(Some(id)) => format!("Status: starting session '{}'", id),
         Command::SessionNew(None) => "Status: starting new session".to_string(),
@@ -704,7 +704,7 @@ fn status_message_for_command(command: &Command) -> String {
         Command::GraphStatus => "Status: showing graph status".to_string(),
         Command::GraphShow(Some(limit)) => {
             format!("Status: inspecting graph (limit {})", limit)
-        }
+        },
         Command::GraphShow(None) => "Status: inspecting graph".to_string(),
         Command::GraphClear => "Status: clearing session graph".to_string(),
         Command::SyncList => "Status: listing sync-enabled graphs".to_string(),
@@ -715,7 +715,7 @@ fn status_message_for_command(command: &Command) -> String {
                 status.push_str(&format!(" for {} seconds", d));
             }
             status
-        }
+        },
         Command::ListenStop => "Status: stopping transcription".to_string(),
         Command::ListenStatus => "Status: checking transcription status".to_string(),
         Command::Listen(scenario, duration) => {
@@ -727,14 +727,14 @@ fn status_message_for_command(command: &Command) -> String {
                 status.push_str(&format!(" for {} seconds", d));
             }
             status
-        }
+        },
         Command::RunSpec(path) => format!("Status: executing spec '{}'", path.display()),
         Command::PasteStart => {
             "Status: entering paste mode (end with /end on its own line)".to_string()
-        }
+        },
         Command::Provider(Some(provider)) => {
             format!("Status: switching model provider to '{}'", provider)
-        }
+        },
         Command::Provider(None) => "Status: current model provider".to_string(),
         Command::Model(Some(model)) => format!("Status: switching model to '{}'", model),
         Command::Model(None) => "Status: current model".to_string(),
@@ -745,7 +745,7 @@ fn status_message_for_command(command: &Command) -> String {
         Command::Refresh(_) => "Status: refreshing internal knowledge graph".to_string(),
         Command::Jobs | Command::Job(_) | Command::JobOutput(_) | Command::CancelJob(_) => {
             "Status: inspecting jobs".to_string()
-        }
+        },
     }
 }
 
@@ -756,12 +756,12 @@ fn status_message_for_cli_state(cli_state: &CliState, command: &Command) -> Stri
                 "Status: current model provider '{}'",
                 cli_state.config.model.provider
             )
-        }
+        },
         Command::Model(None) => {
             let model = active_model_label(cli_state)
                 .unwrap_or_else(|| cli_state.config.model.provider.clone());
             format!("Status: current model '{}'", model)
-        }
+        },
         _ => status_message_for_command(command),
     }
 }
@@ -836,6 +836,26 @@ mod tests {
             .expect("backend exited unexpectedly")
     }
 
+    async fn await_approval_command_result(
+        handle: &mut BackendHandle,
+        approval_override: Option<ApprovalMode>,
+    ) {
+        loop {
+            match next_backend_event(handle).await {
+                BackendEvent::Initialized {
+                    yolo_mode_active, ..
+                } => {
+                    assert_eq!(
+                        yolo_mode_active,
+                        approval_override == Some(ApprovalMode::AllowAll)
+                    );
+                },
+                BackendEvent::CommandResult { .. } => break,
+                event => panic!("unexpected command event: {event:?}"),
+            }
+        }
+    }
+
     async fn assert_approval_behavior(
         approval_override: Option<ApprovalMode>,
         denied: bool,
@@ -882,7 +902,7 @@ denied_tools = {denied_tools}
                     yolo_mode_active,
                     approval_override == Some(ApprovalMode::AllowAll)
                 );
-            }
+            },
             event => panic!("unexpected initialization event: {event:?}"),
         }
 
@@ -908,20 +928,7 @@ denied_tools = {denied_tools}
                         images: vec![],
                     })
                     .unwrap();
-                loop {
-                    match next_backend_event(&mut handle).await {
-                        BackendEvent::Initialized {
-                            yolo_mode_active, ..
-                        } => {
-                            assert_eq!(
-                                yolo_mode_active,
-                                approval_override == Some(ApprovalMode::AllowAll)
-                            );
-                        }
-                        BackendEvent::CommandResult { .. } => break,
-                        event => panic!("unexpected command event: {event:?}"),
-                    }
-                }
+                await_approval_command_result(&mut handle, approval_override).await;
             }
             handle
                 .request_tx
@@ -937,13 +944,13 @@ denied_tools = {denied_tools}
                     BackendEvent::ApprovalRequested { request } => {
                         prompts += 1;
                         request.response.send(true).unwrap();
-                    }
+                    },
                     BackendEvent::RunStatus { status } => {
                         tool_completed |= status == "Status: shell completed";
-                    }
+                    },
                     BackendEvent::StreamEnd { .. } => break,
                     BackendEvent::Error { message, .. } => panic!("{message}"),
-                    _ => {}
+                    _ => {},
                 }
             }
             assert_eq!(
@@ -1260,7 +1267,7 @@ denied_tools = {denied_tools}
                 assert!(messages.is_empty());
                 assert_eq!(reasoning.len(), 1);
                 assert_eq!(status, "ready");
-            }
+            },
             _ => panic!("Wrong event type"),
         }
     }
@@ -1275,7 +1282,7 @@ denied_tools = {denied_tools}
             BackendEvent::Error { context, message } => {
                 assert_eq!(context, "ctx");
                 assert_eq!(message, "msg");
-            }
+            },
             _ => panic!("Wrong event type"),
         }
     }
@@ -1290,7 +1297,7 @@ denied_tools = {denied_tools}
             BackendRequest::Submit { input, images } => {
                 assert_eq!(input, "test input");
                 assert!(images.is_empty());
-            }
+            },
             _ => panic!("expected submit"),
         }
     }

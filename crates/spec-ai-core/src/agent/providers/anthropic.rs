@@ -278,14 +278,14 @@ impl ModelProvider for AnthropicProvider {
             match block {
                 ContentBlock::Text { text } => {
                     raw_content.push_str(&text);
-                }
+                },
                 ContentBlock::ToolUse { id, name, input } => {
                     tool_calls.push(ToolCall {
                         id,
                         function_name: name,
                         arguments: input,
                     });
-                }
+                },
             }
         }
 

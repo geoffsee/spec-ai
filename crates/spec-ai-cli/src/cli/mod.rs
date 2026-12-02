@@ -77,29 +77,29 @@ pub async fn run() -> Result<()> {
             let exit_code = run_specs_command(cli.config, specs, engine, approval_override).await?;
             crate::telemetry::flush_before_exit(exit_code);
             std::process::exit(exit_code);
-        }
+        },
         #[cfg(feature = "api")]
         Some(Commands::Server { port, host, join }) => {
             start_server(cli.config, host, port, join).await?;
             Ok(())
-        }
+        },
         #[cfg(not(feature = "api"))]
         Some(Commands::Server { .. }) => {
             eprintln!("Error: Server functionality requires the 'api' feature");
             eprintln!("Please rebuild with: cargo build --features api");
             crate::telemetry::flush_before_exit(1);
             std::process::exit(1);
-        }
+        },
         Some(Commands::Experiment { command }) => {
             crate::experiments::handle_experiment_command(command).await?;
             Ok(())
-        }
+        },
         None => match cli.mode {
             TuiMode::New => {
                 spec_ai_tui_app::run_tui_with_overrides(cli.config, engine, approval_override)
                     .await?;
                 Ok(())
-            }
+            },
             TuiMode::Legacy => run_repl_with_config(cli.config, engine, approval_override).await,
         },
     }

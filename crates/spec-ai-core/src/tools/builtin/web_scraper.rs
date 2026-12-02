@@ -232,14 +232,14 @@ impl Tool for WebScraperTool {
                 let output = serde_json::to_string_pretty(&response)
                     .context("Failed to serialize scraping results")?;
                 Ok(ToolResult::success(output))
-            }
+            },
             Err(e) => {
                 warn!("Web scraping failed for {}: {}", args.url, e);
                 Ok(ToolResult::failure(format!(
                     "Failed to scrape {}: {}",
                     args.url, e
                 )))
-            }
+            },
         }
     }
 }

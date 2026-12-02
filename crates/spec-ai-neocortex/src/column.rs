@@ -438,18 +438,27 @@ impl CorticalColumnBuilder {
                 .map(|(i, _)| i)
                 .collect();
 
-            // All-to-all gap junctions between inhibitory neurons (with probability)
-            for i in 0..inh_indices.len() {
-                for j in i + 1..inh_indices.len() {
-                    if self.rng.f32() < 0.3 {
-                        // 30% connection probability
-                        let gj = builder.inhibitory_inhibitory(inh_indices[i], inh_indices[j]);
-                        neocortex.gap_junctions.push(gj);
+            self.build_layer_gap_junctions(neocortex, builder, &inh_indices);
+        }
+    }
 
-                        // Add bidirectional
-                        let gj = builder.inhibitory_inhibitory(inh_indices[j], inh_indices[i]);
-                        neocortex.gap_junctions.push(gj);
-                    }
+    fn build_layer_gap_junctions(
+        &mut self,
+        neocortex: &mut Neocortex,
+        builder: &GapJunctionBuilder,
+        inh_indices: &[usize],
+    ) {
+        // All-to-all gap junctions between inhibitory neurons (with probability)
+        for i in 0..inh_indices.len() {
+            for j in i + 1..inh_indices.len() {
+                if self.rng.f32() < 0.3 {
+                    // 30% connection probability
+                    let gj = builder.inhibitory_inhibitory(inh_indices[i], inh_indices[j]);
+                    neocortex.gap_junctions.push(gj);
+
+                    // Add bidirectional
+                    let gj = builder.inhibitory_inhibitory(inh_indices[j], inh_indices[i]);
+                    neocortex.gap_junctions.push(gj);
                 }
             }
         }

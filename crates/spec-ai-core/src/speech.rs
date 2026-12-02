@@ -131,7 +131,7 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Request>, errors: broadcast::Sender
                 Request::Shutdown(done) => {
                     let _ = done.send(());
                     break;
-                }
+                },
                 Request::Speak(config, text, done) => {
                     let _ = (config, text);
                     let error = "Local speech requires macOS and the speech feature".to_string();
@@ -139,13 +139,13 @@ async fn run(mut rx: mpsc::UnboundedReceiver<Request>, errors: broadcast::Sender
                     if let Some(done) = done {
                         let _ = done.send(Err(error));
                     }
-                }
+                },
                 Request::Prepare(config) => {
                     let _ = config;
                     let _ =
                         errors.send("Local speech requires macOS and the speech feature".into());
-                }
-                Request::Stop => {}
+                },
+                Request::Stop => {},
             }
         }
     }

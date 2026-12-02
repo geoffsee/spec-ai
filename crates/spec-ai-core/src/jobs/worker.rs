@@ -24,7 +24,7 @@ pub fn dispatch_internal_entry() -> Result<bool> {
             std::process::exit(spec_ai_supervisor::guardian::run());
             #[cfg(not(unix))]
             anyhow::bail!("managed jobs require macOS or Linux");
-        }
+        },
         Some(spec_ai_supervisor::ENTRY_WORKER) => {
             #[cfg(unix)]
             {
@@ -43,13 +43,13 @@ pub fn dispatch_internal_entry() -> Result<bool> {
                     Err(e) => {
                         client.fail(e.to_string())?;
                         return Err(e);
-                    }
+                    },
                 }
                 Ok(true)
             }
             #[cfg(not(unix))]
             anyhow::bail!("managed jobs require macOS or Linux");
-        }
+        },
         _ => Ok(false),
     }
 }

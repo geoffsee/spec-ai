@@ -365,10 +365,9 @@ impl RustCargoPlugin {
                             .unwrap_or(""),
                         "md" | "txt"
                     )
+                    && let Some(digest) = digest_document(entry.path(), repo_root)
                 {
-                    if let Some(digest) = digest_document(entry.path(), repo_root) {
-                        documents.push(digest);
-                    }
+                    documents.push(digest);
                 }
                 if documents.len() >= MAX_DOCUMENTS {
                     break;
@@ -390,10 +389,9 @@ impl RustCargoPlugin {
                         .and_then(OsStr::to_str)
                         .map(|ext| ext.eq_ignore_ascii_case("spec"))
                         .unwrap_or(false)
+                    && let Some(digest) = digest_document(entry.path(), repo_root)
                 {
-                    if let Some(digest) = digest_document(entry.path(), repo_root) {
-                        documents.push(digest);
-                    }
+                    documents.push(digest);
                 }
                 if documents.len() >= MAX_DOCUMENTS {
                     break;
@@ -538,41 +536,42 @@ impl ComponentKind {
 
 fn extract_dependency_section(section: Option<&toml::Value>) -> Vec<String> {
     let mut deps = Vec::new();
-    if let Some(toml::Value::Table(table)) = section {
-        for (name, value) in table {
-            if let Some(version) = value.as_str() {
-                deps.push(format!("{name} = {version}"));
-            } else if let Some(inner) = value.as_table() {
-                let mut parts = Vec::new();
-                if let Some(version) = inner.get("version").and_then(|v| v.as_str()) {
-                    parts.push(format!("version:{version}"));
-                }
-                if let Some(path) = inner.get("path").and_then(|v| v.as_str()) {
-                    parts.push(format!("path:{path}"));
-                }
-                if let Some(git) = inner.get("git").and_then(|v| v.as_str()) {
-                    parts.push(format!("git:{git}"));
-                }
-                if let Some(optional) = inner.get("optional").and_then(|v| v.as_bool()) {
-                    parts.push(format!("optional:{optional}"));
-                }
-                if let Some(features) = inner.get("features").and_then(|v| v.as_array()) {
-                    let feature_list = features
-                        .iter()
-                        .filter_map(|f| f.as_str())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    if !feature_list.is_empty() {
-                        parts.push(format!("features:{feature_list}"));
-                    }
-                }
-                let detail = if parts.is_empty() {
-                    "custom".to_string()
-                } else {
-                    parts.join(" | ")
-                };
-                deps.push(format!("{name} ({detail})"));
+    let Some(toml::Value::Table(table)) = section else {
+        return deps;
+    };
+    for (name, value) in table {
+        if let Some(version) = value.as_str() {
+            deps.push(format!("{name} = {version}"));
+        } else if let Some(inner) = value.as_table() {
+            let mut parts = Vec::new();
+            if let Some(version) = inner.get("version").and_then(|v| v.as_str()) {
+                parts.push(format!("version:{version}"));
             }
+            if let Some(path) = inner.get("path").and_then(|v| v.as_str()) {
+                parts.push(format!("path:{path}"));
+            }
+            if let Some(git) = inner.get("git").and_then(|v| v.as_str()) {
+                parts.push(format!("git:{git}"));
+            }
+            if let Some(optional) = inner.get("optional").and_then(|v| v.as_bool()) {
+                parts.push(format!("optional:{optional}"));
+            }
+            if let Some(features) = inner.get("features").and_then(|v| v.as_array()) {
+                let feature_list = features
+                    .iter()
+                    .filter_map(|f| f.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if !feature_list.is_empty() {
+                    parts.push(format!("features:{feature_list}"));
+                }
+            }
+            let detail = if parts.is_empty() {
+                "custom".to_string()
+            } else {
+                parts.join(" | ")
+            };
+            deps.push(format!("{name} ({detail})"));
         }
     }
     deps

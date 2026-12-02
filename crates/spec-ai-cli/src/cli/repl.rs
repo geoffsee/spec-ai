@@ -50,7 +50,7 @@ async fn run_repl_with_config_inner(
                 std::process::exit(1);
             }
             return Err(e);
-        }
+        },
     };
 
     cli_state.set_approval_override(approval_override);

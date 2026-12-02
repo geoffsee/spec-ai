@@ -187,7 +187,7 @@ impl AgentCore {
                 Err(error) => {
                     warn!(%error, "Cortex unavailable; continuing with LLM");
                     None
-                }
+                },
             }
         } else {
             None
@@ -252,7 +252,7 @@ impl AgentCore {
                 Err(error) => {
                     warn!(%error, "Cortex input embedding unavailable");
                     None
-                }
+                },
             }
         } else {
             None
@@ -503,11 +503,11 @@ impl AgentCore {
                     );
                 }
                 (Some(response.content.trim().to_string()), response.usage)
-            }
+            },
             Err(err) => {
                 warn!("Failed to summarize reasoning: {}", err);
                 (None, None)
-            }
+            },
         }
     }
 }
@@ -541,7 +541,7 @@ fn preview_json_value(value: &Value) -> String {
             } else {
                 raw
             }
-        }
+        },
     }
 }
 

@@ -87,14 +87,14 @@ fn sampling_from_env() -> SamplingConfig {
     match sampler.as_str() {
         "" | "parentbased_always_on" | "always_on" => {
             SamplingConfig::ParentBased(Box::new(SamplingConfig::AlwaysOn))
-        }
+        },
         "parentbased_always_off" | "always_off" => {
             SamplingConfig::ParentBased(Box::new(SamplingConfig::AlwaysOff))
-        }
+        },
         "traceidratio" => SamplingConfig::TraceIdRatio(arg.unwrap_or(1.0)),
         "parentbased_traceidratio" => {
             SamplingConfig::ParentBased(Box::new(SamplingConfig::TraceIdRatio(arg.unwrap_or(1.0))))
-        }
+        },
         _ => SamplingConfig::default(),
     }
 }

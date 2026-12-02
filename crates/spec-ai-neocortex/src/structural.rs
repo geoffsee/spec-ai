@@ -125,75 +125,87 @@ impl StructuralPlasticity {
             ),
         ];
 
-        for (pre_layer, pre_type, post_layer, post_type, compartment, prob, weight_mean) in motifs {
-            // Find candidate pre and post neurons
-            let pre_indices: Vec<usize> = neocortex
-                .neurons
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| n.params.layer == pre_layer && n.params.neuron_type == pre_type)
-                .map(|(i, _)| i)
-                .collect();
+        for motif in motifs {
+            sprouted += self.sprout_motif(neocortex, &builder, motif);
+        }
 
-            let post_indices: Vec<usize> = neocortex
-                .neurons
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| n.params.layer == post_layer && n.params.neuron_type == post_type)
-                .map(|(i, _)| i)
-                .collect();
+        sprouted
+    }
 
-            if pre_indices.is_empty() || post_indices.is_empty() {
+    fn sprout_motif(
+        &mut self,
+        neocortex: &mut Neocortex,
+        builder: &SynapseBuilder,
+        motif: (Layer, NeuronType, Layer, NeuronType, Compartment, f32, f32),
+    ) -> usize {
+        let (pre_layer, pre_type, post_layer, post_type, compartment, prob, weight_mean) = motif;
+        let mut sprouted = 0;
+        // Find candidate pre and post neurons
+        let pre_indices: Vec<usize> = neocortex
+            .neurons
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.params.layer == pre_layer && n.params.neuron_type == pre_type)
+            .map(|(i, _)| i)
+            .collect();
+
+        let post_indices: Vec<usize> = neocortex
+            .neurons
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.params.layer == post_layer && n.params.neuron_type == post_type)
+            .map(|(i, _)| i)
+            .collect();
+
+        if pre_indices.is_empty() || post_indices.is_empty() {
+            return 0;
+        }
+
+        // Check current connectivity to avoid duplicates
+        let existing_connections: std::collections::HashSet<(usize, usize)> = neocortex
+            .synapses
+            .iter()
+            .filter(|s| s.params.pre_layer == pre_layer && s.params.post_layer == post_layer)
+            .map(|s| (s.params.pre_index, s.params.post_index))
+            .collect();
+
+        for &pre_idx in &pre_indices {
+            // Check out-degree limit
+            let out_degree = neocortex.adjacency.outgoing(pre_idx).len();
+            if out_degree >= self.max_synapses_per_neuron {
                 continue;
             }
 
-            // Check current connectivity to avoid duplicates
-            let existing_connections: std::collections::HashSet<(usize, usize)> = neocortex
-                .synapses
-                .iter()
-                .filter(|s| s.params.pre_layer == pre_layer && s.params.post_layer == post_layer)
-                .map(|s| (s.params.pre_index, s.params.post_index))
-                .collect();
-
-            for &pre_idx in &pre_indices {
-                // Check out-degree limit
-                let out_degree = neocortex.adjacency.outgoing(pre_idx).len();
-                if out_degree >= self.max_synapses_per_neuron {
+            for &post_idx in &post_indices {
+                // Skip if already connected
+                if existing_connections.contains(&(pre_idx, post_idx)) {
                     continue;
                 }
 
-                for &post_idx in &post_indices {
-                    // Skip if already connected
-                    if existing_connections.contains(&(pre_idx, post_idx)) {
-                        continue;
-                    }
+                // Skip self-connections
+                if pre_idx == post_idx {
+                    continue;
+                }
 
-                    // Skip self-connections
-                    if pre_idx == post_idx {
-                        continue;
-                    }
-
-                    // Sprouting probability
-                    if self.rng.f32() < prob * self.sprout_probability {
-                        let weight = weight_mean * (0.5 + self.rng.f32()); // 0.5-1.5x mean
-                        let synapse = builder.excitatory(
-                            pre_idx,
-                            post_idx,
-                            pre_layer,
-                            pre_type,
-                            post_layer,
-                            post_type,
-                            weight,
-                            compartment,
-                            true,
-                        );
-                        neocortex.synapses.push(synapse);
-                        sprouted += 1;
-                    }
+                // Sprouting probability
+                if self.rng.f32() < prob * self.sprout_probability {
+                    let weight = weight_mean * (0.5 + self.rng.f32()); // 0.5-1.5x mean
+                    let synapse = builder.excitatory(
+                        pre_idx,
+                        post_idx,
+                        pre_layer,
+                        pre_type,
+                        post_layer,
+                        post_type,
+                        weight,
+                        compartment,
+                        true,
+                    );
+                    neocortex.synapses.push(synapse);
+                    sprouted += 1;
                 }
             }
         }
-
         sprouted
     }
 }
@@ -250,33 +262,43 @@ impl MotifDetector {
                 }
                 let l23_idx = syn.params.post_index;
 
-                // L2/3 -> L5 connections
-                for &syn_idx2 in adj.outgoing(l23_idx) {
-                    if syn_idx2 >= neocortex.synapses.len() {
-                        continue;
-                    }
-                    let syn2 = &neocortex.synapses[syn_idx2];
-                    if syn2.params.post_layer != Layer::L5 {
-                        continue;
-                    }
-                    let l5_idx = syn2.params.post_index;
-
-                    // Check if L4 -> L5 direct connection exists
-                    let has_direct = adj.outgoing(l4_idx).iter().any(|&s| {
-                        if s >= neocortex.synapses.len() {
-                            return false;
-                        }
-                        neocortex.synapses[s].params.post_index == l5_idx
-                    });
-
-                    if !has_direct {
-                        chains.push((l4_idx, l23_idx, l5_idx));
-                    }
-                }
+                self.append_ff_targets(neocortex, l4_idx, l23_idx, &mut chains);
             }
         }
 
         chains
+    }
+
+    fn append_ff_targets(
+        &self,
+        neocortex: &Neocortex,
+        l4_idx: usize,
+        l23_idx: usize,
+        chains: &mut Vec<(usize, usize, usize)>,
+    ) {
+        // L2/3 -> L5 connections
+        for &syn_idx2 in neocortex.adjacency.outgoing(l23_idx) {
+            if syn_idx2 >= neocortex.synapses.len() {
+                continue;
+            }
+            let syn2 = &neocortex.synapses[syn_idx2];
+            if syn2.params.post_layer != Layer::L5 {
+                continue;
+            }
+            let l5_idx = syn2.params.post_index;
+
+            // Check if L4 -> L5 direct connection exists
+            let has_direct = neocortex.adjacency.outgoing(l4_idx).iter().any(|&s| {
+                if s >= neocortex.synapses.len() {
+                    return false;
+                }
+                neocortex.synapses[s].params.post_index == l5_idx
+            });
+
+            if !has_direct {
+                chains.push((l4_idx, l23_idx, l5_idx));
+            }
+        }
     }
 
     /// Detect divergent motifs: A -> B and A -> C (common input)

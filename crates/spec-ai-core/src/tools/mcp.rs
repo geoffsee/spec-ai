@@ -83,16 +83,16 @@ impl Tool for McpToolAdapter {
                 RawContent::Text(text_content) => {
                     output.push_str(&text_content.text);
                     output.push('\n');
-                }
+                },
                 RawContent::Image(_) => {
                     output.push_str("[Image Content Not Supported Yet]\n");
-                }
+                },
                 RawContent::Resource(_) => {
                     output.push_str("[Resource Content Not Supported Yet]\n");
-                }
+                },
                 _ => {
                     output.push_str("[Unsupported Content Type]\n");
-                }
+                },
             }
         }
 
@@ -158,10 +158,10 @@ impl McpManager {
                     for mcp_tool in response.tools {
                         adapters.push(McpToolAdapter::new(&mcp_tool, service.clone()));
                     }
-                }
+                },
                 Err(e) => {
                     error!("Failed to list tools from MCP server: {}", e);
-                }
+                },
             }
         }
 

@@ -305,20 +305,21 @@ impl Neocortex {
                 let (released, g_ampa, g_nmda, g_gaba) =
                     synapse.on_pre_spike(&self.config, dt, &mut self.rng);
 
-                if released && post_idx < self.neurons.len() {
-                    let post_neuron = &mut self.neurons[post_idx];
-                    match synapse.params.target_compartment {
-                        crate::synapse::Compartment::Soma => {
-                            post_neuron.state.g_ampa_soma += g_ampa;
-                            post_neuron.state.g_nmda_soma += g_nmda;
-                            post_neuron.state.g_gaba_soma += g_gaba;
-                        }
-                        crate::synapse::Compartment::Apical => {
-                            post_neuron.state.g_ampa_apical += g_ampa;
-                            post_neuron.state.g_nmda_apical += g_nmda;
-                            post_neuron.state.g_gaba_apical += g_gaba;
-                        }
-                    }
+                if !released || post_idx >= self.neurons.len() {
+                    continue;
+                }
+                let post_neuron = &mut self.neurons[post_idx];
+                match synapse.params.target_compartment {
+                    crate::synapse::Compartment::Soma => {
+                        post_neuron.state.g_ampa_soma += g_ampa;
+                        post_neuron.state.g_nmda_soma += g_nmda;
+                        post_neuron.state.g_gaba_soma += g_gaba;
+                    },
+                    crate::synapse::Compartment::Apical => {
+                        post_neuron.state.g_ampa_apical += g_ampa;
+                        post_neuron.state.g_nmda_apical += g_nmda;
+                        post_neuron.state.g_gaba_apical += g_gaba;
+                    },
                 }
             }
 
@@ -392,13 +393,7 @@ impl Neocortex {
 
             // Synaptic scaling (homeostasis)
             if self.step % (self.config.scaling_period_ms as u64 / dt as u64) == 0 {
-                for neuron in &self.neurons {
-                    for &syn_idx in self.adjacency.outgoing(neuron.params.global_index) {
-                        if syn_idx < self.synapses.len() {
-                            self.synapses[syn_idx].scale(neuron.firing_rate(), &self.config, dt);
-                        }
-                    }
-                }
+                self.scale_synapses(dt);
             }
         }
 
@@ -442,6 +437,17 @@ impl Neocortex {
         result
     }
 
+    fn scale_synapses(&mut self, dt: f32) {
+        for neuron in &self.neurons {
+            for &syn_idx in self.adjacency.outgoing(neuron.params.global_index) {
+                let Some(synapse) = self.synapses.get_mut(syn_idx) else {
+                    continue;
+                };
+                synapse.scale(neuron.firing_rate(), &self.config, dt);
+            }
+        }
+    }
+
     /// Apply pending feedforward and feedback drives
     fn apply_pending_drives(&mut self) {
         // FF drive to L4 excitatory
@@ -450,13 +456,13 @@ impl Neocortex {
             if neuron.params.layer == Layer::L4
                 && neuron.params.neuron_type == NeuronType::Excitatory
             {
-                if l4_exc_idx < self.pending_ff_drive.len() {
-                    let drive = self.pending_ff_drive[l4_exc_idx];
-                    if drive > 0.0 {
-                        neuron.apply_ff_drive(drive, &self.config);
-                    }
-                    l4_exc_idx += 1;
+                let Some(&drive) = self.pending_ff_drive.get(l4_exc_idx) else {
+                    continue;
+                };
+                if drive > 0.0 {
+                    neuron.apply_ff_drive(drive, &self.config);
                 }
+                l4_exc_idx += 1;
             }
         }
 
@@ -466,13 +472,13 @@ impl Neocortex {
             if (neuron.params.layer == Layer::L23 || neuron.params.layer == Layer::L5)
                 && neuron.params.neuron_type == NeuronType::Excitatory
             {
-                if fb_idx < self.pending_fb_drive.len() {
-                    let drive = self.pending_fb_drive[fb_idx];
-                    if drive > 0.0 {
-                        neuron.apply_fb_drive(drive, &self.config);
-                    }
-                    fb_idx += 1;
+                let Some(&drive) = self.pending_fb_drive.get(fb_idx) else {
+                    continue;
+                };
+                if drive > 0.0 {
+                    neuron.apply_fb_drive(drive, &self.config);
                 }
+                fb_idx += 1;
             }
         }
     }

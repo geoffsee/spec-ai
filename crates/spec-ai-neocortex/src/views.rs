@@ -290,13 +290,14 @@ impl ISICV {
         let mut count = 0;
         for (i, neuron) in neocortex.neurons.iter().enumerate() {
             if neuron.params.layer == layer && i < self.isi_sum.len() {
-                if self.isi_count[i] >= 2 {
-                    let mean = self.isi_sum[i] / self.isi_count[i] as f32;
-                    let variance = (self.isi_sum_sq[i] / self.isi_count[i] as f32) - (mean * mean);
-                    if variance > 0.0 && mean > 0.0 {
-                        total_cv += variance.sqrt() / mean;
-                        count += 1;
-                    }
+                if self.isi_count[i] < 2 {
+                    continue;
+                }
+                let mean = self.isi_sum[i] / self.isi_count[i] as f32;
+                let variance = (self.isi_sum_sq[i] / self.isi_count[i] as f32) - (mean * mean);
+                if variance > 0.0 && mean > 0.0 {
+                    total_cv += variance.sqrt() / mean;
+                    count += 1;
                 }
             }
         }

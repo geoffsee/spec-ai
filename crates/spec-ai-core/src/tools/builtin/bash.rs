@@ -121,7 +121,7 @@ async fn run_bash_command(
                 "Command timed out after {} ms",
                 timeout.as_millis()
             )));
-        }
+        },
     };
 
     let duration = start.elapsed().as_millis();

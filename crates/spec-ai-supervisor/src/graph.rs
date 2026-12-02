@@ -135,7 +135,7 @@ pub fn edge_status(condition: DependencyCondition, dependency: &JobRecord) -> Ed
         DependencyCondition::Completed => EdgeStatus::Satisfied,
         DependencyCondition::Succeeded if dependency.state == JobState::Succeeded => {
             EdgeStatus::Satisfied
-        }
+        },
         DependencyCondition::Succeeded => EdgeStatus::Unsatisfiable,
     }
 }

@@ -221,14 +221,15 @@ impl LearningFabric {
 
         if let Some(strategy_ids) = self.type_index.get(task_type) {
             for id in strategy_ids {
-                if let Some(strategy) = self.get_strategy(id) {
-                    if strategy.success_rate() >= self.min_success_rate {
-                        matches.push(StrategyMatch {
-                            strategy: strategy.clone(),
-                            relevance: strategy.success_rate(),
-                            match_type: MatchType::ExactType,
-                        });
-                    }
+                let Some(strategy) = self.get_strategy(id) else {
+                    continue;
+                };
+                if strategy.success_rate() >= self.min_success_rate {
+                    matches.push(StrategyMatch {
+                        strategy: strategy.clone(),
+                        relevance: strategy.success_rate(),
+                        match_type: MatchType::ExactType,
+                    });
                 }
             }
         }

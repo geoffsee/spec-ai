@@ -153,7 +153,7 @@ impl AppConfig {
                 // Parse and return the embedded default config
                 toml::from_str(DEFAULT_CONFIG)
                     .map_err(|e| anyhow::anyhow!("Failed to parse embedded default config: {}", e))
-            }
+            },
             Err(e) => Err(anyhow::anyhow!(
                 "Failed to read config file {}: {}",
                 path.display(),
@@ -193,7 +193,7 @@ impl AppConfig {
 
         // Validate log level
         match self.logging.level.as_str() {
-            "trace" | "debug" | "info" | "warn" | "error" => {}
+            "trace" | "debug" | "info" | "warn" | "error" => {},
             _ => return Err(anyhow::anyhow!("Invalid log level: {}", self.logging.level)),
         }
 

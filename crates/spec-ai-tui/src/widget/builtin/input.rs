@@ -324,15 +324,15 @@ impl StatefulWidget for Input {
         // Draw cursor at end if cursor is at the end of text
         if state.focused && (state.value.is_empty() || cursor_pos >= display_chars.len()) {
             let cursor_x = area.x + (cursor_pos - state.scroll).min(width - 1) as u16;
-            if cursor_x < area.right() {
-                if let Some(cell) = buf.get_mut(cursor_x, area.y) {
-                    if cell.symbol == " " || display_text.is_empty() {
-                        cell.symbol = " ".to_string();
-                    }
-                    cell.fg = self.cursor_style.fg;
-                    cell.bg = self.cursor_style.bg;
-                    cell.modifier = self.cursor_style.modifier;
+            if cursor_x < area.right()
+                && let Some(cell) = buf.get_mut(cursor_x, area.y)
+            {
+                if cell.symbol == " " || display_text.is_empty() {
+                    cell.symbol = " ".to_string();
                 }
+                cell.fg = self.cursor_style.fg;
+                cell.bg = self.cursor_style.bg;
+                cell.modifier = self.cursor_style.modifier;
             }
         }
     }

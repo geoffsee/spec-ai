@@ -122,13 +122,13 @@ impl Layout {
 
             // Distribute any rounding remainder to the last Fill
             let leftover = fill_space.saturating_sub(distributed);
-            if leftover > 0 {
-                for (i, constraint) in self.constraints.iter().enumerate().rev() {
-                    if matches!(constraint, Constraint::Fill(_)) {
-                        sizes[i] = sizes[i].saturating_add(leftover);
-                        break;
-                    }
-                }
+            if leftover > 0
+                && let Some(i) = self
+                    .constraints
+                    .iter()
+                    .rposition(|constraint| matches!(constraint, Constraint::Fill(_)))
+            {
+                sizes[i] = sizes[i].saturating_add(leftover);
             }
         }
 

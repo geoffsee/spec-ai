@@ -147,12 +147,7 @@ impl Paragraph {
 
                 if current_width + char_width > width && current_width > 0 {
                     // Save current span and start new line
-                    if !current_span.is_empty() {
-                        current_line.spans.push(crate::style::Span::styled(
-                            std::mem::take(&mut current_span),
-                            span.style,
-                        ));
-                    }
+                    Self::flush_span(&mut current_line, &mut current_span, span.style);
                     wrapped.push(std::mem::take(&mut current_line));
                     current_width = 0;
                 }
@@ -176,6 +171,35 @@ impl Paragraph {
             vec![Line::empty()]
         } else {
             wrapped
+        }
+    }
+
+    fn flush_span(line: &mut Line, content: &mut String, style: Style) {
+        if !content.is_empty() {
+            line.spans
+                .push(crate::style::Span::styled(std::mem::take(content), style));
+        }
+    }
+
+    fn render_line(&self, line: &Line, area: Rect, y: u16, buf: &mut Buffer) {
+        let x_offset = self.alignment_offset(line.width(), area.width);
+        let mut x = area.x + x_offset;
+        for span in &line.spans {
+            // Combine base style with span style
+            let combined_style = self.style.patch(span.style);
+            for c in span.content.chars() {
+                if x >= area.right() {
+                    break;
+                }
+                if let Some(cell) = buf.get_mut(x, y) {
+                    cell.symbol = c.to_string();
+                    cell.fg = combined_style.fg;
+                    cell.bg = combined_style.bg;
+                    cell.modifier = combined_style.modifier;
+                }
+                let char_width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(1);
+                x = x.saturating_add(char_width as u16);
+            }
         }
     }
 
@@ -206,30 +230,7 @@ impl Widget for Paragraph {
                     return;
                 }
 
-                let line_width = wrapped_line.width();
-                let x_offset = self.alignment_offset(line_width, area.width);
-                let mut x = area.x + x_offset;
-
-                for span in &wrapped_line.spans {
-                    // Combine base style with span style
-                    let combined_style = self.style.patch(span.style);
-
-                    for c in span.content.chars() {
-                        if x >= area.right() {
-                            break;
-                        }
-
-                        if let Some(cell) = buf.get_mut(x, y) {
-                            cell.symbol = c.to_string();
-                            cell.fg = combined_style.fg;
-                            cell.bg = combined_style.bg;
-                            cell.modifier = combined_style.modifier;
-                        }
-
-                        let char_width = unicode_width::UnicodeWidthChar::width(c).unwrap_or(1);
-                        x = x.saturating_add(char_width as u16);
-                    }
-                }
+                self.render_line(&wrapped_line, area, y, buf);
 
                 y += 1;
             }

@@ -92,7 +92,7 @@ impl AppState {
                     activity.state = ActivityState::AwaitingApproval;
                 }
                 self.pending_approval = Some(request);
-            }
+            },
             BackendEvent::JobFollowUp { text } => {
                 self.messages.push(ChatMessage::system(text.clone()));
                 self.last_submitted_text = Some(text);
@@ -100,7 +100,7 @@ impl AppState {
                 self.error = None;
                 self.status = "Status: a background job failed; asking the agent to fix it".into();
                 self.scroll_offset = 0;
-            }
+            },
             BackendEvent::ActivityStarted {
                 tool_name,
                 arguments,
@@ -132,7 +132,7 @@ impl AppState {
                         .state = ActivityState::AwaitingApproval;
                 }
                 self.scroll_offset = 0;
-            }
+            },
             BackendEvent::ActivityApproval {
                 tool_name,
                 approved,
@@ -144,12 +144,12 @@ impl AppState {
                         ActivityState::Denied
                     };
                 }
-            }
+            },
             BackendEvent::ActivityOutput { stream, chunk } => {
                 if let Some(activity) = self.latest_running_activity_mut() {
                     activity.push_output(stream, &chunk);
                 }
-            }
+            },
             BackendEvent::ActivityFinished {
                 success,
                 output,
@@ -158,23 +158,23 @@ impl AppState {
                 if let Some(activity) = self.latest_running_activity_mut() {
                     activity.finish(success, output, error);
                 }
-            }
+            },
             BackendEvent::JobUpdate { notice } => {
                 if let Some(existing) = self.jobs.iter_mut().find(|j| j.job_id == notice.job_id) {
                     *existing = notice;
                 } else {
                     self.jobs.push(notice);
                 }
-            }
+            },
             BackendEvent::JobControlResult { text } => {
                 self.messages.push(ChatMessage::system(text));
                 self.scroll_offset = 0;
-            }
+            },
             BackendEvent::RunStatus { status } => {
                 if self.pending_approval.is_none() {
                     self.status = status;
                 }
-            }
+            },
             BackendEvent::Initialized {
                 agent,
                 active_model,
@@ -203,7 +203,7 @@ impl AppState {
                 self.busy = false;
                 self.error = None;
                 self.scroll_offset = 0;
-            }
+            },
             BackendEvent::CommandResult {
                 agent,
                 active_model,
@@ -226,24 +226,15 @@ impl AppState {
                 if !new_messages.is_empty() {
                     self.append_messages(&new_messages);
                 }
-                if let Some(text) = response {
-                    if new_messages.is_empty() && !text.trim().is_empty() {
-                        let text = clean_text(&text);
-                        let message = if let Some(content) = text
-                            .strip_prefix("assistant:")
-                            .filter(|content| content.starts_with(char::is_whitespace))
-                        {
-                            ChatMessage::assistant(content.trim_start())
-                        } else {
-                            ChatMessage::system(text)
-                        };
-                        self.messages.push(message);
-                        self.scroll_offset = 0;
-                    }
+                if let Some(text) = response
+                    && new_messages.is_empty()
+                    && !text.trim().is_empty()
+                {
+                    self.append_command_response(&text);
                 }
                 self.last_submitted_text = None;
                 self.pending_images.clear();
-            }
+            },
             BackendEvent::StreamStart => {
                 if let Some(idx) = self.streaming_message_idx.take() {
                     self.messages.remove(idx);
@@ -252,7 +243,7 @@ impl AppState {
                 self.messages.push(ChatMessage::assistant(""));
                 self.scroll_offset = 0;
                 self.status = "Status: streaming response...".to_string();
-            }
+            },
             BackendEvent::StreamDelta { content } => {
                 // Append content to the streaming message
                 if let Some(idx) = self.streaming_message_idx {
@@ -262,7 +253,7 @@ impl AppState {
                 }
                 // Keep scroll at bottom while streaming
                 self.scroll_offset = 0;
-            }
+            },
             BackendEvent::StreamEnd {
                 new_messages,
                 agent,
@@ -306,7 +297,7 @@ impl AppState {
                 self.last_submitted_text = None;
                 self.scroll_offset = 0;
                 self.pending_images.clear();
-            }
+            },
             BackendEvent::Error { context, message } => {
                 self.pending_approval = None;
                 self.streaming_message_idx = None;
@@ -319,24 +310,38 @@ impl AppState {
                 self.scroll_offset = 0;
                 self.last_submitted_text = None;
                 self.pending_images.clear();
-            }
+            },
             BackendEvent::Quit => {
                 self.quit = true;
-            }
+            },
         }
+    }
+
+    fn append_command_response(&mut self, text: &str) {
+        let text = clean_text(text);
+        let message = if let Some(content) = text
+            .strip_prefix("assistant:")
+            .filter(|content| content.starts_with(char::is_whitespace))
+        {
+            ChatMessage::assistant(content.trim_start())
+        } else {
+            ChatMessage::system(text)
+        };
+        self.messages.push(message);
+        self.scroll_offset = 0;
     }
 
     fn append_messages(&mut self, incoming: &[Message]) {
         let mut skipped_user = false;
 
         for message in incoming {
-            if message.role == MessageRole::User {
-                if let Some(pending) = &self.last_submitted_text {
-                    if !skipped_user && message.content.trim() == pending.trim() {
-                        skipped_user = true;
-                        continue;
-                    }
-                }
+            if message.role == MessageRole::User
+                && let Some(pending) = &self.last_submitted_text
+                && !skipped_user
+                && message.content.trim() == pending.trim()
+            {
+                skipped_user = true;
+                continue;
             }
             self.messages.push(ChatMessage::from_backend(message));
         }

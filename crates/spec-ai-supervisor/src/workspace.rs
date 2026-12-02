@@ -163,7 +163,7 @@ pub fn validate_relative(path: &str) -> Result<PathBuf, StageError> {
     for component in p.components() {
         match component {
             Component::Normal(c) => clean.push(c),
-            Component::CurDir => {}
+            Component::CurDir => {},
             _ => return Err(StageError::Traversal(path.to_string())),
         }
     }
@@ -310,57 +310,58 @@ pub fn stage_inputs(
         let target_meta = fs::metadata(&resolved)?;
         if target_meta.is_file() {
             add(&mut plan, resolved, rel, target_meta.len())?;
-        } else if target_meta.is_dir() {
-            let _ = meta;
-            for entry in walkdir::WalkDir::new(&resolved)
-                .follow_links(false)
-                .sort_by_file_name()
-            {
-                let entry = entry.map_err(|e| StageError::Io(e.to_string()))?;
-                let inner = entry
-                    .path()
-                    .strip_prefix(&resolved)
-                    .unwrap_or(Path::new(""))
-                    .to_path_buf();
-                if inner.as_os_str().is_empty() {
-                    continue;
-                }
-                let display = rel.join(&inner).to_string_lossy().into_owned();
-                if is_sensitive_path(&inner) {
-                    skipped.push(display);
-                    continue;
-                }
-                let file_type = entry.file_type();
-                if file_type.is_dir() {
-                    continue;
-                }
-                let (src_path, size) = if file_type.is_symlink() {
-                    match entry.path().canonicalize() {
-                        Ok(t) if t.starts_with(&root) && t.is_file() => {
-                            let size = fs::metadata(&t)?.len();
-                            (t, size)
-                        }
-                        Ok(t) if !t.starts_with(&root) => {
-                            return Err(StageError::EscapingSymlink(display));
-                        }
-                        _ => {
-                            skipped.push(display);
-                            continue;
-                        }
-                    }
-                } else if file_type.is_file() {
-                    (
-                        entry.path().to_path_buf(),
-                        entry.metadata().map(|m| m.len()).unwrap_or(0),
-                    )
-                } else {
-                    skipped.push(display);
-                    continue;
-                };
-                add(&mut plan, src_path, rel.join(&inner), size)?;
-            }
-        } else {
+            continue;
+        }
+        if !target_meta.is_dir() {
             return Err(StageError::SpecialFile(input.path.clone()));
+        }
+        let _ = meta;
+        for entry in walkdir::WalkDir::new(&resolved)
+            .follow_links(false)
+            .sort_by_file_name()
+        {
+            let entry = entry.map_err(|e| StageError::Io(e.to_string()))?;
+            let inner = entry
+                .path()
+                .strip_prefix(&resolved)
+                .unwrap_or(Path::new(""))
+                .to_path_buf();
+            if inner.as_os_str().is_empty() {
+                continue;
+            }
+            let display = rel.join(&inner).to_string_lossy().into_owned();
+            if is_sensitive_path(&inner) {
+                skipped.push(display);
+                continue;
+            }
+            let file_type = entry.file_type();
+            if file_type.is_dir() {
+                continue;
+            }
+            let (src_path, size) = if file_type.is_symlink() {
+                match entry.path().canonicalize() {
+                    Ok(t) if t.starts_with(&root) && t.is_file() => {
+                        let size = fs::metadata(&t)?.len();
+                        (t, size)
+                    },
+                    Ok(t) if !t.starts_with(&root) => {
+                        return Err(StageError::EscapingSymlink(display));
+                    },
+                    _ => {
+                        skipped.push(display);
+                        continue;
+                    },
+                }
+            } else if file_type.is_file() {
+                (
+                    entry.path().to_path_buf(),
+                    entry.metadata().map(|m| m.len()).unwrap_or(0),
+                )
+            } else {
+                skipped.push(display);
+                continue;
+            };
+            add(&mut plan, src_path, rel.join(&inner), size)?;
         }
     }
 
@@ -539,7 +540,7 @@ pub fn apply_artifact(
                 action: "deleted".into(),
                 bytes: 0,
             })
-        }
+        },
         ArtifactChange::Added | ArtifactChange::Modified => {
             let src = workspace.join(&rel);
             let (_, digest) = digest_file(&src).map_err(|e| ApplyError::Io(e.to_string()))?;
@@ -560,7 +561,7 @@ pub fn apply_artifact(
                 .into(),
                 bytes,
             })
-        }
+        },
     }
 }
 

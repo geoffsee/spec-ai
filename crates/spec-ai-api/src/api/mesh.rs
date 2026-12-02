@@ -296,16 +296,17 @@ impl MeshRegistry {
             .collect();
 
         for id in stale_ids {
-            if let Some(instance) = instances.remove(&id) {
-                crate::api::otel::record_mesh("mesh.registry", "stale_evicted");
-                // Handle leader failover if needed
-                if instance.is_leader && !instances.is_empty() {
-                    if let Some((new_leader_id, new_leader)) = instances.iter_mut().next() {
-                        new_leader.is_leader = true;
-                        *leader = Some(new_leader_id.clone());
-                    }
-                    crate::api::otel::record_mesh("mesh.leader.change", "failover");
+            let Some(instance) = instances.remove(&id) else {
+                continue;
+            };
+            crate::api::otel::record_mesh("mesh.registry", "stale_evicted");
+            // Handle leader failover if needed
+            if instance.is_leader && !instances.is_empty() {
+                if let Some((new_leader_id, new_leader)) = instances.iter_mut().next() {
+                    new_leader.is_leader = true;
+                    *leader = Some(new_leader_id.clone());
                 }
+                crate::api::otel::record_mesh("mesh.leader.change", "failover");
             }
         }
 

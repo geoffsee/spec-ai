@@ -92,7 +92,7 @@ impl AuthService {
                 // API17: credential load failure at startup.
                 crate::api::otel::record_auth("auth.init", "credentials_error");
                 return Err(err);
-            }
+            },
             None => HashMap::new(),
         };
 

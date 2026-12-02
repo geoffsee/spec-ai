@@ -51,7 +51,7 @@ pub fn create_transcription_provider(
             // Create mock provider
             let provider = MockTranscriptionProvider::new();
             Ok(Arc::new(provider))
-        }
+        },
 
         #[cfg(feature = "vttrs")]
         TranscriptionProviderKind::VttRs => {
@@ -81,7 +81,7 @@ pub fn create_transcription_provider(
             }
 
             Ok(Arc::new(provider))
-        }
+        },
     }
 }
 

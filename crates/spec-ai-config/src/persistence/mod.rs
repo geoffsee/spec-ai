@@ -79,7 +79,7 @@ impl Persistence {
             None => {
                 let rt = tokio::runtime::Runtime::new()?;
                 rt.block_on(self.backend.checkpoint())
-            }
+            },
         };
         spec_ai_otel::instrument::record_histogram(
             "db.checkpoint",
@@ -153,7 +153,7 @@ impl Persistence {
                         .message_repository()
                         .insert_message(session_id, role, content),
                 )
-            }
+            },
         }
     }
 
@@ -185,7 +185,7 @@ impl Persistence {
                         .message_repository()
                         .list_messages(session_id, limit),
                 )
-            }
+            },
         }
     }
 
@@ -200,7 +200,7 @@ impl Persistence {
             None => {
                 let rt = tokio::runtime::Runtime::new()?;
                 rt.block_on(self.backend.message_repository().get_message(message_id))
-            }
+            },
         }
     }
 
@@ -232,7 +232,7 @@ impl Persistence {
                         .message_repository()
                         .prune_messages(session_id, keep_latest),
                 )
-            }
+            },
         }
     }
 
@@ -276,7 +276,7 @@ impl Persistence {
                         .memory_repository()
                         .insert_memory_vector(session_id, message_id, embedding),
                 )
-            }
+            },
         }
     }
 
@@ -318,7 +318,7 @@ impl Persistence {
                     query_embedding,
                     k,
                 ))
-            }
+            },
         }
     }
 
@@ -328,11 +328,11 @@ impl Persistence {
         match rt {
             Some(handle) => {
                 block_on_handle(&handle, self.backend.memory_repository().list_sessions())
-            }
+            },
             None => {
                 let rt = tokio::runtime::Runtime::new()?;
                 rt.block_on(self.backend.memory_repository().list_sessions())
-            }
+            },
         }
     }
 
@@ -386,7 +386,7 @@ impl Persistence {
                 rt.block_on(self.backend.tool_log_repository().log_tool(
                     session_id, agent, run_id, tool_name, arguments, result, success, error,
                 ))
-            }
+            },
         }
     }
 
@@ -403,7 +403,7 @@ impl Persistence {
             None => {
                 let rt = tokio::runtime::Runtime::new()?;
                 rt.block_on(self.backend.policy_repository().policy_upsert(key, value))
-            }
+            },
         }
     }
 
@@ -413,11 +413,11 @@ impl Persistence {
         match rt {
             Some(handle) => {
                 block_on_handle(&handle, self.backend.policy_repository().policy_get(key))
-            }
+            },
             None => {
                 let rt = tokio::runtime::Runtime::new()?;
                 rt.block_on(self.backend.policy_repository().policy_get(key))
-            }
+            },
         }
     }
 
@@ -453,7 +453,7 @@ impl Persistence {
                     properties,
                     embedding_id,
                 ))
-            }
+            },
         }
     }
 
@@ -468,7 +468,7 @@ impl Persistence {
             None => {
                 let rt = tokio::runtime::Runtime::new()?;
                 rt.block_on(self.backend.graph_repository().get_graph_node(node_id))
-            }
+            },
         }
     }
 
@@ -494,7 +494,7 @@ impl Persistence {
                         .graph_repository()
                         .list_graph_nodes(session_id, node_type, limit),
                 )
-            }
+            },
         }
     }
 
@@ -515,7 +515,7 @@ impl Persistence {
                         .graph_repository()
                         .count_graph_nodes(session_id),
                 )
-            }
+            },
         }
     }
 
@@ -540,7 +540,7 @@ impl Persistence {
                         .graph_repository()
                         .update_graph_node(node_id, properties),
                 )
-            }
+            },
         }
     }
 
@@ -555,7 +555,7 @@ impl Persistence {
             None => {
                 let rt = tokio::runtime::Runtime::new()?;
                 rt.block_on(self.backend.graph_repository().delete_graph_node(node_id))
-            }
+            },
         }
     }
 
@@ -585,7 +585,7 @@ impl Persistence {
                 rt.block_on(self.backend.graph_repository().insert_graph_edge(
                     session_id, source_id, target_id, edge_type, predicate, properties, weight,
                 ))
-            }
+            },
         }
     }
 
@@ -600,7 +600,7 @@ impl Persistence {
             None => {
                 let rt = tokio::runtime::Runtime::new()?;
                 rt.block_on(self.backend.graph_repository().get_graph_edge(edge_id))
-            }
+            },
         }
     }
 
@@ -626,7 +626,7 @@ impl Persistence {
                         .graph_repository()
                         .list_graph_edges(session_id, source_id, target_id),
                 )
-            }
+            },
         }
     }
 
@@ -647,7 +647,7 @@ impl Persistence {
                         .graph_repository()
                         .count_graph_edges(session_id),
                 )
-            }
+            },
         }
     }
 
@@ -662,7 +662,7 @@ impl Persistence {
             None => {
                 let rt = tokio::runtime::Runtime::new()?;
                 rt.block_on(self.backend.graph_repository().delete_graph_edge(edge_id))
-            }
+            },
         }
     }
 
@@ -691,7 +691,7 @@ impl Persistence {
                         .graph_repository()
                         .find_shortest_path(session_id, source_id, target_id, max_hops),
                 )
-            }
+            },
         }
     }
 
@@ -718,7 +718,7 @@ impl Persistence {
                         .graph_repository()
                         .traverse_neighbors(session_id, node_id, direction, depth),
                 )
-            }
+            },
         }
     }
 
@@ -747,7 +747,7 @@ impl Persistence {
                         .transcription_repository()
                         .insert_transcription(session_id, chunk_id, text, timestamp),
                 )
-            }
+            },
         }
     }
 
@@ -772,7 +772,7 @@ impl Persistence {
                         .transcription_repository()
                         .update_transcription_embedding(transcription_id, embedding_id),
                 )
-            }
+            },
         }
     }
 
@@ -808,7 +808,7 @@ impl Persistence {
                         .map(|r| (r.id, r.chunk_id, r.text, r.timestamp))
                         .collect())
                 })
-            }
+            },
         }
     }
 
@@ -829,7 +829,7 @@ impl Persistence {
                         .transcription_repository()
                         .get_full_transcription(session_id),
                 )
-            }
+            },
         }
     }
 
@@ -850,7 +850,7 @@ impl Persistence {
                         .transcription_repository()
                         .delete_transcriptions(session_id),
                 )
-            }
+            },
         }
     }
 
@@ -874,7 +874,7 @@ impl Persistence {
                         .transcription_repository()
                         .get_transcription_by_embedding(embedding_id),
                 )
-            }
+            },
         }
     }
 
@@ -913,7 +913,7 @@ impl Persistence {
                     payload,
                     status,
                 ))
-            }
+            },
         }
     }
 
@@ -934,7 +934,7 @@ impl Persistence {
                         .mesh_repository()
                         .mesh_message_exists(message_id),
                 )
-            }
+            },
         }
     }
 
@@ -955,7 +955,7 @@ impl Persistence {
                         .mesh_repository()
                         .mesh_message_update_status(message_id, status),
                 )
-            }
+            },
         }
     }
 
@@ -979,7 +979,7 @@ impl Persistence {
                         .mesh_repository()
                         .mesh_message_get_pending(target_instance),
                 )
-            }
+            },
         }
     }
 
@@ -1004,7 +1004,7 @@ impl Persistence {
                         .mesh_repository()
                         .mesh_message_get_history(instance_id, limit),
                 )
-            }
+            },
         }
     }
 
@@ -1046,7 +1046,7 @@ impl Persistence {
                     vector_clock,
                     data,
                 ))
-            }
+            },
         }
     }
 
@@ -1071,7 +1071,7 @@ impl Persistence {
                         .graph_sync_repository()
                         .graph_changelog_get_since(session_id, since_timestamp),
                 )
-            }
+            },
         }
     }
 
@@ -1095,7 +1095,7 @@ impl Persistence {
                         .graph_sync_repository()
                         .graph_list_conflicts(session_id),
                 )
-            }
+            },
         }
     }
 
@@ -1116,7 +1116,7 @@ impl Persistence {
                         .graph_sync_repository()
                         .graph_changelog_prune(days_to_keep),
                 )
-            }
+            },
         }
     }
 
@@ -1144,7 +1144,7 @@ impl Persistence {
                     session_id,
                     graph_name,
                 ))
-            }
+            },
         }
     }
 
@@ -1170,7 +1170,7 @@ impl Persistence {
                         .graph_sync_repository()
                         .graph_sync_state_get_metadata(instance_id, session_id, graph_name),
                 )
-            }
+            },
         }
     }
 
@@ -1197,7 +1197,7 @@ impl Persistence {
                         .graph_sync_repository()
                         .graph_sync_state_update(instance_id, session_id, graph_name, vector_clock),
                 )
-            }
+            },
         }
     }
 
@@ -1231,7 +1231,7 @@ impl Persistence {
                     conflict_resolution_strategy,
                     sync_interval_seconds,
                 ))
-            }
+            },
         }
     }
 
@@ -1256,7 +1256,7 @@ impl Persistence {
                         .graph_sync_repository()
                         .graph_get_sync_config(session_id, graph_name),
                 )
-            }
+            },
         }
     }
 
@@ -1282,7 +1282,7 @@ impl Persistence {
                         .graph_sync_repository()
                         .graph_set_sync_enabled(session_id, graph_name, enabled),
                 )
-            }
+            },
         }
     }
 
@@ -1307,7 +1307,7 @@ impl Persistence {
                         .graph_sync_repository()
                         .graph_get_sync_enabled(session_id, graph_name),
                 )
-            }
+            },
         }
     }
 
@@ -1322,7 +1322,7 @@ impl Persistence {
             None => {
                 let rt = tokio::runtime::Runtime::new()?;
                 rt.block_on(self.backend.graph_sync_repository().graph_list(session_id))
-            }
+            },
         }
     }
 
@@ -1343,7 +1343,7 @@ impl Persistence {
                         .graph_sync_repository()
                         .graph_list_sync_enabled(),
                 )
-            }
+            },
         }
     }
 
@@ -1367,7 +1367,7 @@ impl Persistence {
                         .graph_sync_repository()
                         .graph_get_node_with_sync(node_id),
                 )
-            }
+            },
         }
     }
 
@@ -1393,7 +1393,7 @@ impl Persistence {
                         .graph_sync_repository()
                         .graph_list_nodes_with_sync(session_id, sync_enabled_only, include_deleted),
                 )
-            }
+            },
         }
     }
 
@@ -1417,7 +1417,7 @@ impl Persistence {
                         .graph_sync_repository()
                         .graph_get_edge_with_sync(edge_id),
                 )
-            }
+            },
         }
     }
 
@@ -1443,7 +1443,7 @@ impl Persistence {
                         .graph_sync_repository()
                         .graph_list_edges_with_sync(session_id, sync_enabled_only, include_deleted),
                 )
-            }
+            },
         }
     }
 
@@ -1480,7 +1480,7 @@ impl Persistence {
                             sync_enabled,
                         ),
                 )
-            }
+            },
         }
     }
 
@@ -1517,7 +1517,7 @@ impl Persistence {
                             sync_enabled,
                         ),
                 )
-            }
+            },
         }
     }
 
@@ -1543,7 +1543,7 @@ impl Persistence {
                         .graph_sync_repository()
                         .graph_mark_node_deleted(node_id, vector_clock, deleted_by),
                 )
-            }
+            },
         }
     }
 
@@ -1569,7 +1569,7 @@ impl Persistence {
                         .graph_sync_repository()
                         .graph_mark_edge_deleted(edge_id, vector_clock, deleted_by),
                 )
-            }
+            },
         }
     }
 
@@ -1592,7 +1592,7 @@ impl Persistence {
                         .neocortex_telemetry_repository()
                         .insert_telemetry(telemetry),
                 )
-            }
+            },
         }
     }
 
@@ -1616,7 +1616,7 @@ impl Persistence {
                         .neocortex_telemetry_repository()
                         .list_telemetry_by_session(session_id),
                 )
-            }
+            },
         }
     }
 
@@ -1641,7 +1641,7 @@ impl Persistence {
                         .neocortex_telemetry_repository()
                         .list_telemetry_by_turn(session_id, turn),
                 )
-            }
+            },
         }
     }
 
@@ -1665,7 +1665,7 @@ impl Persistence {
                         .neocortex_telemetry_repository()
                         .get_latest_telemetry(session_id),
                 )
-            }
+            },
         }
     }
 
@@ -1689,7 +1689,7 @@ impl Persistence {
                         .neocortex_telemetry_repository()
                         .get_session_stats(session_id),
                 )
-            }
+            },
         }
     }
 
@@ -1710,7 +1710,7 @@ impl Persistence {
                         .neocortex_telemetry_repository()
                         .delete_session_telemetry(session_id),
                 )
-            }
+            },
         }
     }
 }

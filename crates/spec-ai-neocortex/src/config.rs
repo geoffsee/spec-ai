@@ -958,16 +958,16 @@ impl NeuronId {
     pub fn global_index(&self, config: &BiophysicalConfig) -> usize {
         let mut offset = 0;
         match self.layer {
-            Layer::L4 => {}
+            Layer::L4 => {},
             Layer::L23 => {
                 offset += config.l4_excitatory + config.l4_inhibitory;
-            }
+            },
             Layer::L5 => {
                 offset += config.l4_excitatory
                     + config.l4_inhibitory
                     + config.l23_excitatory
                     + config.l23_inhibitory;
-            }
+            },
         }
         match self.neuron_type {
             NeuronType::Excitatory => offset + self.index,
@@ -978,7 +978,7 @@ impl NeuronId {
                     Layer::L5 => config.l5_excitatory,
                 };
                 offset + exc_count + self.index
-            }
+            },
         }
     }
 }

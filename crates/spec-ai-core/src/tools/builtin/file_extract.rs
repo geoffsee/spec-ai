@@ -99,10 +99,10 @@ impl Tool for FileExtractTool {
             match extension.as_str() {
                 "png" | "jpg" | "jpeg" | "tif" | "tiff" | "bmp" | "gif" | "webp" => {
                     crate::ocr::extract_image(&path_for_task)
-                }
+                },
                 "pdf" => {
                     pdf_extract::extract_text(&path_for_task).context("Failed to extract PDF text")
-                }
+                },
                 _ => fs::read_to_string(&path_for_task)
                     .context("Unsupported binary document or invalid UTF-8 text file"),
             }

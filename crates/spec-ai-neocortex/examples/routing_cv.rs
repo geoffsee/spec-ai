@@ -170,83 +170,87 @@ fn features(cortex: &CortexObserver) -> Vec<Vec<f32>> {
 fn live_cv(data: &[Example], folds: &[Vec<usize>; 3]) -> Result<()> {
     for (l4, sparsity) in [(64, 0.3), (64, 0.5), (128, 0.3)] {
         for seed in [42, 137, 2025] {
-            let names = [
-                "original",
-                "balanced-count",
-                "contrast-count",
-                "all-rate",
-                "all-count",
-                "l4-count",
-                "l5-count",
-            ];
-            let lrs = [0.005, 0.015, 0.05];
-            let mut correct = vec![0usize; names.len() * lrs.len()];
-            let mut cost = correct.clone();
-            for held in 0..3 {
-                let mut cortex = CortexObserver::new(ObserverConfig {
-                    seed,
-                    input_sparsity: sparsity,
-                    l4_excitatory: l4,
-                    ..Default::default()
-                })?;
-                let mut fitting: Vec<usize> = folds
-                    .iter()
-                    .enumerate()
-                    .filter(|(j, _)| *j != held)
-                    .flat_map(|(_, f)| f.iter().copied())
-                    .collect();
-                let dummy = features(&cortex);
-                let mut decoders: Vec<_> = dummy
-                    .iter()
-                    .flat_map(|x| {
-                        lrs.iter().map(move |&lr| {
-                            OnlineDecoder::with_seed(
-                                2,
-                                (0..x.len()).collect(),
-                                lr,
-                                0.0,
-                                seed ^ 0x8EAD_0001,
-                            )
-                        })
-                    })
-                    .collect();
-                let mut rng = Rng(seed ^ 0x12345678);
-                for _ in 0..10 {
-                    rng.shuffle(&mut fitting);
-                    for &i in &fitting {
-                        cortex.observe(&data[i].vector);
-                        let x = features(&cortex);
-                        for (j, decoder) in decoders.iter_mut().enumerate() {
-                            decoder.update(&x[j / lrs.len()], data[i].route);
-                        }
-                    }
+            live_cv_config(data, folds, l4, sparsity, seed)?;
+        }
+    }
+    Ok(())
+}
+fn live_cv_config(
+    data: &[Example],
+    folds: &[Vec<usize>; 3],
+    l4: usize,
+    sparsity: f32,
+    seed: u64,
+) -> Result<()> {
+    let names = [
+        "original",
+        "balanced-count",
+        "contrast-count",
+        "all-rate",
+        "all-count",
+        "l4-count",
+        "l5-count",
+    ];
+    let lrs = [0.005, 0.015, 0.05];
+    let mut correct = vec![0usize; names.len() * lrs.len()];
+    let mut cost = correct.clone();
+    for held in 0..3 {
+        let mut cortex = CortexObserver::new(ObserverConfig {
+            seed,
+            input_sparsity: sparsity,
+            l4_excitatory: l4,
+            ..Default::default()
+        })?;
+        let mut fitting: Vec<usize> = folds
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != held)
+            .flat_map(|(_, f)| f.iter().copied())
+            .collect();
+        let dummy = features(&cortex);
+        let mut decoders: Vec<_> = dummy
+            .iter()
+            .flat_map(|x| {
+                lrs.iter().map(move |&lr| {
+                    OnlineDecoder::with_seed(2, (0..x.len()).collect(), lr, 0.0, seed ^ 0x8EAD_0001)
+                })
+            })
+            .collect();
+        let mut rng = Rng(seed ^ 0x12345678);
+        for _ in 0..10 {
+            rng.shuffle(&mut fitting);
+            for &i in &fitting {
+                cortex.observe(&data[i].vector);
+                let x = features(&cortex);
+                for (j, decoder) in decoders.iter_mut().enumerate() {
+                    decoder.update(&x[j / lrs.len()], data[i].route);
                 }
-                for &i in &folds[held] {
-                    cortex.observe(&data[i].vector);
-                    let x = features(&cortex);
-                    for (j, decoder) in decoders.iter().enumerate() {
-                        let p = decoder.predict(&x[j / lrs.len()]);
-                        correct[j] += usize::from(p == data[i].route);
-                        cost[j] += if p == 1 {
-                            10
-                        } else if data[i].route == 1 {
-                            11
-                        } else {
-                            1
-                        };
-                    }
-                }
-            }
-            for j in 0..correct.len() {
-                println!(
-                    "LIVE seed={seed} l4={l4} sparsity={sparsity} mode={} lr={} cv_acc={:.4} cost={:.4}",
-                    names[j / lrs.len()],
-                    lrs[j % lrs.len()],
-                    correct[j] as f32 / 210.0,
-                    cost[j] as f32 / 210.0
-                );
             }
         }
+        for &i in &folds[held] {
+            cortex.observe(&data[i].vector);
+            let x = features(&cortex);
+            for (j, decoder) in decoders.iter().enumerate() {
+                let p = decoder.predict(&x[j / lrs.len()]);
+                correct[j] += usize::from(p == data[i].route);
+                cost[j] += if p == 1 {
+                    10
+                } else if data[i].route == 1 {
+                    11
+                } else {
+                    1
+                };
+            }
+        }
+    }
+    for j in 0..correct.len() {
+        println!(
+            "LIVE seed={seed} l4={l4} sparsity={sparsity} mode={} lr={} cv_acc={:.4} cost={:.4}",
+            names[j / lrs.len()],
+            lrs[j % lrs.len()],
+            correct[j] as f32 / 210.0,
+            cost[j] as f32 / 210.0
+        );
     }
     Ok(())
 }
@@ -284,85 +288,105 @@ fn main() -> Result<()> {
     }
     for (l4, sparsity) in [(64, 0.3), (64, 0.5), (128, 0.3), (128, 0.5)] {
         for seed in [42, 137, 2025] {
-            let mut cortex = CortexObserver::new(ObserverConfig {
-                seed,
-                input_sparsity: sparsity,
-                l4_excitatory: l4,
-                ..Default::default()
-            })?;
-            let mut cache = vec![Vec::<Vec<f32>>::new(); data.len()];
-            for &i in &train {
-                cortex.observe(&data[i].vector);
-                cache[i] = features(&cortex);
-            }
-            for (mode, name) in [
-                "original",
-                "balanced-count",
-                "contrast-count",
-                "all-rate",
-                "all-count",
-                "l4-count",
-                "l5-count",
-            ]
-            .iter()
-            .enumerate()
-            {
-                let dim = cache[train[0]][mode].len();
-                let active: f32 = train
-                    .iter()
-                    .map(|&i| {
-                        cache[i][mode].iter().filter(|&&v| v > 0.0).count() as f32 / dim as f32
-                    })
-                    .sum::<f32>()
-                    / train.len() as f32;
-                for lr in [0.005, 0.015] {
-                    let mut correct = 0;
-                    let mut cost = 0;
-                    let mut fold_acc = Vec::new();
-                    for held in 0..3 {
-                        let mut fitting: Vec<usize> = folds
-                            .iter()
-                            .enumerate()
-                            .filter(|(j, _)| *j != held)
-                            .flat_map(|(_, f)| f.iter().copied())
-                            .collect();
-                        let mut decoder = OnlineDecoder::with_seed(
-                            2,
-                            (0..dim).collect(),
-                            lr,
-                            0.0,
-                            seed ^ 0x8EAD_0001,
-                        );
-                        let mut rng = Rng(seed ^ 0x12345678);
-                        for _ in 0..10 {
-                            rng.shuffle(&mut fitting);
-                            for &i in &fitting {
-                                decoder.update(&cache[i][mode], data[i].route);
-                            }
-                        }
-                        let mut fc = 0;
-                        for &i in &folds[held] {
-                            let p = decoder.predict(&cache[i][mode]);
-                            fc += usize::from(p == data[i].route);
-                            cost += if p == 1 {
-                                10
-                            } else if data[i].route == 1 {
-                                11
-                            } else {
-                                1
-                            };
-                        }
-                        correct += fc;
-                        fold_acc.push(fc as f32 / 70.0);
-                    }
-                    println!(
-                        "seed={seed} l4={l4} sparsity={sparsity} mode={name} dim={dim} active={active:.3} lr={lr} cv_acc={:.4} cost={:.4} folds={fold_acc:?}",
-                        correct as f32 / 210.0,
-                        cost as f32 / 210.0
-                    );
-                }
-            }
+            cached_cv_config(&data, &train, &folds, l4, sparsity, seed)?;
         }
     }
     Ok(())
+}
+
+fn prediction_cost(prediction: usize, route: usize) -> usize {
+    if prediction == 1 {
+        10
+    } else if route == 1 {
+        11
+    } else {
+        1
+    }
+}
+
+fn cached_cv_config(
+    data: &[Example],
+    train: &[usize],
+    folds: &[Vec<usize>; 3],
+    l4: usize,
+    sparsity: f32,
+    seed: u64,
+) -> Result<()> {
+    let mut cortex = CortexObserver::new(ObserverConfig {
+        seed,
+        input_sparsity: sparsity,
+        l4_excitatory: l4,
+        ..Default::default()
+    })?;
+    let mut cache = vec![Vec::<Vec<f32>>::new(); data.len()];
+    for &i in train {
+        cortex.observe(&data[i].vector);
+        cache[i] = features(&cortex);
+    }
+    for (mode, name) in [
+        "original",
+        "balanced-count",
+        "contrast-count",
+        "all-rate",
+        "all-count",
+        "l4-count",
+        "l5-count",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dim = cache[train[0]][mode].len();
+        let active: f32 = train
+            .iter()
+            .map(|&i| cache[i][mode].iter().filter(|&&v| v > 0.0).count() as f32 / dim as f32)
+            .sum::<f32>()
+            / train.len() as f32;
+        for lr in [0.005, 0.015] {
+            let mut correct = 0;
+            let mut cost = 0;
+            let mut fold_acc = Vec::new();
+            for held in 0..3 {
+                let mut fitting: Vec<usize> = folds
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != held)
+                    .flat_map(|(_, f)| f.iter().copied())
+                    .collect();
+                let mut decoder =
+                    OnlineDecoder::with_seed(2, (0..dim).collect(), lr, 0.0, seed ^ 0x8EAD_0001);
+                let mut rng = Rng(seed ^ 0x12345678);
+                fit_cached_decoder(data, &cache, mode, &mut decoder, &mut rng, &mut fitting);
+                let mut fc = 0;
+                for &i in &folds[held] {
+                    let p = decoder.predict(&cache[i][mode]);
+                    fc += usize::from(p == data[i].route);
+                    cost += prediction_cost(p, data[i].route);
+                }
+                correct += fc;
+                fold_acc.push(fc as f32 / 70.0);
+            }
+            println!(
+                "seed={seed} l4={l4} sparsity={sparsity} mode={name} dim={dim} active={active:.3} lr={lr} cv_acc={:.4} cost={:.4} folds={fold_acc:?}",
+                correct as f32 / 210.0,
+                cost as f32 / 210.0
+            );
+        }
+    }
+    Ok(())
+}
+
+fn fit_cached_decoder(
+    data: &[Example],
+    cache: &[Vec<Vec<f32>>],
+    mode: usize,
+    decoder: &mut OnlineDecoder,
+    rng: &mut Rng,
+    fitting: &mut [usize],
+) {
+    for _ in 0..10 {
+        rng.shuffle(fitting);
+        for &i in fitting.iter() {
+            decoder.update(&cache[i][mode], data[i].route);
+        }
+    }
 }

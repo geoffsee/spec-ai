@@ -314,7 +314,7 @@ impl ConsensusCoordinator {
                 let score = profile.match_score(&proposal.relevant_domains);
                 // Base weight of 0.5 + up to 0.5 based on expertise
                 (0.5 + 0.5 * score).max(self.min_vote_weight)
-            }
+            },
             None => self.min_vote_weight,
         }
     }

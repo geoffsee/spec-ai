@@ -42,7 +42,7 @@ pub(crate) fn format_harmony_event(event: &RunEvent) -> Option<String> {
                 "<|start|>assistant to=functions.{}<|channel|>commentary <|constrain|>json<|message|>{}<|call|>",
                 tool_name, args
             ))
-        }
+        },
         RunEvent::ApprovalDecision {
             approved,
             reason,
@@ -62,7 +62,7 @@ pub(crate) fn format_harmony_event(event: &RunEvent) -> Option<String> {
                 &payload.to_string(),
                 "<|end|>",
             ))
-        }
+        },
         RunEvent::ToolResult {
             tool_name,
             success,
@@ -82,7 +82,7 @@ pub(crate) fn format_harmony_event(event: &RunEvent) -> Option<String> {
                 &payload.to_string(),
                 "<|end|>",
             ))
-        }
+        },
         RunEvent::MessageFinal { content, .. } => Some(harmony_message(
             "assistant",
             "final",
@@ -102,7 +102,7 @@ pub(crate) fn format_harmony_event(event: &RunEvent) -> Option<String> {
                 &payload.to_string(),
                 "<|end|>",
             ))
-        }
+        },
         RunEvent::RunStarted { .. }
         | RunEvent::MessageStarted { .. }
         | RunEvent::MessageDelta { .. }
@@ -122,12 +122,12 @@ pub(crate) fn write_run_event<W: Write>(
         OneShotOutputFormat::Json => {
             serde_json::to_writer(&mut *writer, event)?;
             writeln!(writer)?;
-        }
+        },
         OneShotOutputFormat::Harmony => {
             if let Some(message) = format_harmony_event(event) {
                 writeln!(writer, "{}", message)?;
             }
-        }
+        },
     }
     writer.flush()?;
     Ok(())
@@ -207,7 +207,7 @@ async fn run_one_shot_inner(
                 return Ok(1);
             }
             return Err(e);
-        }
+        },
     };
 
     cli_state.set_approval_override(approval_override);
@@ -266,7 +266,7 @@ async fn run_one_shot_inner(
                     message: format!("speech: {error:#}"),
                 });
                 false
-            }
+            },
         }
     } else {
         true
@@ -281,7 +281,7 @@ async fn run_one_shot_inner(
                 message: format!("waiting for jobs: {err:#}"),
             });
             false
-        }
+        },
     };
     let shutdown = cli_state.shutdown_jobs().await;
     if let Err(err) = &shutdown {

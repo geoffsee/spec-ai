@@ -87,7 +87,7 @@ impl SearchTool {
                 } else {
                     false
                 }
-            }
+            },
         }
     }
 

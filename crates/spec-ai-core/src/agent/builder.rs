@@ -213,7 +213,7 @@ impl AgentBuilder {
                             code_config.provider, code_model_name, err
                         );
                         None
-                    }
+                    },
                 }
             } else {
                 None
@@ -247,37 +247,7 @@ impl AgentBuilder {
                 tracing::debug!("  - Registered tool: {}", tool_name);
             }
 
-            // Load plugins if enabled
-            if let Some(ref config) = self.config {
-                if config.plugins.enabled {
-                    match registry.load_plugins(
-                        &config.plugins.custom_tools_dir,
-                        config.plugins.allow_override_builtin,
-                    ) {
-                        Ok(stats) => {
-                            if stats.loaded > 0 {
-                                info!(
-                                    "Loaded {} plugins with {} tools from {}",
-                                    stats.loaded,
-                                    stats.tools_loaded,
-                                    config.plugins.custom_tools_dir.display()
-                                );
-                            }
-                            if stats.failed > 0 {
-                                warn!("{} plugins failed to load", stats.failed);
-                            }
-                        }
-                        Err(e) => {
-                            if config.plugins.continue_on_error {
-                                warn!("Plugin loading failed (continuing): {}", e);
-                            } else {
-                                // Re-wrap as anyhow error to propagate
-                                return Err(anyhow::anyhow!("Plugin loading failed: {}", e));
-                            }
-                        }
-                    }
-                }
-            }
+            load_registry_plugins(&mut registry, self.config.as_ref())?;
 
             Arc::new(registry)
         };
@@ -289,109 +259,7 @@ impl AgentBuilder {
             let provider = if let Some(provider) = self.provider {
                 provider
             } else if let Some(ref config) = self.config {
-                #[allow(unused_mut)]
-                let mut base_provider = create_provider(&config.model)
-                    .context("Failed to create provider from config")?;
-
-                // Configure OpenAI provider with tools for native function calling
-                #[cfg(feature = "openai")]
-                {
-                    if base_provider.kind() == ProviderKind::OpenAI {
-                        let tools = tool_registry.to_openai_tools();
-                        if !tools.is_empty() {
-                            info!(
-                                "Configuring OpenAI provider with {} tools for native function calling",
-                                tools.len()
-                            );
-
-                            // Recreate OpenAI provider with tools
-                            let api_key = if let Some(source) = &config.model.api_key_source {
-                                resolve_api_key(source)?
-                            } else {
-                                // Default to OPENAI_API_KEY environment variable
-                                std::env::var("OPENAI_API_KEY")
-                                    .context("OPENAI_API_KEY environment variable not set")?
-                            };
-
-                            let mut openai_provider = OpenAIProvider::with_api_key(api_key);
-
-                            // Set model if specified in config
-                            if let Some(model_name) = &config.model.model_name {
-                                openai_provider = openai_provider.with_model(model_name.clone());
-                            }
-
-                            // Configure with tools and cast to trait object
-                            base_provider = Arc::new(openai_provider.with_tools(tools));
-                        }
-                    }
-                }
-
-                // Configure MLX provider with tools for native function calling (OpenAI-compatible API)
-                #[cfg(feature = "mlx")]
-                {
-                    if base_provider.kind() == ProviderKind::MLX {
-                        let tools = tool_registry.to_openai_tools();
-                        if !tools.is_empty() {
-                            info!(
-                                "Configuring MLX provider with {} tools for native function calling",
-                                tools.len()
-                            );
-
-                            // MLX requires a model name; mirror create_provider's behavior
-                            let model_name = config
-                                .model
-                                .model_name
-                                .as_ref()
-                                .ok_or_else(|| {
-                                    anyhow!("MLX provider requires a model_name to be specified")
-                                })?
-                                .clone();
-
-                            let mlx_provider = if let Ok(endpoint) = std::env::var("MLX_ENDPOINT") {
-                                MLXProvider::with_endpoint(endpoint, model_name)
-                            } else {
-                                MLXProvider::new(model_name)
-                            };
-
-                            base_provider = Arc::new(mlx_provider.with_tools(tools));
-                        }
-                    }
-                }
-
-                #[cfg(feature = "lmstudio")]
-                {
-                    if base_provider.kind() == ProviderKind::LMStudio {
-                        let tools = tool_registry.to_openai_tools();
-                        if !tools.is_empty() {
-                            info!(
-                                "Configuring LM Studio provider with {} tools for native function calling",
-                                tools.len()
-                            );
-
-                            let model_name = config
-                                .model
-                                .model_name
-                                .as_ref()
-                                .ok_or_else(|| {
-                                    anyhow!(
-                                        "LM Studio provider requires a model_name to be specified"
-                                    )
-                                })?
-                                .clone();
-
-                            let lmstudio_provider =
-                                if let Ok(endpoint) = std::env::var("LMSTUDIO_ENDPOINT") {
-                                    LMStudioProvider::with_endpoint(endpoint, model_name)
-                                } else {
-                                    LMStudioProvider::new(model_name)
-                                };
-
-                            base_provider = Arc::new(lmstudio_provider.with_tools(tools));
-                        }
-                    }
-                }
-
-                base_provider
+                create_provider_with_tools(config, &tool_registry)?
             } else {
                 return Err(anyhow!(
                     "Either provider or config must be provided to build agent"
@@ -449,9 +317,9 @@ impl AgentBuilder {
                                 provider_name, model_name, err
                             );
                             None
-                        }
+                        },
                     }
-                }
+                },
                 _ => None,
             }
         } else {
@@ -557,6 +425,144 @@ pub fn create_agent_from_registry_with_engine(
     }
 
     builder.build()
+}
+
+fn create_provider_with_tools(
+    config: &AppConfig,
+    tool_registry: &ToolRegistry,
+) -> Result<Arc<dyn ModelProvider>> {
+    #[allow(unused_mut)]
+    let mut base_provider =
+        create_provider(&config.model).context("Failed to create provider from config")?;
+
+    // Configure OpenAI provider with tools for native function calling
+    #[cfg(feature = "openai")]
+    {
+        if base_provider.kind() == ProviderKind::OpenAI {
+            let tools = tool_registry.to_openai_tools();
+            if !tools.is_empty() {
+                info!(
+                    "Configuring OpenAI provider with {} tools for native function calling",
+                    tools.len()
+                );
+
+                // Recreate OpenAI provider with tools
+                let api_key = if let Some(source) = &config.model.api_key_source {
+                    resolve_api_key(source)?
+                } else {
+                    // Default to OPENAI_API_KEY environment variable
+                    std::env::var("OPENAI_API_KEY")
+                        .context("OPENAI_API_KEY environment variable not set")?
+                };
+
+                let mut openai_provider = OpenAIProvider::with_api_key(api_key);
+
+                // Set model if specified in config
+                if let Some(model_name) = &config.model.model_name {
+                    openai_provider = openai_provider.with_model(model_name.clone());
+                }
+
+                // Configure with tools and cast to trait object
+                base_provider = Arc::new(openai_provider.with_tools(tools));
+            }
+        }
+    }
+
+    // Configure MLX provider with tools for native function calling (OpenAI-compatible API)
+    #[cfg(feature = "mlx")]
+    {
+        if base_provider.kind() == ProviderKind::MLX {
+            let tools = tool_registry.to_openai_tools();
+            if !tools.is_empty() {
+                info!(
+                    "Configuring MLX provider with {} tools for native function calling",
+                    tools.len()
+                );
+
+                // MLX requires a model name; mirror create_provider's behavior
+                let model_name = config
+                    .model
+                    .model_name
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("MLX provider requires a model_name to be specified"))?
+                    .clone();
+
+                let mlx_provider = if let Ok(endpoint) = std::env::var("MLX_ENDPOINT") {
+                    MLXProvider::with_endpoint(endpoint, model_name)
+                } else {
+                    MLXProvider::new(model_name)
+                };
+
+                base_provider = Arc::new(mlx_provider.with_tools(tools));
+            }
+        }
+    }
+
+    #[cfg(feature = "lmstudio")]
+    {
+        if base_provider.kind() == ProviderKind::LMStudio {
+            let tools = tool_registry.to_openai_tools();
+            if !tools.is_empty() {
+                info!(
+                    "Configuring LM Studio provider with {} tools for native function calling",
+                    tools.len()
+                );
+
+                let model_name = config
+                    .model
+                    .model_name
+                    .as_ref()
+                    .ok_or_else(|| {
+                        anyhow!("LM Studio provider requires a model_name to be specified")
+                    })?
+                    .clone();
+
+                let lmstudio_provider = if let Ok(endpoint) = std::env::var("LMSTUDIO_ENDPOINT") {
+                    LMStudioProvider::with_endpoint(endpoint, model_name)
+                } else {
+                    LMStudioProvider::new(model_name)
+                };
+
+                base_provider = Arc::new(lmstudio_provider.with_tools(tools));
+            }
+        }
+    }
+
+    Ok(base_provider)
+}
+
+fn load_registry_plugins(registry: &mut ToolRegistry, config: Option<&AppConfig>) -> Result<()> {
+    let Some(config) = config.filter(|config| config.plugins.enabled) else {
+        return Ok(());
+    };
+    match registry.load_plugins(
+        &config.plugins.custom_tools_dir,
+        config.plugins.allow_override_builtin,
+    ) {
+        Ok(stats) => {
+            if stats.loaded > 0 {
+                info!(
+                    "Loaded {} plugins with {} tools from {}",
+                    stats.loaded,
+                    stats.tools_loaded,
+                    config.plugins.custom_tools_dir.display()
+                );
+            }
+            if stats.failed > 0 {
+                warn!("{} plugins failed to load", stats.failed);
+            }
+        },
+        Err(e) => {
+            if config.plugins.continue_on_error {
+                warn!("Plugin loading failed (continuing): {}", e);
+            } else {
+                // Re-wrap as anyhow error to propagate
+                return Err(anyhow::anyhow!("Plugin loading failed: {}", e));
+            }
+        },
+    }
+
+    Ok(())
 }
 
 fn create_embeddings_client_from_config(config: &AppConfig) -> Result<Option<EmbeddingsClient>> {

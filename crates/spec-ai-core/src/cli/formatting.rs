@@ -116,13 +116,13 @@ pub fn render_run_stats(output: &AgentOutput, show_reasoning: bool) -> Option<St
                     "- Strategy: semantic (requested top {}, returned {})\n",
                     requested, returned
                 ));
-            }
+            },
             MemoryRecallStrategy::RecentContext { limit } => {
                 section.push_str(&format!(
                     "- Strategy: recent context window (last {} messages)\n",
                     limit
                 ));
-            }
+            },
         }
 
         if stats.matches.is_empty() {
@@ -167,68 +167,14 @@ pub fn render_run_stats(output: &AgentOutput, show_reasoning: bool) -> Option<St
                 inv.arguments.clone(),
             ) {
                 for (key, value) in args_map.iter() {
-                    let formatted_value = match value {
-                        serde_json::Value::String(s) => {
-                            if s.len() > 80 {
-                                format!("{}...", &s[..77])
-                            } else {
-                                s.clone()
-                            }
-                        }
-                        serde_json::Value::Number(n) => n.to_string(),
-                        serde_json::Value::Bool(b) => b.to_string(),
-                        _ => to_string(value).unwrap_or_else(|_| "...".to_string()),
-                    };
+                    let formatted_value = format_tool_argument(value);
                     section.push_str(&format!("  - **{}**: `{}`\n", key, formatted_value));
                 }
             }
 
             // Output section
             if let Some(out) = &inv.output {
-                if !out.is_empty() {
-                    section.push_str("\n  **Result:**\n");
-
-                    // Try to parse as JSON for better formatting
-                    if let Ok(json_out) = serde_json::from_str::<serde_json::Value>(out) {
-                        // Extract key fields for common tool responses
-                        if let Some(obj) = json_out.as_object() {
-                            if let Some(stdout) = obj.get("stdout").and_then(|v| v.as_str()) {
-                                let lines: Vec<&str> = stdout.lines().collect();
-                                if !lines.is_empty() {
-                                    section
-                                        .push_str(&format!("  - stdout: {} lines\n", lines.len()));
-                                    // Show first few lines if not too many
-                                    if lines.len() <= 5 {
-                                        for line in lines.iter().take(5) {
-                                            let trimmed =
-                                                if line.len() > 60 { &line[..60] } else { line };
-                                            section.push_str(&format!("    `{}`\n", trimmed));
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(stderr) = obj.get("stderr").and_then(|v| v.as_str()) {
-                                if !stderr.is_empty() {
-                                    section.push_str(&format!("  - stderr: {}\n", stderr));
-                                }
-                            }
-                            if let Some(exit_code) = obj.get("exit_code") {
-                                section.push_str(&format!("  - exit_code: {}\n", exit_code));
-                            }
-                            if let Some(duration_ms) = obj.get("duration_ms") {
-                                section.push_str(&format!("  - duration: {}ms\n", duration_ms));
-                            }
-                        }
-                    } else {
-                        // Plain text output
-                        let trimmed = if out.len() > 200 {
-                            format!("{}... ({} chars)", &out[..197], out.len())
-                        } else {
-                            out.clone()
-                        };
-                        section.push_str(&format!("  ```\n  {}\n  ```\n", trimmed));
-                    }
-                }
+                append_tool_output(&mut section, out);
             }
 
             // Error section
@@ -556,6 +502,69 @@ pub fn render_list(title: &str, items: Vec<String>) -> String {
     }
 
     skin.text(&formatted, Some(terminal_width)).to_string()
+}
+
+fn format_tool_argument(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => {
+            if s.len() > 80 {
+                format!("{}...", &s[..77])
+            } else {
+                s.clone()
+            }
+        },
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        _ => to_string(value).unwrap_or_else(|_| "...".to_string()),
+    }
+}
+
+fn append_tool_output(section: &mut String, out: &str) {
+    if out.is_empty() {
+        return;
+    }
+    section.push_str("\n  **Result:**\n");
+
+    let Ok(json_out) = serde_json::from_str::<serde_json::Value>(out) else {
+        let trimmed = if out.len() > 200 {
+            format!("{}... ({} chars)", &out[..197], out.len())
+        } else {
+            out.to_owned()
+        };
+        section.push_str(&format!("  ```\n  {}\n  ```\n", trimmed));
+        return;
+    };
+    let Some(obj) = json_out.as_object() else {
+        return;
+    };
+    if let Some(stdout) = obj.get("stdout").and_then(|v| v.as_str()) {
+        append_tool_stdout(section, stdout);
+    }
+    if let Some(stderr) = obj.get("stderr").and_then(|v| v.as_str()) {
+        if !stderr.is_empty() {
+            section.push_str(&format!("  - stderr: {}\n", stderr));
+        }
+    }
+    if let Some(exit_code) = obj.get("exit_code") {
+        section.push_str(&format!("  - exit_code: {}\n", exit_code));
+    }
+    if let Some(duration_ms) = obj.get("duration_ms") {
+        section.push_str(&format!("  - duration: {}ms\n", duration_ms));
+    }
+}
+
+fn append_tool_stdout(section: &mut String, stdout: &str) {
+    let lines: Vec<&str> = stdout.lines().collect();
+    if lines.is_empty() {
+        return;
+    }
+    section.push_str(&format!("  - stdout: {} lines\n", lines.len()));
+    if lines.len() <= 5 {
+        for line in lines.iter().take(5) {
+            let trimmed = if line.len() > 60 { &line[..60] } else { line };
+            section.push_str(&format!("    `{}`\n", trimmed));
+        }
+    }
 }
 
 #[cfg(test)]

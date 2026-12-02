@@ -76,11 +76,11 @@ impl PolicyEngine {
                 let policy_set: PolicySet = serde_json::from_value(entry.value)
                     .context("deserializing policy set from cache")?;
                 Ok(Self::with_policy_set(policy_set))
-            }
+            },
             None => {
                 // No policies stored yet, return empty engine
                 Ok(Self::new())
-            }
+            },
         }
     }
 
@@ -361,7 +361,7 @@ mod tests {
         });
 
         match engine.check("coder", "bash", "/etc/passwd") {
-            PolicyDecision::Deny(_) => {}
+            PolicyDecision::Deny(_) => {},
             _ => panic!("Expected deny decision"),
         }
     }
@@ -386,7 +386,7 @@ mod tests {
 
         // First rule should win
         match engine.check("coder", "bash", "/tmp/test.sh") {
-            PolicyDecision::Deny(_) => {}
+            PolicyDecision::Deny(_) => {},
             _ => panic!("Expected deny decision from first rule"),
         }
     }
@@ -399,7 +399,7 @@ mod tests {
         match engine.check("agent", "action", "resource") {
             PolicyDecision::Deny(reason) => {
                 assert!(reason.contains("No policy rule matches"));
-            }
+            },
             _ => panic!("Expected default deny"),
         }
     }
@@ -480,7 +480,7 @@ mod tests {
             PolicyDecision::Allow
         );
         match loaded.check("coder", "bash", "/tmp/test.sh") {
-            PolicyDecision::Deny(_) => {}
+            PolicyDecision::Deny(_) => {},
             _ => panic!("Expected deny"),
         }
     }
@@ -517,7 +517,7 @@ mod tests {
 
         // Should have the deny-all rule now
         match engine.check("coder", "tool_call", "echo") {
-            PolicyDecision::Deny(_) => {}
+            PolicyDecision::Deny(_) => {},
             _ => panic!("Expected deny after reload"),
         }
     }
@@ -534,7 +534,7 @@ mod tests {
 
         // Should deny by default
         match engine.check("agent", "action", "resource") {
-            PolicyDecision::Deny(_) => {}
+            PolicyDecision::Deny(_) => {},
             _ => panic!("Expected default deny"),
         }
     }

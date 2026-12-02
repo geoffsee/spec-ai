@@ -54,7 +54,7 @@ impl Counters {
             SendOutcome::Sent => self.sent.fetch_add(1, Ordering::Relaxed),
             SendOutcome::Dropped | SendOutcome::Closed => {
                 self.dropped.fetch_add(1, Ordering::Relaxed)
-            }
+            },
         };
     }
 }

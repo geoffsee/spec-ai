@@ -85,11 +85,11 @@ pub async fn health_check(State(state): State<AppState>) -> impl IntoResponse {
             Ok(Err(e)) => {
                 tracing::warn!("Failed to count active sessions: {}", e);
                 0
-            }
+            },
             Err(e) => {
                 tracing::warn!("Session count worker failed: {}", e);
                 0
-            }
+            },
         };
 
     let response = HealthResponse {
@@ -180,7 +180,7 @@ async fn query_inner(State(state): State<AppState>, Json(request): Json<QueryReq
                 Json(ErrorResponse::new("agent_error", e.to_string())),
             )
                 .into_response();
-        }
+        },
     };
 
     // Process the message
@@ -226,7 +226,7 @@ async fn query_inner(State(state): State<AppState>, Json(request): Json<QueryReq
             };
 
             Json(response).into_response()
-        }
+        },
         Err(e) => {
             spec_ai_otel::instrument::record_histogram(
                 "http.route.query",
@@ -241,7 +241,7 @@ async fn query_inner(State(state): State<AppState>, Json(request): Json<QueryReq
                 Json(ErrorResponse::new("execution_error", e.to_string())),
             )
                 .into_response()
-        }
+        },
     }
 }
 
@@ -296,7 +296,7 @@ async fn stream_query_inner(
                 Json(ErrorResponse::new("agent_error", e.to_string())),
             )
                 .into_response();
-        }
+        },
     };
 
     // Create SSE stream
@@ -462,7 +462,7 @@ pub async fn generate_token(
                 expires_in: state.config.auth.token_expiry_secs,
             };
             Json(response).into_response()
-        }
+        },
         Err(e) => {
             tracing::error!("Failed to generate token: {}", e);
             (
@@ -473,7 +473,7 @@ pub async fn generate_token(
                 )),
             )
                 .into_response()
-        }
+        },
     }
 }
 
@@ -515,7 +515,7 @@ pub async fn hash_password(
                 Json(ErrorResponse::new("hash_error", "Failed to hash password")),
             )
                 .into_response()
-        }
+        },
     }
 }
 

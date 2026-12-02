@@ -76,7 +76,7 @@ fn init_config(instance_id: Option<String>, path: Option<&Path>, console: bool) 
             Readiness::Ready(_) => sidecars.push(relay),
             Readiness::Exited(Some(spec_ai_sidecar::EXIT_ALREADY_RUNNING)) => {
                 // The existing relay is owned by another process; never stop it.
-            }
+            },
             state => bail!("OTel relay did not become ready: {state:?}"),
         }
     }
@@ -107,7 +107,7 @@ fn install_env(instance_id: Option<String>, console: bool) -> Result<(), Install
         None => {
             install_subscriber(None, console)?;
             return Ok(());
-        }
+        },
     };
 
     install_subscriber(Some(&guard), console)?;

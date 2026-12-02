@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Lint, tests, and doctests before commits leave this clone.
+
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+# Use rustup's Cargo so rust-toolchain.toml selects the pinned toolchain.
+export PATH="${CARGO_HOME:-${HOME}/.cargo}/bin:${PATH}"
+
+# Run in non-interactive CI mode to avoid TTY input handler / pager traps in background executions.
+export CI=1
+export NEXTEST_SHOW_PROGRESS=none
+export NEXTEST_HIDE_PROGRESS_BAR=1
+export NEXTEST_NO_INPUT_HANDLER=1
+
+run() {
+    printf 'pre-push: %s\n' "$*"
+    "$@"
+}
+
+run cargo lint
+run cargo test-ci
+run cargo test-doc

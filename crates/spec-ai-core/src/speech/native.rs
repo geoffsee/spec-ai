@@ -170,7 +170,7 @@ impl Native {
                     }
                     offset += chunk.samples.len() as u64;
                     playback.send(chunk.samples).await?;
-                }
+                },
                 SpeechEvent::Done(stats) => {
                     ensure!(offset > 0, "Native LFM produced no audio");
                     playback.finish().await?;
@@ -181,7 +181,7 @@ impl Native {
                         "Native LFM playback completed"
                     );
                     return Ok(());
-                }
+                },
             }
         }
         bail!("Native speech stream ended without completion")

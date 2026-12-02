@@ -135,7 +135,7 @@ impl FocusManager {
             Some(id) => {
                 let idx = self.focus_order.iter().position(|&i| i == id).unwrap_or(0);
                 self.focus_order[(idx + 1) % self.focus_order.len()]
-            }
+            },
             None => self.focus_order[0],
         };
 
@@ -158,7 +158,7 @@ impl FocusManager {
                     idx - 1
                 };
                 self.focus_order[prev_idx]
-            }
+            },
             None => *self.focus_order.last().unwrap(),
         };
 

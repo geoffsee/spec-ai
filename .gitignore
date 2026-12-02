@@ -40,9 +40,6 @@ archive/
 /duckdb_env.sh
 libduckdb-osx-universal.zip
 
-# Rust / Cargo local config
-/.cargo/config.toml
-
 # VM
 /vm/
 

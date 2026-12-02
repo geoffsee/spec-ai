@@ -57,7 +57,7 @@ fn render_jobs(state: &AppState, area: Rect, buf: &mut Buffer) {
             spec_ai_supervisor::JobState::Succeeded => Color::Green,
             spec_ai_supervisor::JobState::Running | spec_ai_supervisor::JobState::Starting => {
                 Color::Yellow
-            }
+            },
             s if s.is_terminal() => Color::Red,
             _ => Color::White,
         };
@@ -280,23 +280,24 @@ fn cap_file_contents(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(fields) => {
             for (key, value) in fields {
-                if key == "content" {
-                    if let Some(text) = value.as_str() {
-                        let lines: Vec<_> = text.lines().collect();
-                        if lines.len() > 20 {
-                            *value = serde_json::Value::String(format!(
-                                "{}\n… (contents capped at 20 lines)",
-                                lines[..20].join("\n")
-                            ));
-                        }
-                    }
-                } else {
+                if key != "content" {
                     cap_file_contents(value);
+                    continue;
+                }
+                let Some(text) = value.as_str() else {
+                    continue;
+                };
+                let lines: Vec<_> = text.lines().collect();
+                if lines.len() > 20 {
+                    *value = serde_json::Value::String(format!(
+                        "{}\n… (contents capped at 20 lines)",
+                        lines[..20].join("\n")
+                    ));
                 }
             }
-        }
+        },
         serde_json::Value::Array(items) => items.iter_mut().for_each(cap_file_contents),
-        _ => {}
+        _ => {},
     }
 }
 
@@ -638,13 +639,12 @@ mod tests {
         let mut bold_cells = 0;
         for y in 0..area.height {
             for x in 0..area.width {
-                if let Some(cell) = buf.get(x, y) {
-                    rendered.push_str(&cell.symbol);
-                    if cell.modifier.contains(Modifier::BOLD)
-                        && "bold".contains(cell.symbol.as_str())
-                    {
-                        bold_cells += 1;
-                    }
+                let Some(cell) = buf.get(x, y) else {
+                    continue;
+                };
+                rendered.push_str(&cell.symbol);
+                if cell.modifier.contains(Modifier::BOLD) && "bold".contains(cell.symbol.as_str()) {
+                    bold_cells += 1;
                 }
             }
         }

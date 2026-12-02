@@ -128,7 +128,7 @@ async fn execute_shell_command(
                 "Shell command timed out after {} ms",
                 timeout.as_millis()
             )));
-        }
+        },
     };
 
     let duration = start.elapsed().as_millis();

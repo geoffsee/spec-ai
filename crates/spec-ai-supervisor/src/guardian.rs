@@ -171,13 +171,13 @@ fn spawn_parent_reader<R: std::io::Read + Send + 'static>(
                         if events.blocking_send(Event::Parent(frame.msg)).is_err() {
                             return;
                         }
-                    }
+                    },
                     // A corrupt control channel is treated like a lost
                     // lifeline: the parent can no longer be trusted to steer.
                     Ok(None) | Err(_) => {
                         let _ = events.blocking_send(Event::ParentGone);
                         return;
-                    }
+                    },
                 }
             }
         })
@@ -202,15 +202,15 @@ fn spawn_worker_reader<R: std::io::Read + Send + 'static>(
                         {
                             return;
                         }
-                    }
+                    },
                     Ok(None) => {
                         let _ = events.blocking_send(Event::WorkerEof(job_id));
                         return;
-                    }
+                    },
                     Err(e) => {
                         let _ = events.blocking_send(Event::WorkerBroken(job_id, e.to_string()));
                         return;
-                    }
+                    },
                 }
             }
         })
@@ -234,19 +234,19 @@ impl Guardian {
                     ReasonCode::MalformedIpc,
                     Some(message),
                 );
-            }
+            },
             Event::WorkerEof(id) => {
                 if let Some(job) = self.live.get_mut(&id) {
                     job.eof_at = Some(Instant::now());
                     job.to_worker = None;
                 }
-            }
+            },
             Event::Exited(id, exit) => {
                 if let Some(job) = self.live.get_mut(&id) {
                     job.exit = Some(exit);
                 }
                 self.check_finished(&id);
-            }
+            },
         }
     }
 
@@ -277,7 +277,7 @@ impl Guardian {
                 self.worker_args = worker_args;
                 self.heartbeat = Duration::from_millis(heartbeat_ms.max(100));
                 self.send(GuardianMsg::Ready);
-            }
+            },
             ParentMsg::Launch(request) => self.launch(request),
             ParentMsg::Cancel { job_id, reason } => {
                 if self.live.contains_key(&job_id) {
@@ -287,7 +287,7 @@ impl Guardian {
                     // launch is refused instead of started.
                     self.tombstones.insert(job_id);
                 }
-            }
+            },
             ParentMsg::WorkerReply {
                 job_id,
                 request_id,
@@ -296,11 +296,11 @@ impl Guardian {
                 if let Some(tx) = self.live.get(&job_id).and_then(|j| j.to_worker.as_ref()) {
                     let _ = tx.send(ToWorkerMsg::Reply { request_id, body });
                 }
-            }
+            },
             ParentMsg::Shutdown => {
                 self.shutting_down = true;
                 self.stop_all(ReasonCode::Shutdown);
-            }
+            },
         }
     }
 
@@ -352,7 +352,7 @@ impl Guardian {
                 if started {
                     self.send(GuardianMsg::Started { job_id });
                 }
-            }
+            },
             Err(message) => self.finished_without_launch(
                 job_id,
                 JobState::Failed,
@@ -390,7 +390,7 @@ impl Guardian {
                     );
                 }
                 (child, false, None, None)
-            }
+            },
             LaunchKind::Worker { init } => {
                 let program = self
                     .worker_program
@@ -421,7 +421,7 @@ impl Guardian {
                     spawn_worker_reader(id.clone(), out, self.events.clone());
                 }
                 (child, true, Some(init.clone()), Some(tx))
-            }
+            },
         };
         if let Some(err) = child.stderr.take() {
             spawn_drain(
@@ -492,7 +492,7 @@ impl Guardian {
                     });
                 }
                 self.send(GuardianMsg::Started { job_id: id });
-            }
+            },
             _ if !job.started => {
                 let message = "worker sent a message before its handshake".to_string();
                 self.stop(
@@ -501,7 +501,7 @@ impl Guardian {
                     ReasonCode::MalformedIpc,
                     Some(message),
                 );
-            }
+            },
             WorkerMsg::Hello { .. } => {
                 let message = "duplicate worker handshake".to_string();
                 self.stop(
@@ -510,7 +510,7 @@ impl Guardian {
                     ReasonCode::MalformedIpc,
                     Some(message),
                 );
-            }
+            },
             WorkerMsg::Request { request_id, body } => self.send(GuardianMsg::WorkerRequest {
                 job_id: id,
                 request_id,
@@ -520,10 +520,10 @@ impl Guardian {
             WorkerMsg::Result { body } => {
                 job.got_result = true;
                 self.send(GuardianMsg::WorkerResult { job_id: id, body });
-            }
+            },
             WorkerMsg::Error { message } => {
                 job.worker_error = Some(message);
-            }
+            },
         }
     }
 
@@ -645,7 +645,7 @@ impl Guardian {
                     // belong to the job and are stopped with it.
                     begin_kill(job);
                     return;
-                }
+                },
                 Some(Kill {
                     killed_at: Some(at),
                     ..

@@ -70,7 +70,7 @@ impl Constraint {
             Self::Percentage(p) => {
                 let size = (available as u32 * (*p).min(100) as u32 / 100) as u16;
                 (size, false)
-            }
+            },
             Self::Min(n) => ((*n).min(available), false),
             Self::Max(n) => ((*n).min(available), false),
             Self::Fill(_) => (0, true), // Handled specially
@@ -81,7 +81,7 @@ impl Constraint {
                     let size = (available as u32 * *num as u32 / *denom as u32) as u16;
                     (size.min(available), false)
                 }
-            }
+            },
         }
     }
 }

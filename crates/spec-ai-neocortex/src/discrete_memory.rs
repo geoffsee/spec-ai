@@ -59,7 +59,7 @@ impl SDR {
                     count += 1;
                     i += 1;
                     j += 1;
-                }
+                },
                 std::cmp::Ordering::Less => i += 1,
                 std::cmp::Ordering::Greater => j += 1,
             }
@@ -102,7 +102,7 @@ impl SDR {
                     result.push(self.active_bits[i]);
                     i += 1;
                     j += 1;
-                }
+                },
                 std::cmp::Ordering::Less => i += 1,
                 std::cmp::Ordering::Greater => j += 1,
             }
@@ -157,7 +157,7 @@ impl DistalSegment {
                     count += 1;
                     i += 1;
                     j += 1;
-                }
+                },
                 std::cmp::Ordering::Less => i += 1,
                 std::cmp::Ordering::Greater => j += 1,
             }
@@ -512,10 +512,10 @@ impl DiscreteSequenceMemory {
                         connected,
                         self.config.max_synapses_per_segment,
                     );
-                } else {
-                    for (_, perm) in &mut segment.synapses {
-                        *perm = (*perm - self.config.permanence_dec).max(0.0);
-                    }
+                    continue;
+                }
+                for (_, perm) in &mut segment.synapses {
+                    *perm = (*perm - self.config.permanence_dec).max(0.0);
                 }
             }
             col.segments

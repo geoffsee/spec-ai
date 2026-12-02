@@ -273,10 +273,10 @@ impl ToolRegistry {
                     "Tool '{}' completed: success={}, error={:?}",
                     name, res.success, res.error
                 );
-            }
+            },
             Err(err) => {
                 debug!("Tool '{}' failed to execute: {}", name, err);
-            }
+            },
         }
         result
     }
@@ -322,7 +322,7 @@ impl ToolRegistry {
                         e
                     );
                     continue;
-                }
+                },
             };
 
             let tool_name = adapter.name().to_string();

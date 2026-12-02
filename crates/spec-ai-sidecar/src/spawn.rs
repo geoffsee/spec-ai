@@ -182,15 +182,14 @@ impl Sidecar {
             std::thread::Builder::new()
                 .name(format!("sidecar-{}-stdout", spec.name))
                 .spawn(move || {
-                    let mut announced = false;
-                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                        if !announced {
-                            if let Some(payload) = line.strip_prefix(READY_PREFIX) {
-                                announced = true;
-                                let _ = ready_tx.send(payload.to_string());
-                            }
-                        }
+                    let mut lines = BufReader::new(stdout).lines().map_while(Result::ok);
+                    let ready = lines
+                        .by_ref()
+                        .find_map(|line| line.strip_prefix(READY_PREFIX).map(str::to_string));
+                    if let Some(payload) = ready {
+                        let _ = ready_tx.send(payload);
                     }
+                    lines.for_each(drop);
                 })
                 .expect("spawn sidecar stdout thread");
         }

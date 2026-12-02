@@ -221,7 +221,7 @@ impl SamplingConfig {
                 } else {
                     Err(ConfigError::InvalidSamplingRatio(ratio.to_string()))
                 }
-            }
+            },
             SamplingConfig::ParentBased(root) => root.validate(),
         }
     }
@@ -809,7 +809,7 @@ impl ToolkitBuilder {
                     &[KeyValue::new("signal", "traces")],
                 );
                 return Err(err);
-            }
+            },
         };
         let logger_provider = match self.build_logger_provider(&resource) {
             Ok(provider) => provider,
@@ -820,7 +820,7 @@ impl ToolkitBuilder {
                     &[KeyValue::new("signal", "logs")],
                 );
                 return Err(err);
-            }
+            },
         };
         let meter_provider = match self.build_meter_provider(&resource) {
             Ok(provider) => provider,
@@ -831,7 +831,7 @@ impl ToolkitBuilder {
                     &[KeyValue::new("signal", "metrics")],
                 );
                 return Err(err);
-            }
+            },
         };
 
         Ok(Toolkit {
@@ -860,7 +860,7 @@ impl ToolkitBuilder {
                     .with_sampler(sampler)
                     .with_resource(resource.clone())
                     .build()
-            }
+            },
             None => {
                 let mut exporter = build_otlp_span_exporter(&self.config)?;
                 SdkSpanExporter::set_resource(&mut exporter, resource);
@@ -873,7 +873,7 @@ impl ToolkitBuilder {
                     .with_sampler(sampler)
                     .with_resource(resource.clone())
                     .build()
-            }
+            },
         };
 
         Ok(provider)
@@ -890,7 +890,7 @@ impl ToolkitBuilder {
                     .with_log_processor(processor)
                     .with_resource(resource.clone())
                     .build()
-            }
+            },
             None => {
                 let mut exporter = build_otlp_log_exporter(&self.config)?;
                 SdkLogExporter::set_resource(&mut exporter, resource);
@@ -899,7 +899,7 @@ impl ToolkitBuilder {
                     .with_log_processor(processor)
                     .with_resource(resource.clone())
                     .build()
-            }
+            },
         };
 
         Ok(provider)

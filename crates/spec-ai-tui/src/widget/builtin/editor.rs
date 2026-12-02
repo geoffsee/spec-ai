@@ -606,7 +606,7 @@ impl EditorState {
                     self.move_left(shift);
                 }
                 EditorAction::Handled
-            }
+            },
             KeyCode::Right => {
                 if word {
                     self.move_word_right(shift);
@@ -614,15 +614,15 @@ impl EditorState {
                     self.move_right(shift);
                 }
                 EditorAction::Handled
-            }
+            },
             KeyCode::Home => {
                 self.move_home(shift);
                 EditorAction::Handled
-            }
+            },
             KeyCode::End => {
                 self.move_end(shift);
                 EditorAction::Handled
-            }
+            },
 
             // Deletion
             KeyCode::Backspace => {
@@ -634,7 +634,7 @@ impl EditorState {
                     self.backspace();
                 }
                 EditorAction::Handled
-            }
+            },
             KeyCode::Delete => {
                 if cmd {
                     self.delete_to_end();
@@ -644,53 +644,53 @@ impl EditorState {
                     self.delete();
                 }
                 EditorAction::Handled
-            }
+            },
 
             // Shortcuts with Cmd/Ctrl
             KeyCode::Char('a') if cmd => {
                 self.select_all();
                 EditorAction::Handled
-            }
+            },
             KeyCode::Char('c') if cmd => {
                 self.copy();
                 EditorAction::Handled
-            }
+            },
             KeyCode::Char('x') if cmd => {
                 self.cut();
                 EditorAction::Handled
-            }
+            },
             KeyCode::Char('v') if cmd => {
                 self.paste();
                 EditorAction::Handled
-            }
+            },
             KeyCode::Char('z') if cmd && shift => {
                 self.redo();
                 EditorAction::Handled
-            }
+            },
             KeyCode::Char('z') if cmd => {
                 self.undo();
                 EditorAction::Handled
-            }
+            },
             KeyCode::Char('y') if cmd => {
                 self.redo();
                 EditorAction::Handled
-            }
+            },
 
             // Word navigation via Alt+b / Alt+f (emacs/readline style)
             // macOS terminals often send these for Option+Arrow
             KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::ALT) => {
                 self.move_word_left(shift);
                 EditorAction::Handled
-            }
+            },
             KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::ALT) => {
                 self.move_word_right(shift);
                 EditorAction::Handled
-            }
+            },
             // Alt+Backspace for delete word backward (also common on macOS)
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::ALT) => {
                 self.delete_word_forward();
                 EditorAction::Handled
-            }
+            },
 
             // Character input
             KeyCode::Char(c)
@@ -700,7 +700,7 @@ impl EditorState {
             {
                 self.insert(c);
                 EditorAction::Handled
-            }
+            },
 
             // Enter
             KeyCode::Enter => {
@@ -710,7 +710,7 @@ impl EditorState {
                     let text = self.take();
                     EditorAction::Submit(text)
                 }
-            }
+            },
 
             // Escape
             KeyCode::Esc => {
@@ -723,7 +723,7 @@ impl EditorState {
                 } else {
                     EditorAction::Escape
                 }
-            }
+            },
 
             // Tab
             KeyCode::Tab => {
@@ -732,14 +732,14 @@ impl EditorState {
                 } else {
                     EditorAction::Ignored
                 }
-            }
+            },
             KeyCode::BackTab => {
                 if self.show_slash_menu {
                     EditorAction::SlashMenuPrev
                 } else {
                     EditorAction::Ignored
                 }
-            }
+            },
 
             _ => EditorAction::Ignored,
         }
@@ -849,11 +849,11 @@ impl StatefulWidget for Editor {
                 buf.set_string(area.x, area.y, &display, self.placeholder_style);
 
                 // Show cursor at start
-                if state.focused {
-                    if let Some(cell) = buf.get_mut(area.x, area.y) {
-                        cell.bg = self.cursor_style.bg;
-                        cell.fg = self.cursor_style.fg;
-                    }
+                if state.focused
+                    && let Some(cell) = buf.get_mut(area.x, area.y)
+                {
+                    cell.bg = self.cursor_style.bg;
+                    cell.fg = self.cursor_style.fg;
                 }
             }
             return;

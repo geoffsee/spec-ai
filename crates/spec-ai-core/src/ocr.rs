@@ -159,12 +159,7 @@ impl NemotronOcr {
             let mut log_probability = 0.0;
             let mut token_count = 0usize;
             for position in 0..self.config.max_width {
-                let mut best = 0usize;
-                for token in 1..logits.shape()[2] {
-                    if logits[[index, position, token]] > logits[[index, position, best]] {
-                        best = token;
-                    }
-                }
+                let best = best_token(&logits, index, position);
                 if best == 1 {
                     break;
                 }
@@ -376,6 +371,16 @@ fn sample_region(
 }
 fn distance(a: Point, b: Point) -> f32 {
     ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
+}
+
+fn best_token(logits: &ndarray::ArrayViewD<'_, f32>, index: usize, position: usize) -> usize {
+    let mut best = 0usize;
+    for token in 1..logits.shape()[2] {
+        if logits[[index, position, token]] > logits[[index, position, best]] {
+            best = token;
+        }
+    }
+    best
 }
 
 #[cfg(test)]

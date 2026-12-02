@@ -125,7 +125,7 @@ impl GrepTool {
                 let filename = path.file_name().map(|s| s.to_string_lossy());
 
                 regex.is_match(&path_str) || filename.map(|f| regex.is_match(&f)).unwrap_or(false)
-            }
+            },
         }
     }
 
@@ -137,36 +137,13 @@ impl GrepTool {
         let mut chars = glob.chars().peekable();
         while let Some(c) = chars.next() {
             match c {
-                '*' => {
-                    if chars.peek() == Some(&'*') {
-                        chars.next(); // consume second *
-                        // Skip path separator if present after **
-                        if chars.peek() == Some(&'/') {
-                            chars.next();
-                        }
-                        // ** matches any path including separators
-                        regex.push_str(".*");
-                    } else {
-                        // * matches anything except path separator
-                        regex.push_str("[^/]*");
-                    }
-                }
+                '*' => append_glob_star(&mut chars, &mut regex),
                 '?' => regex.push_str("[^/]"),
                 '.' | '+' | '^' | '$' | '(' | ')' | '{' | '}' | '|' | '\\' => {
                     regex.push('\\');
                     regex.push(c);
-                }
-                '[' => {
-                    // Character class - pass through but escape special regex chars inside
-                    regex.push('[');
-                    for c in chars.by_ref() {
-                        if c == ']' {
-                            regex.push(']');
-                            break;
-                        }
-                        regex.push(c);
-                    }
-                }
+                },
+                '[' => append_glob_character_class(&mut chars, &mut regex),
                 _ => regex.push(c),
             }
         }
@@ -435,6 +412,36 @@ impl Tool for GrepTool {
         Ok(ToolResult::success(
             serde_json::to_string(&response).context("Failed to serialize grep results")?,
         ))
+    }
+}
+
+fn append_glob_star(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, regex: &mut String) {
+    if chars.peek() == Some(&'*') {
+        chars.next(); // consume second *
+        // Skip path separator if present after **
+        if chars.peek() == Some(&'/') {
+            chars.next();
+        }
+        // ** matches any path including separators
+        regex.push_str(".*");
+    } else {
+        // * matches anything except path separator
+        regex.push_str("[^/]*");
+    }
+}
+
+fn append_glob_character_class(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    regex: &mut String,
+) {
+    // Character class - pass through but escape special regex chars inside
+    regex.push('[');
+    for c in chars.by_ref() {
+        if c == ']' {
+            regex.push(']');
+            break;
+        }
+        regex.push(c);
     }
 }
 

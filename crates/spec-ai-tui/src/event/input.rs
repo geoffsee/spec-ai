@@ -114,7 +114,7 @@ impl Event {
                 && !modifiers.contains(KeyModifiers::ALT) =>
             {
                 Some(*c)
-            }
+            },
             _ => None,
         }
     }

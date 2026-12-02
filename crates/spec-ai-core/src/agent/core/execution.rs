@@ -1,5 +1,54 @@
 use super::*;
+use crate::agent::model::ToolCall;
 use tracing::Instrument;
+
+struct ModelLoopState {
+    goal_context: Option<GoalContext>,
+    tool_invocations: Vec<ToolInvocation>,
+    cortex_outcome: cortex::TurnOutcome,
+    accumulated_usage: Option<TokenUsage>,
+    approval_denied: bool,
+}
+
+struct ModelLoopOutcome {
+    state: ModelLoopState,
+    final_response: String,
+    finish_reason: Option<String>,
+    reasoning: Option<String>,
+    reasoning_summary: Option<String>,
+    safety_stop: Option<SafetyLimitHit>,
+}
+
+fn accumulate_usage(accumulated: &mut Option<TokenUsage>, usage: TokenUsage) {
+    match accumulated {
+        Some(acc) => acc.add(&usage),
+        None => *accumulated = Some(usage),
+    }
+}
+
+/// Usage is accumulated only when the safety budget accepts it.
+fn record_usage(
+    safety: &RunSafetyBudget,
+    accumulated: &mut Option<TokenUsage>,
+    usage: TokenUsage,
+) -> std::result::Result<(), SafetyLimitHit> {
+    safety.record_token_usage(&usage)?;
+    accumulate_usage(accumulated, usage);
+    Ok(())
+}
+
+fn tool_succeeded(invocations: &[ToolInvocation], tool_name: &str) -> bool {
+    invocations
+        .iter()
+        .any(|invocation| invocation.name == tool_name && invocation.success)
+}
+
+fn last_successful_output(invocations: &[ToolInvocation]) -> Option<&ToolInvocation> {
+    invocations
+        .iter()
+        .rev()
+        .find(|invocation| invocation.success && invocation.output.is_some())
+}
 
 impl AgentCore {
     /// Execute a single interaction step
@@ -101,64 +150,21 @@ impl AgentCore {
 
         // Step 4: Agent loop with tool execution
         let mut tool_invocations = Vec::new();
-        let mut final_response: String;
-        let mut finish_reason: Option<String>;
+        let final_response: String;
+        let finish_reason: Option<String>;
         let mut auto_response: Option<String> = None;
         let mut reasoning: Option<String> = None;
         let mut reasoning_summary: Option<String> = None;
-        let mut approval_denied = false;
-        #[cfg(feature = "openai")]
-        let mut tool_validation_retries = 0;
 
-        // Attempt to auto-satisfy simple goals before invoking the model
-        if let Some(goal) = goal_context.as_mut() {
-            if goal.requires_tool {
-                if let Some((tool_name, tool_args)) =
-                    Self::infer_goal_tool_action(goal.text.as_str())
-                {
-                    let tool_timer = Instant::now();
-                    let tool_result = self
-                        .execute_tool(run_id, &tool_name, &tool_args, Some(safety.clone()))
-                        .await;
-                    self.log_timing("run_step.tool_execution.auto", tool_timer);
-                    match tool_result {
-                        Ok(result) => {
-                            let invocation =
-                                ToolInvocation::from_result(&tool_name, tool_args.clone(), &result);
-                            if let Err(err) = safety.record_tool_output(&result.output) {
-                                safety_stop = Some(err);
-                            }
-                            if let Err(err) =
-                                self.record_goal_tool_result(goal, &tool_name, &tool_args, &result)
-                            {
-                                warn!("Failed to record goal progress: {}", err);
-                            }
-                            if result.success {
-                                if let Err(err) =
-                                    self.update_goal_status(goal, "completed", true, None)
-                                {
-                                    warn!("Failed to update goal status: {}", err);
-                                } else {
-                                    goal.satisfied = true;
-                                }
-                            }
-                            auto_response = Some(Self::format_auto_tool_response(
-                                &tool_name,
-                                invocation.output.as_deref(),
-                            ));
-                            tool_invocations.push(invocation);
-                        }
-                        Err(err) => {
-                            if let Some(hit) = safety.limit_hit() {
-                                safety_stop = Some(hit);
-                            } else {
-                                cortex_outcome.tool_errors += 1;
-                                warn!("Auto tool execution '{}' failed: {}", tool_name, err);
-                            }
-                        }
-                    }
-                }
+        if let Some(goal) = goal_context.as_mut().filter(|goal| goal.requires_tool) {
+            let (response, invocation, stop, errors) =
+                self.try_auto_goal_tool(run_id, goal, &safety).await;
+            auto_response = response;
+            if let Some(invocation) = invocation {
+                tool_invocations.push(invocation);
             }
+            safety_stop = stop;
+            cortex_outcome.tool_errors += errors;
         }
 
         let skip_model = goal_context
@@ -171,55 +177,12 @@ impl AgentCore {
         let mut accumulated_usage: Option<TokenUsage> = None;
 
         if safety_stop.is_none() && !skip_model {
-            if let Some(task_type) = self.detect_task_type(input) {
-                let complexity = self.estimate_task_complexity(input);
-                if self.should_use_fast_model(&task_type, complexity) {
-                    let fast_timer = Instant::now();
-                    let fast_result = self.fast_reasoning(&safety, &task_type, input).await;
-                    self.log_timing("run_step.fast_reasoning_attempt", fast_timer);
-                    match fast_result {
-                        Ok((fast_text, confidence, usage)) => {
-                            // Accumulate usage even if we don't use the fast model result
-                            let mut fast_usage_limited = false;
-                            if let Some(u) = usage {
-                                if let Err(hit) = safety.record_token_usage(&u) {
-                                    safety_stop = Some(hit);
-                                    fast_usage_limited = true;
-                                }
-                                if let Some(acc) = accumulated_usage.as_mut() {
-                                    acc.add(&u);
-                                } else {
-                                    accumulated_usage = Some(u);
-                                }
-                            }
-
-                            if fast_usage_limited {
-                                // Stop before making any additional model calls.
-                            } else if confidence >= self.escalation_threshold() {
-                                cortex_outcome.fast_accepted = true;
-                                fast_model_final = Some((fast_text, confidence));
-                            } else {
-                                cortex_outcome.fast_escalated = true;
-                                prompt.push_str(&format!(
-                                    "\n\nFAST_MODEL_HINT (task={} confidence={:.0}%):\n{}\n\nRefine this hint and produce a complete answer.",
-                                    task_type,
-                                    (confidence * 100.0).round(),
-                                    fast_text
-                                ));
-                            }
-                        }
-                        Err(err) => {
-                            if let Some(hit) = safety.limit_hit() {
-                                safety_stop = Some(hit);
-                            } else {
-                                cortex_outcome.provider_error = true;
-                                cortex_outcome.fast_escalated = true;
-                                warn!("Fast reasoning failed for task {}: {}", task_type, err);
-                            }
-                        }
-                    }
-                }
-            }
+            let (result, usage, stop) = self
+                .try_fast_model(input, &safety, &mut prompt, &mut cortex_outcome)
+                .await;
+            fast_model_final = result;
+            accumulated_usage = usage;
+            safety_stop = stop;
         }
 
         if let Some(hit) = safety_stop.clone() {
@@ -238,394 +201,36 @@ impl AgentCore {
             final_response = fast_text;
             finish_reason = Some(format!("fast_model ({:.0}%)", (confidence * 100.0).round()));
         } else {
-            loop {
-                if let Err(hit) = safety.record_loop_iteration() {
-                    final_response = RunSafetyBudget::safety_response(&hit);
-                    finish_reason = Some(hit.finish_reason());
-                    break;
-                }
-
-                if let Some(runtime) = &self.job_runtime {
-                    let failures = runtime.take_unreported_failures(&self.session_id);
-                    if !failures.is_empty() {
-                        prompt.push_str(&format!(
-                            "\n\nJOB_FAILURE: Background jobs you started have failed. Diagnose and fix the cause, then continue the user's task.\n{}",
-                            runtime.describe_failures(&self.session_id, &failures)
-                        ));
-                    }
-                }
-
-                // Generate response using model
-                let generation_config =
-                    safety.clamp_generation_config(&self.build_generation_config());
-                if let Err(hit) = safety.record_model_call(&prompt) {
-                    final_response = RunSafetyBudget::safety_response(&hit);
-                    finish_reason = Some(hit.finish_reason());
-                    break;
-                }
-                let model_timer = Instant::now();
-                // A03: `gen_ai.client.infer` span + duration histogram, token
-                // counters, and error counter for the main provider call.
-                let infer_span = tracing::info_span!(
-                    "gen_ai.client.infer",
-                    "gen_ai.system" = self.provider.kind().as_str(),
-                    "gen_ai.operation.name" = "chat",
-                );
-                let response_result = self
-                    .generate_interactive_response(run_id, &prompt, attachments, &generation_config)
-                    .instrument(infer_span)
-                    .await;
-                self.log_timing("run_step.main_model_call", model_timer);
-                match &response_result {
-                    Ok(response) => {
-                        if let Some(u) = &response.usage {
-                            crate::agent::telemetry::record_llm_tokens(
-                                self.provider.kind().as_str(),
-                                u.prompt_tokens as u64,
-                                u.completion_tokens as u64,
-                            );
-                        }
-                        if let Some(reason) = &response.finish_reason {
-                            spec_ai_otel::instrument::record_counter(
-                                "gen_ai.finish_reason",
-                                1,
-                                &[spec_ai_otel::KeyValue::new(
-                                    "finish_reason",
-                                    reason
-                                        .split('(')
-                                        .next()
-                                        .unwrap_or(reason)
-                                        .trim()
-                                        .to_string(),
-                                )],
-                            );
-                        }
-                    }
-                    Err(_) => {
-                        crate::agent::telemetry::record_llm_error(
-                            self.provider.kind().as_str(),
-                            "request",
-                        );
-                    }
-                }
-                spec_ai_otel::instrument::record_histogram(
-                    "gen_ai.client.infer.duration",
-                    model_timer.elapsed().as_secs_f64() * 1000.0,
-                    &[
-                        spec_ai_otel::KeyValue::new("gen_ai.system", self.provider.kind().as_str()),
-                        spec_ai_otel::KeyValue::new(
-                            "outcome",
-                            if response_result.is_ok() {
-                                "success"
-                            } else {
-                                "error"
-                            },
-                        ),
-                    ],
-                );
-                let response = match response_result {
-                    Ok(response) => response,
-                    Err(error) => {
-                        #[cfg(feature = "openai")]
-                        if tool_validation_retries < 2 && Self::is_tool_validation_error(&error) {
-                            tool_validation_retries += 1;
-                            // Never parse or execute the provider's failed_generation.
-                            // A fresh call uses the same approval and safety checks.
-                            prompt.push_str(
-                                "\n\nTOOL_VALIDATION_ERROR: The provider rejected your tool call. \
-                                 No tools from that response were executed. Use only the exact \
-                                 function names and argument schemas in request.tools. Do not \
-                                 invent tools, namespaces, or dotted method names. Correct the \
-                                 call and continue the user's task.",
-                            );
-                            continue;
-                        }
-                        cortex_outcome.provider_error = true;
-                        cortex_outcome.tool_successes +=
-                            tool_invocations.iter().filter(|t| t.success).count();
-                        cortex_outcome.tool_errors +=
-                            tool_invocations.iter().filter(|t| !t.success).count();
-                        cortex_outcome.safety_stop = safety.limit_hit().is_some();
-                        self.finish_cortex_turn(cortex_outcome, "main").await;
-                        return Err(error).context("Failed to generate response from model");
-                    }
-                };
-
-                // Accumulate usage
-                if let Some(u) = response.usage {
-                    if let Err(hit) = safety.record_token_usage(&u) {
-                        final_response = RunSafetyBudget::safety_response(&hit);
-                        finish_reason = Some(hit.finish_reason());
-                        break;
-                    }
-                    if let Some(acc) = accumulated_usage.as_mut() {
-                        acc.add(&u);
-                    } else {
-                        accumulated_usage = Some(u);
-                    }
-                }
-
-                finish_reason = response.finish_reason.clone();
-                final_response = response.content.clone();
-                reasoning = response.reasoning.clone();
-
-                // Summarize reasoning if present
-                if let Some(ref reasoning_text) = reasoning {
-                    let (summary, summary_usage) =
-                        self.summarize_reasoning(&safety, reasoning_text).await;
-                    reasoning_summary = summary;
-                    if let Some(hit) = safety.limit_hit() {
-                        final_response = RunSafetyBudget::safety_response(&hit);
-                        finish_reason = Some(hit.finish_reason());
-                        break;
-                    }
-                    // Accumulate summary usage
-                    if let Some(u) = summary_usage {
-                        if let Err(hit) = safety.record_token_usage(&u) {
-                            final_response = RunSafetyBudget::safety_response(&hit);
-                            finish_reason = Some(hit.finish_reason());
-                            break;
-                        }
-                        if let Some(acc) = accumulated_usage.as_mut() {
-                            acc.add(&u);
-                        } else {
-                            accumulated_usage = Some(u);
-                        }
-                    }
-                }
-
-                // Check for SDK-native tool calls (function calling)
-                let sdk_tool_calls = response.tool_calls.clone().unwrap_or_default();
-
-                // Early termination: if no tool calls and response is complete, break immediately
-                if sdk_tool_calls.is_empty() {
-                    // Check if finish_reason indicates completion
-                    let is_complete = finish_reason.as_ref().is_some_and(|reason| {
-                        let reason_lower = reason.to_lowercase();
-                        reason_lower.contains("stop")
-                            || reason_lower.contains("end_turn")
-                            || reason_lower.contains("complete")
-                            || reason_lower == "length"
-                    });
-
-                    // If no goal constraint requires tools, terminate early
-                    let goal_needs_tool = goal_context
-                        .as_ref()
-                        .is_some_and(|g| g.requires_tool && !g.satisfied && !approval_denied);
-
-                    if is_complete && !goal_needs_tool {
-                        // A37: completion without tools.
-                        spec_ai_otel::instrument::record_counter(
-                            "agent.loop.early_terminate",
-                            1,
-                            &[spec_ai_otel::KeyValue::new("outcome", "complete")],
-                        );
-                        debug!("Early termination: response complete with no tool calls needed");
-                        break;
-                    }
-                }
-
-                if !sdk_tool_calls.is_empty() {
-                    // A37: SDK-native tool-call volume.
-                    spec_ai_otel::instrument::record_counter(
-                        "agent.tool_calls.requested",
-                        sdk_tool_calls.len() as u64,
-                        &[spec_ai_otel::KeyValue::new("outcome", "requested")],
-                    );
-                    // Process all tool calls from SDK response
-                    for tool_call in sdk_tool_calls {
-                        let tool_name = &tool_call.function_name;
-                        let tool_args = &tool_call.arguments;
-
-                        let request = tracing::info_span!("agent.tool.request", %run_id, tool_call_id = %tool_call.id, tool_name = %tool_name, result = tracing::field::Empty);
-                        let tool_timer = Instant::now();
-                        let exec_result = self
-                            .execute_tool_key(
-                                run_id,
-                                tool_name,
-                                tool_args,
-                                Some(safety.clone()),
-                                Some(&tool_call.id),
-                            )
-                            .instrument(request.clone())
-                            .await;
-                        request.record(
-                            "result",
-                            match &exec_result {
-                                Ok(result) if result.success => "success",
-                                Ok(_) => "unsuccessful",
-                                Err(_) => "error",
-                            },
-                        );
-                        drop(request);
-                        self.log_timing("run_step.tool_execution.sdk", tool_timer);
-                        prompt.push_str(&format!(
-                            "\n\nTOOL_CALL {}: {} arguments {}",
-                            tool_call.id, tool_name, tool_args
-                        ));
-                        match exec_result {
-                            Ok(result) => {
-                                let invocation = ToolInvocation::from_result(
-                                    tool_name,
-                                    tool_args.clone(),
-                                    &result,
-                                );
-                                let tool_output = invocation.output.clone().unwrap_or_default();
-                                let was_success = invocation.success;
-                                let error_message = invocation
-                                    .error
-                                    .clone()
-                                    .unwrap_or_else(|| "Tool execution failed".to_string());
-                                approval_denied |= error_message
-                                    .starts_with(&format!("Tool '{tool_name}' was denied:"));
-                                tool_invocations.push(invocation);
-                                if let Err(hit) = safety.record_tool_output(&result.output) {
-                                    final_response = RunSafetyBudget::safety_response(&hit);
-                                    finish_reason = Some(hit.finish_reason());
-                                    safety_stop = Some(hit);
-                                    break;
-                                }
-
-                                if let Some(goal) = goal_context.as_mut() {
-                                    if let Err(err) = self.record_goal_tool_result(
-                                        goal, tool_name, tool_args, &result,
-                                    ) {
-                                        warn!("Failed to record goal progress: {}", err);
-                                    }
-                                    if result.success && goal.requires_tool && !goal.satisfied {
-                                        let required_tools =
-                                            Self::required_safe_tools_for_text(&goal.text);
-                                        let all_required_tools_satisfied = required_tools
-                                            .is_empty()
-                                            || required_tools.iter().all(|required_tool| {
-                                                tool_invocations.iter().any(|invocation| {
-                                                    invocation.name == *required_tool
-                                                        && invocation.success
-                                                })
-                                            });
-
-                                        if let Err(err) = self.update_goal_status(
-                                            goal,
-                                            "in_progress",
-                                            all_required_tools_satisfied,
-                                            None,
-                                        ) {
-                                            warn!("Failed to update goal status: {}", err);
-                                        }
-                                    }
-                                }
-
-                                if was_success {
-                                    // Add tool result to prompt for next iteration
-                                    prompt.push_str(&format!(
-                                        "\n\nTOOL_RESULT from {}:\n{}\n\nBased on this result, please continue.",
-                                        tool_name, tool_output
-                                    ));
-                                    if let Some(goal) = goal_context.as_ref() {
-                                        let pending_tools: Vec<&str> =
-                                            Self::required_safe_tools_for_text(&goal.text)
-                                                .into_iter()
-                                                .filter(|required_tool| {
-                                                    !tool_invocations.iter().any(|invocation| {
-                                                        invocation.name == *required_tool
-                                                            && invocation.success
-                                                    })
-                                                })
-                                                .collect();
-                                        if !pending_tools.is_empty() {
-                                            prompt.push_str(&format!(
-                                                "\n\nREQUIRED_TOOLS_PENDING: {}. Please call the pending tool(s) before finalizing.",
-                                                pending_tools.join(", ")
-                                            ));
-                                        }
-                                    }
-                                } else {
-                                    let continuation = if matches!(
-                                        tool_name.as_str(),
-                                        "start_process" | "spawn_agent"
-                                    ) && !approval_denied
-                                    {
-                                        "Diagnose and fix the cause before retrying, then continue the task. Do not resubmit the same job unchanged."
-                                    } else {
-                                        "Please continue without this tool."
-                                    };
-                                    prompt.push_str(&format!(
-                                        "\n\nTOOL_ERROR: {}\n\n{}",
-                                        error_message, continuation
-                                    ));
-                                    if approval_denied {
-                                        prompt.push_str("\nThe required action was denied. Do not repeat or bypass it. Explain the blocker instead of claiming completion.");
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                if let Some(hit) = safety.limit_hit() {
-                                    final_response = RunSafetyBudget::safety_response(&hit);
-                                    finish_reason = Some(hit.finish_reason());
-                                    safety_stop = Some(hit);
-                                    break;
-                                }
-                                let error_msg =
-                                    format!("Error executing tool '{}': {}", tool_name, e);
-                                warn!("{}", error_msg);
-                                prompt.push_str(&format!(
-                                    "\n\nTOOL_ERROR: {}\n\nPlease continue without this tool.",
-                                    error_msg
-                                ));
-                                tool_invocations.push(ToolInvocation {
-                                    name: tool_name.clone(),
-                                    arguments: tool_args.clone(),
-                                    success: false,
-                                    output: None,
-                                    error: Some(error_msg),
-                                });
-                            }
-                        }
-                    }
-
-                    if safety_stop.is_some() {
-                        break;
-                    }
-
-                    if goal_context.as_ref().is_some_and(|goal| {
-                        goal.requires_tool
-                            && goal.satisfied
-                            && !Self::required_safe_tools_for_text(&goal.text).is_empty()
-                    }) {
-                        if final_response.trim().is_empty() {
-                            if let Some(invocation) =
-                                tool_invocations.iter().rev().find(|invocation| {
-                                    invocation.success && invocation.output.is_some()
-                                })
-                            {
-                                final_response = Self::format_auto_tool_response(
-                                    &invocation.name,
-                                    invocation.output.as_deref(),
-                                );
-                                finish_reason = Some("tool_completed".to_string());
-                            }
-                        }
-                        break;
-                    }
-
-                    // Continue loop to process tool results
-                    continue;
-                }
-
-                if let Some(goal) = goal_context.as_ref() {
-                    if goal.requires_tool && !goal.satisfied && !approval_denied {
-                        prompt.push_str(
-                            "\n\nGOAL_STATUS: pending. The user request requires executing an allowed tool. Please call an appropriate tool.",
-                        );
-                        continue;
-                    }
-                }
-
-                // No tool calls found or response includes final answer, break
-                break;
-            }
+            let outcome = self
+                .run_model_loop(
+                    run_id,
+                    &mut prompt,
+                    attachments,
+                    &safety,
+                    ModelLoopState {
+                        goal_context,
+                        tool_invocations,
+                        cortex_outcome,
+                        accumulated_usage,
+                        approval_denied: false,
+                    },
+                )
+                .await?;
+            ModelLoopOutcome {
+                state: ModelLoopState {
+                    goal_context,
+                    tool_invocations,
+                    cortex_outcome,
+                    accumulated_usage,
+                    ..
+                },
+                final_response,
+                finish_reason,
+                reasoning,
+                reasoning_summary,
+                safety_stop,
+            } = outcome;
         }
-
         // Step 5: Store assistant response with reasoning if available
         let store_assistant_timer = Instant::now();
         let response_message_id = self
@@ -637,25 +242,7 @@ impl AgentCore {
             .await?;
         self.log_timing("run_step.store_assistant_message", store_assistant_timer);
 
-        if let Some(goal) = goal_context.as_mut() {
-            if goal.requires_tool {
-                if goal.satisfied {
-                    if let Err(err) =
-                        self.update_goal_status(goal, "completed", true, Some(response_message_id))
-                    {
-                        warn!("Failed to finalize goal status: {}", err);
-                    }
-                } else if let Err(err) =
-                    self.update_goal_status(goal, "blocked", false, Some(response_message_id))
-                {
-                    warn!("Failed to record blocked goal status: {}", err);
-                }
-            } else if let Err(err) =
-                self.update_goal_status(goal, "completed", true, Some(response_message_id))
-            {
-                warn!("Failed to finalize goal status: {}", err);
-            }
-        }
+        self.finalize_goal(goal_context.as_mut(), response_message_id);
 
         // Step 6: Update conversation history
         self.conversation_history.push(Message {
@@ -717,7 +304,7 @@ impl AgentCore {
             Err(err) => {
                 warn!("Failed to capture graph debug info: {}", err);
                 None
-            }
+            },
         };
 
         self.log_timing("run_step.total", total_timer);
@@ -769,6 +356,560 @@ impl AgentCore {
             safety: safety.stats(),
             cortex: self.cortex_record().cloned(),
         })
+    }
+
+    fn finalize_goal(&self, goal_context: Option<&mut GoalContext>, response_message_id: i64) {
+        let Some(goal) = goal_context else {
+            return;
+        };
+        if goal.requires_tool {
+            if goal.satisfied {
+                if let Err(err) =
+                    self.update_goal_status(goal, "completed", true, Some(response_message_id))
+                {
+                    warn!("Failed to finalize goal status: {}", err);
+                }
+            } else if let Err(err) =
+                self.update_goal_status(goal, "blocked", false, Some(response_message_id))
+            {
+                warn!("Failed to record blocked goal status: {}", err);
+            }
+        } else if let Err(err) =
+            self.update_goal_status(goal, "completed", true, Some(response_message_id))
+        {
+            warn!("Failed to finalize goal status: {}", err);
+        }
+    }
+
+    async fn run_model_loop(
+        &mut self,
+        run_id: &str,
+        prompt: &mut String,
+        attachments: &[ImageAttachment],
+        safety: &RunSafetyBudget,
+        mut state: ModelLoopState,
+    ) -> Result<ModelLoopOutcome> {
+        let mut final_response;
+        let mut finish_reason;
+        let mut reasoning = None;
+        let mut reasoning_summary = None;
+        let mut safety_stop = None;
+        #[cfg(feature = "openai")]
+        let mut tool_validation_retries = 0;
+        loop {
+            if let Err(hit) = safety.record_loop_iteration() {
+                final_response = RunSafetyBudget::safety_response(&hit);
+                finish_reason = Some(hit.finish_reason());
+                break;
+            }
+
+            if let Some(runtime) = &self.job_runtime {
+                let failures = runtime.take_unreported_failures(&self.session_id);
+                if !failures.is_empty() {
+                    prompt.push_str(&format!(
+                        "\n\nJOB_FAILURE: Background jobs you started have failed. Diagnose and fix the cause, then continue the user's task.\n{}",
+                        runtime.describe_failures(&self.session_id, &failures)
+                    ));
+                }
+            }
+
+            // Generate response using model
+            let generation_config = safety.clamp_generation_config(&self.build_generation_config());
+            if let Err(hit) = safety.record_model_call(prompt) {
+                final_response = RunSafetyBudget::safety_response(&hit);
+                finish_reason = Some(hit.finish_reason());
+                break;
+            }
+            let model_timer = Instant::now();
+            // A03: `gen_ai.client.infer` span + duration histogram, token
+            // counters, and error counter for the main provider call.
+            let infer_span = tracing::info_span!(
+                "gen_ai.client.infer",
+                "gen_ai.system" = self.provider.kind().as_str(),
+                "gen_ai.operation.name" = "chat",
+            );
+            let response_result = self
+                .generate_interactive_response(run_id, prompt, attachments, &generation_config)
+                .instrument(infer_span)
+                .await;
+            self.log_timing("run_step.main_model_call", model_timer);
+            match &response_result {
+                Ok(response) => {
+                    if let Some(u) = &response.usage {
+                        crate::agent::telemetry::record_llm_tokens(
+                            self.provider.kind().as_str(),
+                            u.prompt_tokens as u64,
+                            u.completion_tokens as u64,
+                        );
+                    }
+                    if let Some(reason) = &response.finish_reason {
+                        spec_ai_otel::instrument::record_counter(
+                            "gen_ai.finish_reason",
+                            1,
+                            &[spec_ai_otel::KeyValue::new(
+                                "finish_reason",
+                                reason
+                                    .split('(')
+                                    .next()
+                                    .unwrap_or(reason)
+                                    .trim()
+                                    .to_string(),
+                            )],
+                        );
+                    }
+                },
+                Err(_) => {
+                    crate::agent::telemetry::record_llm_error(
+                        self.provider.kind().as_str(),
+                        "request",
+                    );
+                },
+            }
+            spec_ai_otel::instrument::record_histogram(
+                "gen_ai.client.infer.duration",
+                model_timer.elapsed().as_secs_f64() * 1000.0,
+                &[
+                    spec_ai_otel::KeyValue::new("gen_ai.system", self.provider.kind().as_str()),
+                    spec_ai_otel::KeyValue::new(
+                        "outcome",
+                        if response_result.is_ok() {
+                            "success"
+                        } else {
+                            "error"
+                        },
+                    ),
+                ],
+            );
+            let response = match response_result {
+                Ok(response) => response,
+                Err(error) => {
+                    #[cfg(feature = "openai")]
+                    if tool_validation_retries < 2 && Self::is_tool_validation_error(&error) {
+                        tool_validation_retries += 1;
+                        // Never parse or execute the provider's failed_generation.
+                        // A fresh call uses the same approval and safety checks.
+                        prompt.push_str(
+                            "\n\nTOOL_VALIDATION_ERROR: The provider rejected your tool call. \
+                                 No tools from that response were executed. Use only the exact \
+                                 function names and argument schemas in request.tools. Do not \
+                                 invent tools, namespaces, or dotted method names. Correct the \
+                                 call and continue the user's task.",
+                        );
+                        continue;
+                    }
+                    let mut cortex_outcome = state.cortex_outcome;
+                    cortex_outcome.provider_error = true;
+                    cortex_outcome.tool_successes +=
+                        state.tool_invocations.iter().filter(|t| t.success).count();
+                    cortex_outcome.tool_errors +=
+                        state.tool_invocations.iter().filter(|t| !t.success).count();
+                    cortex_outcome.safety_stop = safety.limit_hit().is_some();
+                    self.finish_cortex_turn(cortex_outcome, "main").await;
+                    return Err(error).context("Failed to generate response from model");
+                },
+            };
+
+            // Accumulate usage
+            if let Some(Err(hit)) = response
+                .usage
+                .map(|u| record_usage(safety, &mut state.accumulated_usage, u))
+            {
+                final_response = RunSafetyBudget::safety_response(&hit);
+                finish_reason = Some(hit.finish_reason());
+                break;
+            }
+
+            finish_reason = response.finish_reason.clone();
+            final_response = response.content.clone();
+            reasoning = response.reasoning.clone();
+
+            // Summarize reasoning if present
+            if let Some(ref reasoning_text) = reasoning {
+                let (summary, summary_usage) =
+                    self.summarize_reasoning(safety, reasoning_text).await;
+                reasoning_summary = summary;
+                if let Some(hit) = safety.limit_hit() {
+                    final_response = RunSafetyBudget::safety_response(&hit);
+                    finish_reason = Some(hit.finish_reason());
+                    break;
+                }
+                // Accumulate summary usage
+                if let Some(Err(hit)) =
+                    summary_usage.map(|u| record_usage(safety, &mut state.accumulated_usage, u))
+                {
+                    final_response = RunSafetyBudget::safety_response(&hit);
+                    finish_reason = Some(hit.finish_reason());
+                    break;
+                }
+            }
+
+            // Check for SDK-native tool calls (function calling)
+            let sdk_tool_calls = response.tool_calls.clone().unwrap_or_default();
+
+            // Early termination: if no tool calls and response is complete, break immediately
+            if sdk_tool_calls.is_empty() {
+                // Check if finish_reason indicates completion
+                let is_complete = finish_reason.as_ref().is_some_and(|reason| {
+                    let reason_lower = reason.to_lowercase();
+                    reason_lower.contains("stop")
+                        || reason_lower.contains("end_turn")
+                        || reason_lower.contains("complete")
+                        || reason_lower == "length"
+                });
+
+                // If no goal constraint requires tools, terminate early
+                let goal_needs_tool = state
+                    .goal_context
+                    .as_ref()
+                    .is_some_and(|g| g.requires_tool && !g.satisfied && !state.approval_denied);
+
+                if is_complete && !goal_needs_tool {
+                    // A37: completion without tools.
+                    spec_ai_otel::instrument::record_counter(
+                        "agent.loop.early_terminate",
+                        1,
+                        &[spec_ai_otel::KeyValue::new("outcome", "complete")],
+                    );
+                    debug!("Early termination: response complete with no tool calls needed");
+                    break;
+                }
+            }
+
+            if !sdk_tool_calls.is_empty() {
+                // A37: SDK-native tool-call volume.
+                spec_ai_otel::instrument::record_counter(
+                    "agent.tool_calls.requested",
+                    sdk_tool_calls.len() as u64,
+                    &[spec_ai_otel::KeyValue::new("outcome", "requested")],
+                );
+                if let Some(hit) = self
+                    .process_sdk_tool_calls(run_id, sdk_tool_calls, prompt, safety, &mut state)
+                    .await
+                {
+                    final_response = RunSafetyBudget::safety_response(&hit);
+                    finish_reason = Some(hit.finish_reason());
+                    safety_stop = Some(hit);
+                    break;
+                }
+
+                let goal_completed = state.goal_context.as_ref().is_some_and(|goal| {
+                    goal.requires_tool
+                        && goal.satisfied
+                        && !Self::required_safe_tools_for_text(&goal.text).is_empty()
+                });
+                if goal_completed
+                    && final_response.trim().is_empty()
+                    && let Some(invocation) = last_successful_output(&state.tool_invocations)
+                {
+                    final_response = Self::format_auto_tool_response(
+                        &invocation.name,
+                        invocation.output.as_deref(),
+                    );
+                    finish_reason = Some("tool_completed".to_string());
+                }
+                if goal_completed {
+                    break;
+                }
+
+                // Continue loop to process tool results
+                continue;
+            }
+
+            if let Some(goal) = state.goal_context.as_ref() {
+                if goal.requires_tool && !goal.satisfied && !state.approval_denied {
+                    prompt.push_str(
+                        "\n\nGOAL_STATUS: pending. The user request requires executing an allowed tool. Please call an appropriate tool.",
+                    );
+                    continue;
+                }
+            }
+
+            // No tool calls found or response includes final answer, break
+            break;
+        }
+
+        Ok(ModelLoopOutcome {
+            state,
+            final_response,
+            finish_reason,
+            reasoning,
+            reasoning_summary,
+            safety_stop,
+        })
+    }
+
+    /// Runs each SDK tool call in order, stopping at the first safety limit hit.
+    async fn process_sdk_tool_calls(
+        &self,
+        run_id: &str,
+        tool_calls: Vec<ToolCall>,
+        prompt: &mut String,
+        safety: &RunSafetyBudget,
+        state: &mut ModelLoopState,
+    ) -> Option<SafetyLimitHit> {
+        for tool_call in tool_calls {
+            let tool_name = &tool_call.function_name;
+            let tool_args = &tool_call.arguments;
+
+            let request = tracing::info_span!("agent.tool.request", %run_id, tool_call_id = %tool_call.id, tool_name = %tool_name, result = tracing::field::Empty);
+            let tool_timer = Instant::now();
+            let exec_result = self
+                .execute_tool_key(
+                    run_id,
+                    tool_name,
+                    tool_args,
+                    Some(safety.clone()),
+                    Some(&tool_call.id),
+                )
+                .instrument(request.clone())
+                .await;
+            request.record(
+                "result",
+                match &exec_result {
+                    Ok(result) if result.success => "success",
+                    Ok(_) => "unsuccessful",
+                    Err(_) => "error",
+                },
+            );
+            drop(request);
+            self.log_timing("run_step.tool_execution.sdk", tool_timer);
+            prompt.push_str(&format!(
+                "\n\nTOOL_CALL {}: {} arguments {}",
+                tool_call.id, tool_name, tool_args
+            ));
+            match exec_result {
+                Ok(result) => {
+                    if let Some(hit) = self
+                        .handle_tool_success(tool_name, tool_args, &result, prompt, safety, state)
+                    {
+                        return Some(hit);
+                    }
+                },
+                Err(e) => {
+                    if let Some(hit) = safety.limit_hit() {
+                        return Some(hit);
+                    }
+                    let error_msg = format!("Error executing tool '{}': {}", tool_name, e);
+                    warn!("{}", error_msg);
+                    prompt.push_str(&format!(
+                        "\n\nTOOL_ERROR: {}\n\nPlease continue without this tool.",
+                        error_msg
+                    ));
+                    state.tool_invocations.push(ToolInvocation {
+                        name: tool_name.clone(),
+                        arguments: tool_args.clone(),
+                        success: false,
+                        output: None,
+                        error: Some(error_msg),
+                    });
+                },
+            }
+        }
+        None
+    }
+
+    fn handle_tool_success(
+        &self,
+        tool_name: &str,
+        tool_args: &Value,
+        result: &ToolResult,
+        prompt: &mut String,
+        safety: &RunSafetyBudget,
+        state: &mut ModelLoopState,
+    ) -> Option<SafetyLimitHit> {
+        let invocation = ToolInvocation::from_result(tool_name, tool_args.clone(), result);
+        let tool_output = invocation.output.clone().unwrap_or_default();
+        let was_success = invocation.success;
+        let error_message = invocation
+            .error
+            .clone()
+            .unwrap_or_else(|| "Tool execution failed".to_string());
+        state.approval_denied |=
+            error_message.starts_with(&format!("Tool '{tool_name}' was denied:"));
+        state.tool_invocations.push(invocation);
+        if let Err(hit) = safety.record_tool_output(&result.output) {
+            return Some(hit);
+        }
+
+        if let Some(goal) = state.goal_context.as_mut() {
+            if let Err(err) = self.record_goal_tool_result(goal, tool_name, tool_args, result) {
+                warn!("Failed to record goal progress: {}", err);
+            }
+            if result.success && goal.requires_tool && !goal.satisfied {
+                let required_tools = Self::required_safe_tools_for_text(&goal.text);
+                let all_required_tools_satisfied = required_tools.is_empty()
+                    || required_tools.iter().all(|required_tool| {
+                        tool_succeeded(&state.tool_invocations, required_tool)
+                    });
+
+                if let Err(err) =
+                    self.update_goal_status(goal, "in_progress", all_required_tools_satisfied, None)
+                {
+                    warn!("Failed to update goal status: {}", err);
+                }
+            }
+        }
+
+        if was_success {
+            // Add tool result to prompt for next iteration
+            prompt.push_str(&format!(
+                "\n\nTOOL_RESULT from {}:\n{}\n\nBased on this result, please continue.",
+                tool_name, tool_output
+            ));
+            if let Some(goal) = state.goal_context.as_ref() {
+                let pending_tools: Vec<&str> = Self::required_safe_tools_for_text(&goal.text)
+                    .into_iter()
+                    .filter(|required_tool| !tool_succeeded(&state.tool_invocations, required_tool))
+                    .collect();
+                if !pending_tools.is_empty() {
+                    prompt.push_str(&format!(
+                        "\n\nREQUIRED_TOOLS_PENDING: {}. Please call the pending tool(s) before finalizing.",
+                        pending_tools.join(", ")
+                    ));
+                }
+            }
+        } else {
+            let continuation = if matches!(tool_name, "start_process" | "spawn_agent")
+                && !state.approval_denied
+            {
+                "Diagnose and fix the cause before retrying, then continue the task. Do not resubmit the same job unchanged."
+            } else {
+                "Please continue without this tool."
+            };
+            prompt.push_str(&format!(
+                "\n\nTOOL_ERROR: {}\n\n{}",
+                error_message, continuation
+            ));
+            if state.approval_denied {
+                prompt.push_str("\nThe required action was denied. Do not repeat or bypass it. Explain the blocker instead of claiming completion.");
+            }
+        }
+        None
+    }
+    async fn try_fast_model(
+        &self,
+        input: &str,
+        safety: &RunSafetyBudget,
+        prompt: &mut String,
+        cortex_outcome: &mut cortex::TurnOutcome,
+    ) -> (
+        Option<(String, f32)>,
+        Option<TokenUsage>,
+        Option<SafetyLimitHit>,
+    ) {
+        let Some(task_type) = self.detect_task_type(input) else {
+            return (None, None, None);
+        };
+        let complexity = self.estimate_task_complexity(input);
+        if !self.should_use_fast_model(&task_type, complexity) {
+            return (None, None, None);
+        }
+        let mut fast_model_final = None;
+        let mut accumulated_usage: Option<TokenUsage> = None;
+        let mut safety_stop = None;
+        let fast_timer = Instant::now();
+        let fast_result = self.fast_reasoning(safety, &task_type, input).await;
+        self.log_timing("run_step.fast_reasoning_attempt", fast_timer);
+        match fast_result {
+            Ok((fast_text, confidence, usage)) => {
+                // Accumulate usage even if we don't use the fast model result
+                let mut fast_usage_limited = false;
+                if let Some(u) = usage {
+                    if let Err(hit) = safety.record_token_usage(&u) {
+                        safety_stop = Some(hit);
+                        fast_usage_limited = true;
+                    }
+                    accumulate_usage(&mut accumulated_usage, u);
+                }
+
+                if fast_usage_limited {
+                    // Stop before making any additional model calls.
+                } else if confidence >= self.escalation_threshold() {
+                    cortex_outcome.fast_accepted = true;
+                    fast_model_final = Some((fast_text, confidence));
+                } else {
+                    cortex_outcome.fast_escalated = true;
+                    prompt.push_str(&format!(
+                                    "\n\nFAST_MODEL_HINT (task={} confidence={:.0}%):\n{}\n\nRefine this hint and produce a complete answer.",
+                                    task_type,
+                                    (confidence * 100.0).round(),
+                                    fast_text
+                                ));
+                }
+            },
+            Err(err) => {
+                if let Some(hit) = safety.limit_hit() {
+                    safety_stop = Some(hit);
+                } else {
+                    cortex_outcome.provider_error = true;
+                    cortex_outcome.fast_escalated = true;
+                    warn!("Fast reasoning failed for task {}: {}", task_type, err);
+                }
+            },
+        }
+
+        (fast_model_final, accumulated_usage, safety_stop)
+    }
+
+    async fn try_auto_goal_tool(
+        &self,
+        run_id: &str,
+        goal: &mut GoalContext,
+        safety: &RunSafetyBudget,
+    ) -> (
+        Option<String>,
+        Option<ToolInvocation>,
+        Option<SafetyLimitHit>,
+        usize,
+    ) {
+        let Some((tool_name, tool_args)) = Self::infer_goal_tool_action(goal.text.as_str()) else {
+            return (None, None, None, 0);
+        };
+        let mut auto_response = None;
+        let mut tool_invocation = None;
+        let mut safety_stop = None;
+        let mut tool_errors = 0;
+        let tool_timer = Instant::now();
+        let tool_result = self
+            .execute_tool(run_id, &tool_name, &tool_args, Some(safety.clone()))
+            .await;
+        self.log_timing("run_step.tool_execution.auto", tool_timer);
+        match tool_result {
+            Ok(result) => {
+                let invocation =
+                    ToolInvocation::from_result(&tool_name, tool_args.clone(), &result);
+                if let Err(err) = safety.record_tool_output(&result.output) {
+                    safety_stop = Some(err);
+                }
+                if let Err(err) =
+                    self.record_goal_tool_result(goal, &tool_name, &tool_args, &result)
+                {
+                    warn!("Failed to record goal progress: {}", err);
+                }
+                if result.success {
+                    if let Err(err) = self.update_goal_status(goal, "completed", true, None) {
+                        warn!("Failed to update goal status: {}", err);
+                    } else {
+                        goal.satisfied = true;
+                    }
+                }
+                auto_response = Some(Self::format_auto_tool_response(
+                    &tool_name,
+                    invocation.output.as_deref(),
+                ));
+                tool_invocation = Some(invocation);
+            },
+            Err(err) => {
+                if let Some(hit) = safety.limit_hit() {
+                    safety_stop = Some(hit);
+                } else {
+                    tool_errors += 1;
+                    warn!("Auto tool execution '{}' failed: {}", tool_name, err);
+                }
+            },
+        }
+
+        (auto_response, tool_invocation, safety_stop, tool_errors)
     }
 
     #[cfg(feature = "openai")]
@@ -948,7 +1089,7 @@ impl AgentCore {
                 )
                 .await;
                 return Err(error).context("Failed to start streaming response from model");
-            }
+            },
         };
 
         // Step 4: Store user message

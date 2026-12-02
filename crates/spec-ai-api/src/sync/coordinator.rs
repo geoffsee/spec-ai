@@ -159,33 +159,9 @@ impl SyncCoordinator {
                 let task = tokio::spawn(async move {
                     let _permit = permit; // Hold permit until task completes
 
-                    match self_clone
-                        .sync_with_peer(&session_id, &graph_name, &peer_id, &peer_url)
-                        .await
-                    {
-                        Ok(_) => {
-                            info!(
-                                "Successfully synced {}/{} with peer {}",
-                                session_id, graph_name, peer_id
-                            );
-                            spec_ai_otel::instrument::record_counter(
-                                "sync.cycle",
-                                1,
-                                &[spec_ai_otel::KeyValue::new("outcome", "peer_success")],
-                            );
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Failed to sync {}/{} with peer {}: {}",
-                                session_id, graph_name, peer_id, e
-                            );
-                            spec_ai_otel::instrument::record_counter(
-                                "sync.cycle",
-                                1,
-                                &[spec_ai_otel::KeyValue::new("outcome", "peer_error")],
-                            );
-                        }
-                    }
+                    self_clone
+                        .sync_with_peer_logged(&session_id, &graph_name, &peer_id, &peer_url)
+                        .await;
                 });
 
                 sync_tasks.push(task);
@@ -199,6 +175,42 @@ impl SyncCoordinator {
 
         debug!("Sync cycle completed");
         Ok(())
+    }
+
+    async fn sync_with_peer_logged(
+        &self,
+        session_id: &str,
+        graph_name: &str,
+        peer_id: &str,
+        peer_url: &str,
+    ) {
+        match self
+            .sync_with_peer(session_id, graph_name, peer_id, peer_url)
+            .await
+        {
+            Ok(_) => {
+                info!(
+                    "Successfully synced {}/{} with peer {}",
+                    session_id, graph_name, peer_id
+                );
+                spec_ai_otel::instrument::record_counter(
+                    "sync.cycle",
+                    1,
+                    &[spec_ai_otel::KeyValue::new("outcome", "peer_success")],
+                );
+            },
+            Err(e) => {
+                warn!(
+                    "Failed to sync {}/{} with peer {}: {}",
+                    session_id, graph_name, peer_id, e
+                );
+                spec_ai_otel::instrument::record_counter(
+                    "sync.cycle",
+                    1,
+                    &[spec_ai_otel::KeyValue::new("outcome", "peer_error")],
+                );
+            },
+        }
     }
 
     /// Get all sessions with sync-enabled graphs

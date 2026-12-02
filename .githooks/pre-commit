@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Fast check before a commit is created. Heavier checks run in pre-push.
+
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+# Use rustup's Cargo so rust-toolchain.toml selects the pinned toolchain.
+export PATH="${CARGO_HOME:-${HOME}/.cargo}/bin:${PATH}"
+
+run() {
+    printf 'pre-commit: %s\n' "$*"
+    "$@"
+}
+
+run cargo fmt-check

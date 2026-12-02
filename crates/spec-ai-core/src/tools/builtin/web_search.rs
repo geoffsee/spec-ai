@@ -442,6 +442,29 @@ impl WebSearchTool {
         Ok(results)
     }
 
+    async fn filter_brave_results(
+        &self,
+        args: &WebSearchArgs,
+        mut results: Vec<WebSearchResultEntry>,
+        max_results: usize,
+    ) -> Vec<WebSearchResultEntry> {
+        if self.embeddings.is_some() {
+            if let Err(err) = self
+                .filter_results_with_embeddings(&args.query, &mut results, max_results)
+                .await
+            {
+                warn!(
+                    "web_search embeddings filter failed (falling back to truncate): {}",
+                    err
+                );
+                results.truncate(max_results);
+            }
+        } else {
+            results.truncate(max_results);
+        }
+        results
+    }
+
     async fn query(
         &self,
         args: &WebSearchArgs,
@@ -452,34 +475,14 @@ impl WebSearchTool {
             match self.query_brave(args, max_results).await {
                 Ok(results) if !results.is_empty() => {
                     debug!("Using Brave Search results");
-                    // Apply embeddings filter if available
-                    let mut filtered_results = results;
-                    if self.embeddings.is_some() {
-                        if let Err(err) = self
-                            .filter_results_with_embeddings(
-                                &args.query,
-                                &mut filtered_results,
-                                max_results,
-                            )
-                            .await
-                        {
-                            warn!(
-                                "web_search embeddings filter failed (falling back to truncate): {}",
-                                err
-                            );
-                            filtered_results.truncate(max_results);
-                        }
-                    } else {
-                        filtered_results.truncate(max_results);
-                    }
-                    return Ok(filtered_results);
-                }
+                    return Ok(self.filter_brave_results(args, results, max_results).await);
+                },
                 Ok(_) => {
                     debug!("Brave Search returned no results, falling back to DuckDuckGo");
-                }
+                },
                 Err(e) => {
                     warn!("Brave Search failed: {}, falling back to DuckDuckGo", e);
-                }
+                },
             }
         }
 

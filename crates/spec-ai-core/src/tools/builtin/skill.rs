@@ -83,7 +83,7 @@ impl Tool for ActivateSkillTool {
                 output.push_str("</activated_skill>");
 
                 Ok(ToolResult::success(output))
-            }
+            },
             None => Ok(ToolResult::failure(format!("Skill '{}' not found", name))),
         }
     }

@@ -192,7 +192,7 @@ impl Tool for GraphTool {
                     })
                     .to_string(),
                 ))
-            }
+            },
 
             "create_edge" => {
                 let source_id = args["source_id"]
@@ -240,7 +240,7 @@ impl Tool for GraphTool {
                     })
                     .to_string(),
                 ))
-            }
+            },
 
             "get_node" => {
                 let node_id = args["node_id"]
@@ -256,7 +256,7 @@ impl Tool for GraphTool {
                     Some(node) => Ok(ToolResult::success(serde_json::to_string_pretty(&node)?)),
                     None => Ok(ToolResult::failure(format!("Node {} not found", node_id))),
                 }
-            }
+            },
 
             "get_edge" => {
                 let edge_id = args["edge_id"]
@@ -272,7 +272,7 @@ impl Tool for GraphTool {
                     Some(edge) => Ok(ToolResult::success(serde_json::to_string_pretty(&edge)?)),
                     None => Ok(ToolResult::failure(format!("Edge {} not found", edge_id))),
                 }
-            }
+            },
 
             "list_nodes" => {
                 let node_type = args["node_type"].as_str().map(NodeType::from_str);
@@ -292,7 +292,7 @@ impl Tool for GraphTool {
                     })
                     .to_string(),
                 ))
-            }
+            },
 
             "list_edges" => {
                 let source_id = args["source_id"].as_i64();
@@ -312,7 +312,7 @@ impl Tool for GraphTool {
                     })
                     .to_string(),
                 ))
-            }
+            },
 
             "delete_node" => {
                 let node_id = args["node_id"]
@@ -324,7 +324,7 @@ impl Tool for GraphTool {
                     .context("task join error")??;
 
                 Ok(ToolResult::success(format!("Deleted node {}", node_id)))
-            }
+            },
 
             "delete_edge" => {
                 let edge_id = args["edge_id"]
@@ -336,7 +336,7 @@ impl Tool for GraphTool {
                     .context("task join error")??;
 
                 Ok(ToolResult::success(format!("Deleted edge {}", edge_id)))
-            }
+            },
 
             "update_node" => {
                 let node_id = args["node_id"]
@@ -351,7 +351,7 @@ impl Tool for GraphTool {
                 .context("task join error")??;
 
                 Ok(ToolResult::success(format!("Updated node {}", node_id)))
-            }
+            },
 
             "node_degree" => {
                 let node_id = args["node_id"]
@@ -416,7 +416,7 @@ impl Tool for GraphTool {
                     })
                     .to_string(),
                 ))
-            }
+            },
 
             "find_path" => {
                 let source_id = args["source_id"]
@@ -452,7 +452,7 @@ impl Tool for GraphTool {
                         .to_string(),
                     )),
                 }
-            }
+            },
 
             "traverse_neighbors" => {
                 let node_id = args["node_id"]
@@ -482,7 +482,7 @@ impl Tool for GraphTool {
                     })
                     .to_string(),
                 ))
-            }
+            },
 
             "list_hubs" => {
                 let direction = args["direction"]
@@ -594,7 +594,7 @@ impl Tool for GraphTool {
                     })
                     .to_string(),
                 ))
-            }
+            },
 
             "enable_sync" => {
                 let graph_name = args["graph_name"].as_str().unwrap_or("default");
@@ -616,7 +616,7 @@ impl Tool for GraphTool {
                     })
                     .to_string(),
                 ))
-            }
+            },
 
             "disable_sync" => {
                 let graph_name = args["graph_name"].as_str().unwrap_or("default");
@@ -638,7 +638,7 @@ impl Tool for GraphTool {
                     })
                     .to_string(),
                 ))
-            }
+            },
 
             "sync_status" => {
                 let graph_name = args["graph_name"].as_str().unwrap_or("default");
@@ -674,7 +674,7 @@ impl Tool for GraphTool {
                     })
                     .to_string(),
                 ))
-            }
+            },
 
             #[cfg(feature = "api")]
             "force_sync" => {
@@ -705,7 +705,7 @@ impl Tool for GraphTool {
                     })
                     .to_string(),
                 ))
-            }
+            },
 
             #[cfg(not(feature = "api"))]
             "force_sync" => Ok(ToolResult::failure(
@@ -738,7 +738,7 @@ impl Tool for GraphTool {
                     })
                     .to_string(),
                 ))
-            }
+            },
 
             _ => Ok(ToolResult::failure(format!(
                 "Unknown operation: {}",

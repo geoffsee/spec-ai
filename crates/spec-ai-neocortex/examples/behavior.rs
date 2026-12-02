@@ -98,7 +98,7 @@ async fn main() -> Result<()> {
                 fs::rename(temp, &path)?;
                 println!("{}", path.display());
             }
-        }
+        },
         Some("run") => {
             let cfg: ExperimentConfig = serde_json::from_slice(&fs::read(
                 args.get(2)
@@ -111,7 +111,7 @@ async fn main() -> Result<()> {
             let c = capture(cfg.clone(), cfg.num_ticks).await?;
             fs::write(path, serde_json::to_vec_pretty(&c)?)?;
             println!("{}", path.display());
-        }
+        },
         Some("check") => {
             let fixture: Capture = serde_json::from_slice(&fs::read(
                 args.get(2).ok_or_else(|| anyhow!("provide fixture file"))?,
@@ -147,7 +147,7 @@ async fn main() -> Result<()> {
                 target.tick, target.observed, observed, expected
             );
             ensure!(observed == Some(expected), "regression expectation failed");
-        }
+        },
         _ => anyhow::bail!("usage: behavior demo DIRECTORY | check FIXTURE"),
     }
     Ok(())

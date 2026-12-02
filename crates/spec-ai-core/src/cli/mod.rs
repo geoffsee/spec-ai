@@ -110,19 +110,19 @@ pub fn parse_command(input: &str) -> Command {
                 } else {
                     Command::SwitchAgent(name)
                 }
-            }
+            },
             "memory" => match parts.next() {
                 Some("show") => {
                     let n = parts.next().and_then(|s| s.parse::<usize>().ok());
                     Command::MemoryShow(n)
-                }
+                },
                 _ => Command::Help,
             },
             "session" => match parts.next() {
                 Some("new") => {
                     let id = parts.next().map(|s| s.to_string());
                     Command::SessionNew(id)
-                }
+                },
                 Some("list") => Command::SessionList,
                 Some("switch") => {
                     let id = parts.next().unwrap_or("").to_string();
@@ -131,7 +131,7 @@ pub fn parse_command(input: &str) -> Command {
                     } else {
                         Command::SessionSwitch(id)
                     }
-                }
+                },
                 _ => Command::Help,
             },
             "graph" => match parts.next() {
@@ -141,7 +141,7 @@ pub fn parse_command(input: &str) -> Command {
                 Some("show") => {
                     let n = parts.next().and_then(|s| s.parse::<usize>().ok());
                     Command::GraphShow(n)
-                }
+                },
                 Some("clear") => Command::GraphClear,
                 _ => Command::Help,
             },
@@ -156,15 +156,15 @@ pub fn parse_command(input: &str) -> Command {
                     Some("start") => {
                         let duration = parts.next().and_then(|s| s.parse::<u64>().ok());
                         Command::ListenStart(duration)
-                    }
+                    },
                     Some(duration_str) => {
                         // If it's a number, treat it as duration for backward compatibility
                         let duration = duration_str.parse::<u64>().ok();
                         Command::ListenStart(duration)
-                    }
+                    },
                     None => Command::ListenStart(None),
                 }
-            }
+            },
             "paste" => Command::PasteStart,
             "init" => {
                 let plugins = if let Some(arg) = parts.next() {
@@ -183,7 +183,7 @@ pub fn parse_command(input: &str) -> Command {
                     None
                 };
                 Command::Init(plugins)
-            }
+            },
             "refresh" => {
                 let plugins = if let Some(arg) = parts.next() {
                     if arg.starts_with("--plugins=") {
@@ -201,7 +201,7 @@ pub fn parse_command(input: &str) -> Command {
                     None
                 };
                 Command::Refresh(plugins)
-            }
+            },
             "provider" => Command::Provider(parts.next().map(str::to_string)),
             "model" => Command::Model(parts.next().map(str::to_string)),
             "spec" => {
@@ -221,7 +221,7 @@ pub fn parse_command(input: &str) -> Command {
                         Command::RunSpec(PathBuf::from(path))
                     }
                 }
-            }
+            },
             "speak" | "voice" => match parts.next() {
                 Some("on") => Command::SpeechToggle(Some(true)),
                 Some("off") => Command::SpeechToggle(Some(false)),
@@ -453,10 +453,10 @@ impl CliState {
                         .collect::<Vec<_>>()
                         .join("\n")
                 }
-            }
+            },
             Command::Job(id) => {
                 serde_json::to_string_pretty(&jobs.backend.get(session, &JobId::new(id))?)?
-            }
+            },
             Command::JobOutput(id) => serde_json::to_string_pretty(&jobs.backend.read_output(
                 session,
                 &JobId::new(id),
@@ -472,7 +472,7 @@ impl CliState {
                     "{}: {:?}, cleanup complete: {}",
                     out.record.id, out.record.state, out.record.cleanup_complete
                 )
-            }
+            },
             _ => return Ok(None),
         };
         Ok(Some(text))
@@ -535,32 +535,80 @@ impl CliState {
             let timestamp = chrono::Utc::now();
 
             // Insert transcription
-            match self
+            let transcription_id = match self
                 .persistence
                 .insert_transcription(session_id, idx as i64, text, timestamp)
             {
-                Ok(transcription_id) => {
-                    chunk_count += 1;
-
-                    // Generate and link embedding
-                    if let Some(embedding_id) = self.agent.generate_embedding(text).await {
-                        if let Err(e) = self
-                            .persistence
-                            .update_transcription_embedding(transcription_id, embedding_id)
-                        {
-                            eprintln!(
-                                "[Transcription] Failed to link embedding for chunk {}: {}",
-                                idx, e
-                            );
-                        }
-                    }
-                }
+                Ok(id) => id,
                 Err(e) => {
                     eprintln!("[Transcription] Failed to save chunk {}: {}", idx, e);
-                }
+                    continue;
+                },
+            };
+            chunk_count += 1;
+
+            // Generate and link embedding
+            let Some(embedding_id) = self.agent.generate_embedding(text).await else {
+                continue;
+            };
+            if let Err(e) = self
+                .persistence
+                .update_transcription_embedding(transcription_id, embedding_id)
+            {
+                eprintln!(
+                    "[Transcription] Failed to link embedding for chunk {}: {}",
+                    idx, e
+                );
             }
         }
         chunk_count
+    }
+
+    async fn listen_status(&mut self) -> Result<Option<String>> {
+        // Check if task is finished and save chunks if so
+        if let Some(task) = self.transcription_task.take() {
+            if task.handle.is_finished() {
+                // Collect chunks
+                let mut chunks = Vec::new();
+                let mut chunks_rx = task.chunks_rx;
+                while let Ok(text) = chunks_rx.try_recv() {
+                    chunks.push(text);
+                }
+
+                // Save to database
+                let chunk_count = self.save_transcription_chunks(&chunks).await;
+
+                let elapsed = task.started_at.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+
+                return Ok(Some(format!(
+                    "Transcription completed (ran for {} seconds, saved {} chunks to database)",
+                    elapsed, chunk_count
+                )));
+            } else {
+                // Put it back since it's still running
+                self.transcription_task = Some(task);
+            }
+        }
+
+        if let Some(ref task) = self.transcription_task {
+            let elapsed = task.started_at.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+
+            let duration_info = if let Some(dur) = task.duration_secs {
+                format!("/{} seconds", dur)
+            } else {
+                String::from(" (continuous)")
+            };
+
+            Ok(Some(format!(
+                "Transcription status: running\nElapsed: {}{}\nUse /listen stop to stop and save chunks.",
+                elapsed, duration_info
+            )))
+        } else {
+            Ok(Some(
+                "No transcription is currently running.\nUse /listen start [duration] to start."
+                    .to_string(),
+            ))
+        }
     }
 
     /// Handle a single line of input. Returns an optional output string.
@@ -586,17 +634,17 @@ impl CliState {
             | Command::JobOutput(_)
             | Command::CancelJob(_)) => {
                 Self::handle_job_command(&self.jobs, self.agent.session_id(), &command).await
-            }
+            },
             Command::Empty => Ok(None),
             Command::Help => Ok(Some(formatting::render_help())),
             Command::Quit => {
                 self.shutdown_jobs().await?;
                 Ok(Some("__QUIT__".to_string()))
-            }
+            },
             Command::ConfigShow => {
                 let summary = self.config.summary();
                 Ok(Some(formatting::render_config(&summary)))
-            }
+            },
             Command::ListAgents => {
                 let agents = self.registry.list();
                 let active = self.registry.active_name();
@@ -614,7 +662,7 @@ impl CliState {
                         .collect();
                     Ok(Some(formatting::render_agent_table(agent_data)))
                 }
-            }
+            },
             Command::ConfigReload => {
                 self.speech.stop();
                 self.jobs
@@ -642,7 +690,7 @@ impl CliState {
                 }
                 self.refresh_init_gate()?;
                 Ok(Some("Configuration reloaded.".to_string()))
-            }
+            },
             Command::PolicyReload => {
                 // Load policies from persistence
                 let policy_engine = PolicyEngine::load_from_persistence(&self.persistence)
@@ -657,7 +705,7 @@ impl CliState {
                     "Policies reloaded. {} rule(s) active.",
                     rule_count
                 )))
-            }
+            },
             Command::SwitchAgent(name) => {
                 self.registry.set_active(&name)?;
                 let session = self.agent.session_id().to_string();
@@ -665,7 +713,7 @@ impl CliState {
                 let speak_enabled = self.speech_enabled.load(Ordering::Relaxed);
                 self.agent.set_speak_responses(speak_enabled);
                 Ok(Some(format!("Switched active agent to '{}'.", name)))
-            }
+            },
             Command::MemoryShow(n) => {
                 let limit = n.unwrap_or(10) as i64;
                 let sid = self.agent.session_id().to_string();
@@ -679,7 +727,7 @@ impl CliState {
                         .collect();
                     Ok(Some(formatting::render_memory(messages)))
                 }
-            }
+            },
             Command::SessionNew(id_opt) => {
                 self.jobs
                     .backend
@@ -693,7 +741,7 @@ impl CliState {
                 self.agent.set_speak_responses(speak_enabled);
                 self.init_allowed = true;
                 Ok(Some(format!("Started new session '{}'.", new_id)))
-            }
+            },
             Command::SessionList => {
                 let sessions = self.persistence.list_sessions()?;
                 if sessions.is_empty() {
@@ -703,7 +751,7 @@ impl CliState {
                     "Sessions (most recent first)",
                     sessions,
                 )))
-            }
+            },
             Command::SessionSwitch(id) => {
                 self.jobs
                     .backend
@@ -714,7 +762,7 @@ impl CliState {
                 self.agent.set_speak_responses(speak_enabled);
                 self.refresh_init_gate()?;
                 Ok(Some(format!("Switched to session '{}'.", id)))
-            }
+            },
             // Graph commands
             Command::GraphEnable => {
                 // For now, just show instructions for enabling graph features
@@ -732,7 +780,7 @@ impl CliState {
                     Then run: /config reload"
                         .to_string(),
                 ))
-            }
+            },
             Command::GraphDisable => {
                 // For now, just show instructions for disabling graph features
                 Ok(Some(
@@ -742,7 +790,7 @@ impl CliState {
                     Then run: /config reload"
                         .to_string(),
                 ))
-            }
+            },
             Command::GraphStatus => {
                 let profile = self.agent.profile();
                 let status = format!(
@@ -763,7 +811,7 @@ impl CliState {
                     profile.graph_threshold,
                 );
                 Ok(Some(status))
-            }
+            },
             Command::GraphShow(limit) => {
                 let limit_val = limit.unwrap_or(10) as i64;
                 let session_id = self.agent.session_id();
@@ -794,7 +842,7 @@ impl CliState {
 
                     Ok(Some(output))
                 }
-            }
+            },
             Command::GraphClear => {
                 let session_id = self.agent.session_id();
 
@@ -810,7 +858,7 @@ impl CliState {
                     "Cleared {} graph nodes for session '{}'",
                     count, session_id
                 )))
-            }
+            },
             // Sync commands
             Command::SyncList => {
                 let sync_enabled = self.persistence.graph_list_sync_enabled()?;
@@ -824,11 +872,9 @@ impl CliState {
                     }
                     Ok(Some(output))
                 }
-            }
+            },
             Command::ListenStart(duration) => {
-                use crate::agent::{TranscriptionConfig, TranscriptionEvent};
-                use futures::StreamExt;
-
+                use crate::agent::TranscriptionConfig;
                 // Check if already running
                 if self.transcription_task.is_some() {
                     return Ok(Some(
@@ -853,7 +899,7 @@ impl CliState {
                 };
 
                 // Create stop channel and chunks channel
-                let (stop_tx, mut stop_rx) = mpsc::unbounded_channel::<()>();
+                let (stop_tx, stop_rx) = mpsc::unbounded_channel::<()>();
                 let (chunks_tx, chunks_rx) = mpsc::unbounded_channel::<String>();
 
                 // Clone provider for background task
@@ -872,55 +918,16 @@ impl CliState {
 
                     let local = tokio::task::LocalSet::new();
 
-                    local.block_on(&rt, async move {
-                        // Start transcription
-                        let stream_result = provider.start_transcription(&config).await;
-
-                        match stream_result {
-                            Ok(mut stream) => {
-                                println!("\n[Transcription] Started using {}", provider_name);
-
-                                loop {
-                                    tokio::select! {
-                                        // Check for stop signal
-                                        _ = stop_rx.recv() => {
-                                            println!("\n[Transcription] Stopped by user");
-                                            break;
-                                        }
-                                        // Process transcription events
-                                        event = stream.next() => {
-                                            match event {
-                                                Some(Ok(TranscriptionEvent::Started { .. })) => {
-                                                    // Already logged above
-                                                }
-                                                Some(Ok(TranscriptionEvent::Transcription { chunk_id, text, .. })) => {
-                                                    println!("[Transcription] Chunk {}: {}", chunk_id, text);
-                                                    let _ = chunks_tx.send(text);
-                                                }
-                                                Some(Ok(TranscriptionEvent::Error { chunk_id, message })) => {
-                                                    eprintln!("[Transcription] Error in chunk {}: {}", chunk_id, message);
-                                                }
-                                                Some(Ok(TranscriptionEvent::Completed { total_chunks, .. })) => {
-                                                    println!("[Transcription] Completed. Processed {} chunks.", total_chunks);
-                                                    break;
-                                                }
-                                                Some(Err(e)) => {
-                                                    eprintln!("[Transcription] Error: {}", e);
-                                                    break;
-                                                }
-                                                None => {
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("[Transcription] Failed to start: {}", e);
-                            }
-                        }
-                    })
+                    local.block_on(
+                        &rt,
+                        run_background_transcription(
+                            provider,
+                            config,
+                            provider_name,
+                            stop_rx,
+                            chunks_tx,
+                        ),
+                    )
                 });
 
                 // Store task info
@@ -939,7 +946,7 @@ impl CliState {
                         .or(Some(self.config.audio.default_duration_secs))
                         .unwrap_or(30)
                 )))
-            }
+            },
             Command::ListenStop => {
                 if let Some(mut task) = self.transcription_task.take() {
                     // Send stop signal
@@ -963,68 +970,26 @@ impl CliState {
                 } else {
                     Ok(Some("No transcription is currently running.".to_string()))
                 }
-            }
-            Command::ListenStatus => {
-                // Check if task is finished and save chunks if so
-                if let Some(task) = self.transcription_task.take() {
-                    if task.handle.is_finished() {
-                        // Collect chunks
-                        let mut chunks = Vec::new();
-                        let mut chunks_rx = task.chunks_rx;
-                        while let Ok(text) = chunks_rx.try_recv() {
-                            chunks.push(text);
-                        }
-
-                        // Save to database
-                        let chunk_count = self.save_transcription_chunks(&chunks).await;
-
-                        let elapsed = task.started_at.elapsed().map(|d| d.as_secs()).unwrap_or(0);
-
-                        return Ok(Some(format!(
-                            "Transcription completed (ran for {} seconds, saved {} chunks to database)",
-                            elapsed, chunk_count
-                        )));
-                    } else {
-                        // Put it back since it's still running
-                        self.transcription_task = Some(task);
-                    }
-                }
-
-                if let Some(ref task) = self.transcription_task {
-                    let elapsed = task.started_at.elapsed().map(|d| d.as_secs()).unwrap_or(0);
-
-                    let duration_info = if let Some(dur) = task.duration_secs {
-                        format!("/{} seconds", dur)
-                    } else {
-                        String::from(" (continuous)")
-                    };
-
-                    Ok(Some(format!(
-                        "Transcription status: running\nElapsed: {}{}\nUse /listen stop to stop and save chunks.",
-                        elapsed, duration_info
-                    )))
-                } else {
-                    Ok(Some("No transcription is currently running.\nUse /listen start [duration] to start.".to_string()))
-                }
-            }
+            },
+            Command::ListenStatus => self.listen_status().await,
             Command::Listen(_scenario, duration) => {
                 // Redirect to new command
                 Ok(Some(format!(
                     "The /listen command has been updated. Use:\n  /listen start [duration] - Start background transcription\n  /listen stop - Stop transcription\n  /listen status - Check status\n\nStarting transcription with {} seconds...",
                     duration.unwrap_or(self.config.audio.default_duration_secs)
                 )))
-            }
+            },
             Command::PasteStart => {
                 // Paste mode is handled at the REPL loop level; this arm is mainly for tests
                 Ok(Some(
                     "Entering paste mode. Paste your block and finish with /end on its own line."
                         .to_string(),
                 ))
-            }
+            },
             Command::RunSpec(path) => {
                 let output = self.run_spec_command(&path).await?;
                 Ok(output)
-            }
+            },
             Command::SpeechToggle(_mode) => {
                 #[cfg(target_os = "macos")]
                 {
@@ -1032,7 +997,7 @@ impl CliState {
                         Some(explicit) => {
                             self.speech_enabled.store(explicit, Ordering::Relaxed);
                             explicit
-                        }
+                        },
                         None => !self.speech_enabled.fetch_xor(true, Ordering::Relaxed),
                     };
                     self.config.audio.speak_responses = new_state;
@@ -1053,7 +1018,7 @@ impl CliState {
                             .to_string(),
                     ))
                 }
-            }
+            },
             Command::Init(plugins) => {
                 if !self.init_allowed {
                     return Ok(Some(
@@ -1073,7 +1038,7 @@ impl CliState {
                     outcome.component_count,
                     outcome.document_count
                 )))
-            }
+            },
             Command::Refresh(plugins) => {
                 let bootstrapper =
                     BootstrapSelf::from_environment(&self.persistence, self.agent.session_id())?;
@@ -1087,7 +1052,7 @@ impl CliState {
                     outcome.component_count,
                     outcome.document_count
                 )))
-            }
+            },
             Command::Provider(provider) => {
                 let Some(provider) = provider else {
                     return Ok(Some(format!(
@@ -1101,7 +1066,7 @@ impl CliState {
                     "Model provider switched to '{}'",
                     self.config.model.provider
                 )))
-            }
+            },
             Command::Model(model) => {
                 let Some(model) = model else {
                     return Ok(Some(format!("Current model: {}", self.active_model_name())));
@@ -1115,7 +1080,7 @@ impl CliState {
                     "Model switched to '{}'",
                     self.active_model_name()
                 )))
-            }
+            },
             Command::Message(text) => {
                 self.init_allowed = false;
                 let speak_enabled = self.speech_enabled.load(Ordering::Relaxed);
@@ -1132,8 +1097,32 @@ impl CliState {
                     formatted.push_str(&stats);
                 }
                 Ok(Some(formatted))
-            }
+            },
         }
+    }
+
+    async fn handle_paste_line(&mut self, trimmed: &str, stdout: &mut io::Stdout) -> Result<bool> {
+        if trimmed == "/end" {
+            // Leave paste mode and send the buffered block
+            self.paste_mode = false;
+            let full_input = std::mem::take(&mut self.paste_buffer);
+            let command_preview = Command::Message(full_input.clone());
+            self.update_status_for_command(&command_preview);
+            if !matches!(command_preview, Command::Empty) {
+                self.render_status_line(stdout).await?;
+            }
+            let out = self.handle_line(&full_input).await?;
+            if write_repl_output(stdout, out).await? {
+                return Ok(true);
+            }
+            self.set_status_idle();
+        } else if !trimmed.is_empty() {
+            if !self.paste_buffer.is_empty() {
+                self.paste_buffer.push('\n');
+            }
+            self.paste_buffer.push_str(trimmed);
+        }
+        Ok(false)
     }
 
     /// Run interactive REPL on stdin/stdout
@@ -1173,31 +1162,8 @@ impl CliState {
             // types /end on its own line, then send the entire block as one
             // message.
             if self.paste_mode {
-                if trimmed == "/end" {
-                    // Leave paste mode and send the buffered block
-                    self.paste_mode = false;
-                    let full_input = std::mem::take(&mut self.paste_buffer);
-                    let command_preview = Command::Message(full_input.clone());
-                    self.update_status_for_command(&command_preview);
-                    if !matches!(command_preview, Command::Empty) {
-                        self.render_status_line(&mut stdout).await?;
-                    }
-                    if let Some(out) = self.handle_line(&full_input).await? {
-                        if out == "__QUIT__" {
-                            break;
-                        }
-                        stdout.write_all(out.as_bytes()).await?;
-                        if !out.ends_with('\n') {
-                            stdout.write_all(b"\n").await?;
-                        }
-                        stdout.flush().await?;
-                    }
-                    self.set_status_idle();
-                } else if !trimmed.is_empty() {
-                    if !self.paste_buffer.is_empty() {
-                        self.paste_buffer.push('\n');
-                    }
-                    self.paste_buffer.push_str(trimmed);
+                if self.handle_paste_line(trimmed, &mut stdout).await? {
+                    break;
                 }
                 continue;
             }
@@ -1315,29 +1281,19 @@ impl CliState {
                     self.status_message = "Status: interrupted".to_string();
                     self.render_status_line(&mut stdout).await?;
                     self.set_status_idle();
-                } else if let Some(out_opt) = out {
-                    if let Some(out) = out_opt {
-                        if out == "__QUIT__" {
-                            break;
-                        }
-                        stdout.write_all(out.as_bytes()).await?;
-                        if !out.ends_with('\n') {
-                            stdout.write_all(b"\n").await?;
-                        }
-                        stdout.flush().await?;
-                    }
-                    self.set_status_idle();
+                    continue;
                 }
+                let Some(out_opt) = out else {
+                    continue;
+                };
+                if write_repl_output(&mut stdout, out_opt).await? {
+                    break;
+                }
+                self.set_status_idle();
             } else {
-                if let Some(out) = self.handle_line(&line).await? {
-                    if out == "__QUIT__" {
-                        break;
-                    }
-                    stdout.write_all(out.as_bytes()).await?;
-                    if !out.ends_with('\n') {
-                        stdout.write_all(b"\n").await?;
-                    }
-                    stdout.flush().await?;
+                let out = self.handle_line(&line).await?;
+                if write_repl_output(&mut stdout, out).await? {
+                    break;
                 }
                 self.set_status_idle();
             }
@@ -1440,8 +1396,8 @@ impl CliState {
                 RunEvent::MessageDelta { content, .. } => {
                     rendered.push_str(&content);
                     stdout.write_all(content.as_bytes()).await?;
-                }
-                _ => {}
+                },
+                _ => {},
             }
         }
         self.agent.set_event_sender(None);
@@ -1481,7 +1437,7 @@ impl CliState {
                 )),
                 MemoryRecallStrategy::RecentContext { limit } => {
                     lines.push(format!("Recall: recent context (last {} messages)", limit))
-                }
+                },
             }
         } else {
             lines.push("Recall: not used".to_string());
@@ -1553,26 +1509,26 @@ impl CliState {
             Command::PolicyReload => "Status: reloading policies".to_string(),
             Command::SwitchAgent(name) => {
                 format!("Status: switching to agent '{}'", name)
-            }
+            },
             Command::ListAgents => "Status: listing agents".to_string(),
             Command::MemoryShow(Some(limit)) => {
                 format!("Status: showing last {} messages", limit)
-            }
+            },
             Command::MemoryShow(None) => "Status: showing recent messages".to_string(),
             Command::SessionNew(Some(id)) => {
                 format!("Status: starting session '{}'", id)
-            }
+            },
             Command::SessionNew(None) => "Status: starting new session".to_string(),
             Command::SessionList => "Status: listing sessions".to_string(),
             Command::SessionSwitch(id) => {
                 format!("Status: switching to session '{}'", id)
-            }
+            },
             Command::GraphEnable => "Status: showing graph enable instructions".to_string(),
             Command::GraphDisable => "Status: showing graph disable instructions".to_string(),
             Command::GraphStatus => "Status: showing graph status".to_string(),
             Command::GraphShow(Some(limit)) => {
                 format!("Status: inspecting graph (limit {})", limit)
-            }
+            },
             Command::GraphShow(None) => "Status: inspecting graph".to_string(),
             Command::GraphClear => "Status: clearing session graph".to_string(),
             Command::SyncList => "Status: listing sync-enabled graphs".to_string(),
@@ -1583,7 +1539,7 @@ impl CliState {
                     status.push_str(&format!(" for {} seconds", d));
                 }
                 status
-            }
+            },
             Command::ListenStop => "Status: stopping transcription".to_string(),
             Command::ListenStatus => "Status: checking transcription status".to_string(),
             Command::Listen(scenario, duration) => {
@@ -1595,22 +1551,22 @@ impl CliState {
                     status.push_str(&format!(" for {} seconds", d));
                 }
                 status
-            }
+            },
             Command::RunSpec(path) => {
                 format!("Status: executing spec '{}'", path.display())
-            }
+            },
             Command::PasteStart => {
                 "Status: entering paste mode (end with /end on its own line)".to_string()
-            }
+            },
             Command::Provider(Some(provider)) => {
                 format!("Status: switching model provider to '{}'", provider)
-            }
+            },
             Command::Provider(None) => {
                 format!(
                     "Status: current model provider '{}'",
                     self.config.model.provider
                 )
-            }
+            },
             Command::Model(Some(model)) => format!("Status: switching model to '{}'", model),
             Command::Model(None) => format!("Status: current model '{}'", current_model),
             Command::SpeechToggle(Some(true)) => "Status: enabling speech playback".to_string(),
@@ -1792,6 +1748,78 @@ impl CliState {
         }
         Ok(())
     }
+}
+
+async fn run_background_transcription(
+    provider: Arc<dyn TranscriptionProvider>,
+    config: crate::agent::TranscriptionConfig,
+    provider_name: String,
+    mut stop_rx: mpsc::UnboundedReceiver<()>,
+    chunks_tx: mpsc::UnboundedSender<String>,
+) {
+    use crate::agent::TranscriptionEvent;
+    // Start transcription
+    let stream_result = provider.start_transcription(&config).await;
+
+    match stream_result {
+        Ok(mut stream) => {
+            println!("\n[Transcription] Started using {}", provider_name);
+
+            loop {
+                tokio::select! {
+                    // Check for stop signal
+                    _ = stop_rx.recv() => {
+                        println!("\n[Transcription] Stopped by user");
+                        break;
+                    }
+                    // Process transcription events
+                    event = stream.next() => {
+                        match event {
+                            Some(Ok(TranscriptionEvent::Started { .. })) => {
+                                // Already logged above
+                            }
+                            Some(Ok(TranscriptionEvent::Transcription { chunk_id, text, .. })) => {
+                                println!("[Transcription] Chunk {}: {}", chunk_id, text);
+                                let _ = chunks_tx.send(text);
+                            }
+                            Some(Ok(TranscriptionEvent::Error { chunk_id, message })) => {
+                                eprintln!("[Transcription] Error in chunk {}: {}", chunk_id, message);
+                            }
+                            Some(Ok(TranscriptionEvent::Completed { total_chunks, .. })) => {
+                                println!("[Transcription] Completed. Processed {} chunks.", total_chunks);
+                                break;
+                            }
+                            Some(Err(e)) => {
+                                eprintln!("[Transcription] Error: {}", e);
+                                break;
+                            }
+                            None => {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        Err(e) => {
+            eprintln!("[Transcription] Failed to start: {}", e);
+        },
+    }
+}
+
+async fn write_repl_output(stdout: &mut io::Stdout, out: Option<String>) -> Result<bool> {
+    let Some(out) = out else {
+        return Ok(false);
+    };
+    if out == "__QUIT__" {
+        return Ok(true);
+    }
+    stdout.write_all(out.as_bytes()).await?;
+    if !out.ends_with('\n') {
+        stdout.write_all(b"\n").await?;
+    }
+    stdout.flush().await?;
+    Ok(false)
 }
 
 #[cfg(test)]

@@ -76,7 +76,7 @@ pub fn parse_tool_call_from_message(
                 &[spec_ai_otel::KeyValue::new("outcome", "success")],
             );
             args
-        }
+        },
         Err(_) => {
             spec_ai_otel::instrument::record_counter(
                 "llm.tool_call.parse",
@@ -84,7 +84,7 @@ pub fn parse_tool_call_from_message(
                 &[spec_ai_otel::KeyValue::new("outcome", "parse_failed")],
             );
             return None;
-        }
+        },
     };
     Some((function_name.to_string(), args))
 }

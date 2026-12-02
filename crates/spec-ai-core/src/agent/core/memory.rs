@@ -53,247 +53,28 @@ impl AgentCore {
         if self.profile.enable_graph && self.profile.graph_memory {
             let mut graph_messages = Vec::new();
 
-            // For each recent message, find related nodes in the graph
-            for msg in &context {
-                // Check if this message has a corresponding node in the graph
-                let nodes = self.persistence.list_graph_nodes(
-                    &self.session_id,
-                    Some(NodeType::Message),
-                    Some(10),
-                )?;
-
-                for node in nodes {
-                    if let Some(msg_id) = node.properties["message_id"].as_i64() {
-                        if msg_id == msg.id {
-                            // Traverse graph to find related nodes
-                            let neighbors = self.persistence.traverse_neighbors(
-                                &self.session_id,
-                                node.id,
-                                TraversalDirection::Both,
-                                graph_depth,
-                            )?;
-
-                            // Add messages from related nodes
-                            for neighbor in neighbors {
-                                if neighbor.node_type == NodeType::Message {
-                                    if let Some(related_msg_id) =
-                                        neighbor.properties["message_id"].as_i64()
-                                    {
-                                        if !seen_ids.contains(&related_msg_id) {
-                                            if let Some(related_msg) =
-                                                self.persistence.get_message(related_msg_id)?
-                                            {
-                                                seen_ids.insert(related_msg.id);
-                                                graph_messages.push(related_msg);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            self.expand_recent_graph_messages(
+                &context,
+                &mut seen_ids,
+                graph_depth,
+                &mut graph_messages,
+            )?;
 
             // Add graph-expanded messages to context
             context.extend(graph_messages);
         }
 
         if let Some(client) = &self.embeddings_client {
-            if memory_k == 0 || query.trim().is_empty() {
-                return Ok(RecallResult {
-                    messages: context,
-                    stats: None,
-                });
-            }
-
-            let embed_timer = Instant::now();
-            let embed_result = if let Some(embedding) = embedding {
-                Ok(vec![embedding.to_vec()])
-            } else if embedding_attempted {
-                Ok(Vec::new())
-            } else {
-                client.embed_batch(&[query]).await
-            };
-            self.log_timing("recall_memories.embed_batch", embed_timer);
-            match embed_result {
-                Ok(mut embeddings) => match embeddings.pop() {
-                    Some(query_embedding) if !query_embedding.is_empty() => {
-                        let recalled = self.persistence.recall_top_k(
-                            &self.session_id,
-                            &query_embedding,
-                            memory_k,
-                        )?;
-
-                        let mut matches = Vec::new();
-                        let mut semantic_context = Vec::new();
-
-                        for (memory, score) in recalled {
-                            if let Some(message_id) = memory.message_id {
-                                if seen_ids.contains(&message_id) {
-                                    continue;
-                                }
-
-                                if let Some(message) = self.persistence.get_message(message_id)? {
-                                    seen_ids.insert(message.id);
-                                    matches.push(MemoryRecallMatch {
-                                        message_id: Some(message.id),
-                                        score,
-                                        role: message.role.clone(),
-                                        preview: preview_text(&message.content),
-                                    });
-                                    semantic_context.push(message);
-                                }
-                            } else {
-                                // Check if this is a transcription embedding
-                                if let Some(transcription_text) =
-                                    self.persistence.get_transcription_by_embedding(memory.id)?
-                                {
-                                    // Create a synthetic message for the transcription
-                                    let transcription_message = Message {
-                                        id: memory.id, // Use embedding ID as synthetic message ID
-                                        session_id: memory.session_id.clone(),
-                                        role: MessageRole::User, // Transcriptions are user input
-                                        content: format!("[Transcription] {}", transcription_text),
-                                        created_at: memory.created_at,
-                                    };
-
-                                    matches.push(MemoryRecallMatch {
-                                        message_id: None, // No actual message ID
-                                        score,
-                                        role: MessageRole::User,
-                                        preview: preview_text(&transcription_text),
-                                    });
-                                    semantic_context.push(transcription_message);
-                                }
-                            }
-                        }
-
-                        // If graph memory enabled, expand semantic matches with graph connections
-                        if self.profile.enable_graph && self.profile.graph_memory {
-                            let mut graph_expanded = Vec::new();
-
-                            for msg in &semantic_context {
-                                // Find message node in graph
-                                let nodes = self.persistence.list_graph_nodes(
-                                    &self.session_id,
-                                    Some(NodeType::Message),
-                                    Some(100),
-                                )?;
-
-                                for node in nodes {
-                                    if let Some(msg_id) = node.properties["message_id"].as_i64() {
-                                        if msg_id == msg.id {
-                                            // Traverse to find related information
-                                            let neighbors = self.persistence.traverse_neighbors(
-                                                &self.session_id,
-                                                node.id,
-                                                TraversalDirection::Both,
-                                                graph_depth,
-                                            )?;
-
-                                            for neighbor in neighbors {
-                                                // Include related facts, concepts, and entities
-                                                if matches!(
-                                                    neighbor.node_type,
-                                                    NodeType::Fact
-                                                        | NodeType::Concept
-                                                        | NodeType::Entity
-                                                ) {
-                                                    // Create a synthetic message for graph context
-                                                    let graph_content = format!(
-                                                        "[Graph Context - {} {}]: {}",
-                                                        neighbor.node_type.as_str(),
-                                                        neighbor.label,
-                                                        neighbor.properties
-                                                    );
-
-                                                    // Add as system message for context
-                                                    let graph_msg = Message {
-                                                        id: -1, // Synthetic ID
-                                                        session_id: self.session_id.clone(),
-                                                        role: MessageRole::System,
-                                                        content: graph_content,
-                                                        created_at: Utc::now(),
-                                                    };
-
-                                                    graph_expanded.push(graph_msg);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Combine semantic and graph-expanded context with weighted limits
-                            let total_slots = memory_k.max(1);
-                            let mut graph_limit =
-                                ((total_slots as f32) * self.profile.graph_weight).round() as usize;
-                            graph_limit = graph_limit.min(total_slots);
-                            if graph_limit == 0 && !graph_expanded.is_empty() {
-                                graph_limit = 1;
-                            }
-
-                            let mut semantic_limit = total_slots.saturating_sub(graph_limit);
-                            if semantic_limit == 0 && !semantic_context.is_empty() {
-                                semantic_limit = 1;
-                                graph_limit = graph_limit.saturating_sub(1);
-                            }
-
-                            let mut limited_semantic = semantic_context;
-                            if limited_semantic.len() > semantic_limit && semantic_limit > 0 {
-                                limited_semantic.truncate(semantic_limit);
-                            }
-
-                            let mut limited_graph = graph_expanded;
-                            if limited_graph.len() > graph_limit && graph_limit > 0 {
-                                limited_graph.truncate(graph_limit);
-                            }
-
-                            // A40: graph fanout cost.
-                            spec_ai_otel::instrument::record_counter(
-                                "agent.memory.graph_expand",
-                                limited_graph.len() as u64,
-                                &[spec_ai_otel::KeyValue::new("outcome", "expanded")],
-                            );
-                            context.extend(limited_semantic);
-                            context.extend(limited_graph);
-                        } else {
-                            context.extend(semantic_context);
-                        }
-
-                        return Ok(RecallResult {
-                            messages: context,
-                            stats: Some(MemoryRecallStats {
-                                strategy: MemoryRecallStrategy::Semantic {
-                                    requested: memory_k,
-                                    returned: matches.len(),
-                                },
-                                matches,
-                            }),
-                        });
-                    }
-                    _ => {
-                        return Ok(RecallResult {
-                            messages: context,
-                            stats: Some(MemoryRecallStats {
-                                strategy: MemoryRecallStrategy::Semantic {
-                                    requested: memory_k,
-                                    returned: 0,
-                                },
-                                matches: Vec::new(),
-                            }),
-                        });
-                    }
-                },
-                Err(err) => {
-                    warn!("Failed to embed recall query: {}", err);
-                    return Ok(RecallResult {
-                        messages: context,
-                        stats: None,
-                    });
-                }
-            }
+            return self
+                .recall_semantic_memories(
+                    query,
+                    (embedding, embedding_attempted),
+                    memory_k,
+                    graph_depth,
+                    (context, seen_ids),
+                    client,
+                )
+                .await;
         }
 
         // A40: embeddings-unavailable fallback rate.
@@ -316,6 +97,283 @@ impl AgentCore {
         };
 
         Ok(RecallResult { messages, stats })
+    }
+
+    async fn recall_semantic_memories(
+        &self,
+        query: &str,
+        embedding_state: (Option<&[f32]>, bool),
+        memory_k: usize,
+        graph_depth: usize,
+        context_state: (Vec<Message>, HashSet<i64>),
+        client: &EmbeddingsClient,
+    ) -> Result<RecallResult> {
+        let (embedding, embedding_attempted) = embedding_state;
+        let (mut context, mut seen_ids) = context_state;
+        if memory_k == 0 || query.trim().is_empty() {
+            return Ok(RecallResult {
+                messages: context,
+                stats: None,
+            });
+        }
+
+        let embed_timer = Instant::now();
+        let embed_result = if let Some(embedding) = embedding {
+            Ok(vec![embedding.to_vec()])
+        } else if embedding_attempted {
+            Ok(Vec::new())
+        } else {
+            client.embed_batch(&[query]).await
+        };
+        self.log_timing("recall_memories.embed_batch", embed_timer);
+        let mut embeddings = match embed_result {
+            Ok(embeddings) => embeddings,
+            Err(err) => {
+                warn!("Failed to embed recall query: {}", err);
+                return Ok(RecallResult {
+                    messages: context,
+                    stats: None,
+                });
+            },
+        };
+        let Some(query_embedding) = embeddings.pop().filter(|embedding| !embedding.is_empty())
+        else {
+            return Ok(RecallResult {
+                messages: context,
+                stats: Some(MemoryRecallStats {
+                    strategy: MemoryRecallStrategy::Semantic {
+                        requested: memory_k,
+                        returned: 0,
+                    },
+                    matches: Vec::new(),
+                }),
+            });
+        };
+        let recalled =
+            self.persistence
+                .recall_top_k(&self.session_id, &query_embedding, memory_k)?;
+
+        let mut matches = Vec::new();
+        let mut semantic_context = Vec::new();
+
+        for (memory, score) in recalled {
+            if let Some(message_id) = memory.message_id {
+                if seen_ids.contains(&message_id) {
+                    continue;
+                }
+
+                if let Some(message) = self.persistence.get_message(message_id)? {
+                    seen_ids.insert(message.id);
+                    matches.push(MemoryRecallMatch {
+                        message_id: Some(message.id),
+                        score,
+                        role: message.role.clone(),
+                        preview: preview_text(&message.content),
+                    });
+                    semantic_context.push(message);
+                }
+            } else {
+                // Check if this is a transcription embedding
+                if let Some(transcription_text) =
+                    self.persistence.get_transcription_by_embedding(memory.id)?
+                {
+                    // Create a synthetic message for the transcription
+                    let transcription_message = Message {
+                        id: memory.id, // Use embedding ID as synthetic message ID
+                        session_id: memory.session_id.clone(),
+                        role: MessageRole::User, // Transcriptions are user input
+                        content: format!("[Transcription] {}", transcription_text),
+                        created_at: memory.created_at,
+                    };
+
+                    matches.push(MemoryRecallMatch {
+                        message_id: None, // No actual message ID
+                        score,
+                        role: MessageRole::User,
+                        preview: preview_text(&transcription_text),
+                    });
+                    semantic_context.push(transcription_message);
+                }
+            }
+        }
+
+        // If graph memory enabled, expand semantic matches with graph connections
+        if self.profile.enable_graph && self.profile.graph_memory {
+            let mut graph_expanded = Vec::new();
+
+            self.expand_semantic_graph_messages(
+                &semantic_context,
+                graph_depth,
+                &mut graph_expanded,
+            )?;
+
+            // Combine semantic and graph-expanded context with weighted limits
+            let total_slots = memory_k.max(1);
+            let mut graph_limit =
+                ((total_slots as f32) * self.profile.graph_weight).round() as usize;
+            graph_limit = graph_limit.min(total_slots);
+            if graph_limit == 0 && !graph_expanded.is_empty() {
+                graph_limit = 1;
+            }
+
+            let mut semantic_limit = total_slots.saturating_sub(graph_limit);
+            if semantic_limit == 0 && !semantic_context.is_empty() {
+                semantic_limit = 1;
+                graph_limit = graph_limit.saturating_sub(1);
+            }
+
+            let mut limited_semantic = semantic_context;
+            if limited_semantic.len() > semantic_limit && semantic_limit > 0 {
+                limited_semantic.truncate(semantic_limit);
+            }
+
+            let mut limited_graph = graph_expanded;
+            if limited_graph.len() > graph_limit && graph_limit > 0 {
+                limited_graph.truncate(graph_limit);
+            }
+
+            // A40: graph fanout cost.
+            spec_ai_otel::instrument::record_counter(
+                "agent.memory.graph_expand",
+                limited_graph.len() as u64,
+                &[spec_ai_otel::KeyValue::new("outcome", "expanded")],
+            );
+            context.extend(limited_semantic);
+            context.extend(limited_graph);
+        } else {
+            context.extend(semantic_context);
+        }
+
+        Ok(RecallResult {
+            messages: context,
+            stats: Some(MemoryRecallStats {
+                strategy: MemoryRecallStrategy::Semantic {
+                    requested: memory_k,
+                    returned: matches.len(),
+                },
+                matches,
+            }),
+        })
+    }
+
+    fn expand_semantic_graph_messages(
+        &self,
+        semantic_context: &[Message],
+        graph_depth: usize,
+        graph_expanded: &mut Vec<Message>,
+    ) -> Result<()> {
+        for msg in semantic_context {
+            // Find message node in graph
+            let nodes = self.persistence.list_graph_nodes(
+                &self.session_id,
+                Some(NodeType::Message),
+                Some(100),
+            )?;
+
+            for node in nodes {
+                if node.properties["message_id"].as_i64() != Some(msg.id) {
+                    continue;
+                }
+                // Traverse to find related information
+                let neighbors = self.persistence.traverse_neighbors(
+                    &self.session_id,
+                    node.id,
+                    TraversalDirection::Both,
+                    graph_depth,
+                )?;
+
+                // Include related facts, concepts, and entities
+                for neighbor in neighbors.into_iter().filter(|neighbor| {
+                    matches!(
+                        neighbor.node_type,
+                        NodeType::Fact | NodeType::Concept | NodeType::Entity
+                    )
+                }) {
+                    // Create a synthetic message for graph context
+                    let graph_content = format!(
+                        "[Graph Context - {} {}]: {}",
+                        neighbor.node_type.as_str(),
+                        neighbor.label,
+                        neighbor.properties
+                    );
+
+                    // Add as system message for context
+                    let graph_msg = Message {
+                        id: -1, // Synthetic ID
+                        session_id: self.session_id.clone(),
+                        role: MessageRole::System,
+                        content: graph_content,
+                        created_at: Utc::now(),
+                    };
+
+                    graph_expanded.push(graph_msg);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn expand_recent_graph_messages(
+        &self,
+        context: &[Message],
+        seen_ids: &mut HashSet<i64>,
+        graph_depth: usize,
+        graph_messages: &mut Vec<Message>,
+    ) -> Result<()> {
+        // For each recent message, find related nodes in the graph
+        for msg in context {
+            // Check if this message has a corresponding node in the graph
+            let nodes = self.persistence.list_graph_nodes(
+                &self.session_id,
+                Some(NodeType::Message),
+                Some(10),
+            )?;
+
+            for node in nodes {
+                if node.properties["message_id"].as_i64() != Some(msg.id) {
+                    continue;
+                }
+                self.collect_related_messages(node.id, graph_depth, seen_ids, graph_messages)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn collect_related_messages(
+        &self,
+        node_id: i64,
+        graph_depth: usize,
+        seen_ids: &mut HashSet<i64>,
+        graph_messages: &mut Vec<Message>,
+    ) -> Result<()> {
+        // Traverse graph to find related nodes
+        let neighbors = self.persistence.traverse_neighbors(
+            &self.session_id,
+            node_id,
+            TraversalDirection::Both,
+            graph_depth,
+        )?;
+
+        // Add messages from related nodes
+        for neighbor in neighbors {
+            if neighbor.node_type != NodeType::Message {
+                continue;
+            }
+            let Some(related_msg_id) = neighbor.properties["message_id"].as_i64() else {
+                continue;
+            };
+            if seen_ids.contains(&related_msg_id) {
+                continue;
+            }
+            if let Some(related_msg) = self.persistence.get_message(related_msg_id)? {
+                seen_ids.insert(related_msg.id);
+                graph_messages.push(related_msg);
+            }
+        }
+
+        Ok(())
     }
 
     pub(super) async fn store_message(&self, role: MessageRole, content: &str) -> Result<i64> {
@@ -345,48 +403,9 @@ impl AgentCore {
             .insert_message(&self.session_id, role.clone(), content)
             .context("Failed to store message")?;
 
-        let mut embedding_id = None;
-
-        if let Some(client) = &self.embeddings_client {
-            if !content.trim().is_empty() {
-                let embed_timer = Instant::now();
-                let embed_result = if let Some(embedding) = embedding {
-                    Ok(vec![embedding.to_vec()])
-                } else {
-                    client.embed_batch(&[content]).await
-                };
-                self.log_timing("embeddings.message_content", embed_timer);
-                match embed_result {
-                    Ok(mut embeddings) => {
-                        if let Some(embedding) = embeddings.pop() {
-                            if !embedding.is_empty() {
-                                match self.persistence.insert_memory_vector(
-                                    &self.session_id,
-                                    Some(message_id),
-                                    &embedding,
-                                ) {
-                                    Ok(emb_id) => {
-                                        embedding_id = Some(emb_id);
-                                    }
-                                    Err(err) => {
-                                        warn!(
-                                            "Failed to persist embedding for message {}: {}",
-                                            message_id, err
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        warn!(
-                            "Failed to create embedding for message {}: {}",
-                            message_id, err
-                        );
-                    }
-                }
-            }
-        }
+        let embedding_id = self
+            .store_content_embedding(message_id, content, embedding)
+            .await;
 
         // If auto_graph is enabled, create graph nodes and edges
         if self.profile.enable_graph && self.profile.auto_graph {
@@ -400,6 +419,49 @@ impl AgentCore {
         }
 
         Ok(message_id)
+    }
+
+    async fn store_content_embedding(
+        &self,
+        message_id: i64,
+        content: &str,
+        embedding: Option<&[f32]>,
+    ) -> Option<i64> {
+        let client = self.embeddings_client.as_ref()?;
+        if content.trim().is_empty() {
+            return None;
+        }
+        let embed_timer = Instant::now();
+        let embed_result = if let Some(embedding) = embedding {
+            Ok(vec![embedding.to_vec()])
+        } else {
+            client.embed_batch(&[content]).await
+        };
+        self.log_timing("embeddings.message_content", embed_timer);
+        let mut embeddings = match embed_result {
+            Ok(embeddings) => embeddings,
+            Err(err) => {
+                warn!(
+                    "Failed to create embedding for message {}: {}",
+                    message_id, err
+                );
+                return None;
+            },
+        };
+        let embedding = embeddings.pop().filter(|embedding| !embedding.is_empty())?;
+        match self
+            .persistence
+            .insert_memory_vector(&self.session_id, Some(message_id), &embedding)
+        {
+            Ok(emb_id) => Some(emb_id),
+            Err(err) => {
+                warn!(
+                    "Failed to persist embedding for message {}: {}",
+                    message_id, err
+                );
+                None
+            },
+        }
     }
 
     /// Build graph nodes and edges for a new message
@@ -470,44 +532,42 @@ impl AgentCore {
 
         // Also extract entities and concepts from reasoning if available
         // This provides richer context for the knowledge graph
-        if let Some(reasoning_text) = reasoning {
-            if !reasoning_text.is_empty() {
-                debug!(
-                    "Extracting entities/concepts from reasoning for message {}",
-                    message_id
-                );
-                let reasoning_entities = self.extract_entities_from_text(reasoning_text);
-                let reasoning_concepts = self.extract_concepts_from_text(reasoning_text);
+        if let Some(reasoning_text) = reasoning.filter(|text| !text.is_empty()) {
+            debug!(
+                "Extracting entities/concepts from reasoning for message {}",
+                message_id
+            );
+            let reasoning_entities = self.extract_entities_from_text(reasoning_text);
+            let reasoning_concepts = self.extract_concepts_from_text(reasoning_text);
 
-                // Merge reasoning entities with content entities (boosting confidence for duplicates)
-                for mut reasoning_entity in reasoning_entities {
-                    // Check if this entity was already extracted from content
-                    if let Some(existing) = entities.iter_mut().find(|e| {
-                        e.name.to_lowercase() == reasoning_entity.name.to_lowercase()
-                            && e.entity_type == reasoning_entity.entity_type
-                    }) {
-                        // Boost confidence if entity appears in both content and reasoning
-                        existing.confidence =
-                            (existing.confidence + reasoning_entity.confidence * 0.5).min(1.0);
-                    } else {
-                        // New entity from reasoning, add with slightly lower confidence
-                        reasoning_entity.confidence *= 0.8;
-                        entities.push(reasoning_entity);
-                    }
+            // Merge reasoning entities with content entities (boosting confidence for duplicates)
+            for mut reasoning_entity in reasoning_entities {
+                // Check if this entity was already extracted from content
+                if let Some(existing) = entities.iter_mut().find(|e| {
+                    e.name.to_lowercase() == reasoning_entity.name.to_lowercase()
+                        && e.entity_type == reasoning_entity.entity_type
+                }) {
+                    // Boost confidence if entity appears in both content and reasoning
+                    existing.confidence =
+                        (existing.confidence + reasoning_entity.confidence * 0.5).min(1.0);
+                } else {
+                    // New entity from reasoning, add with slightly lower confidence
+                    reasoning_entity.confidence *= 0.8;
+                    entities.push(reasoning_entity);
                 }
+            }
 
-                // Merge reasoning concepts with content concepts
-                for mut reasoning_concept in reasoning_concepts {
-                    if let Some(existing) = concepts
-                        .iter_mut()
-                        .find(|c| c.name.to_lowercase() == reasoning_concept.name.to_lowercase())
-                    {
-                        existing.relevance =
-                            (existing.relevance + reasoning_concept.relevance * 0.5).min(1.0);
-                    } else {
-                        reasoning_concept.relevance *= 0.8;
-                        concepts.push(reasoning_concept);
-                    }
+            // Merge reasoning concepts with content concepts
+            for mut reasoning_concept in reasoning_concepts {
+                if let Some(existing) = concepts
+                    .iter_mut()
+                    .find(|c| c.name.to_lowercase() == reasoning_concept.name.to_lowercase())
+                {
+                    existing.relevance =
+                        (existing.relevance + reasoning_concept.relevance * 0.5).min(1.0);
+                } else {
+                    reasoning_concept.relevance *= 0.8;
+                    concepts.push(reasoning_concept);
                 }
             }
         }
@@ -574,20 +634,21 @@ impl AgentCore {
             )?;
 
             for node in nodes {
-                if let Some(prev_msg_id) = node.properties["message_id"].as_i64() {
-                    if prev_msg_id != message_id && prev_msg_id == recent_messages[0].id {
-                        // Create conversation flow edge
-                        self.persistence.insert_graph_edge(
-                            &self.session_id,
-                            node.id,
-                            message_node_id,
-                            EdgeType::FollowsFrom,
-                            Some("conversation_flow"),
-                            None,
-                            1.0,
-                        )?;
-                        break;
-                    }
+                let Some(prev_msg_id) = node.properties["message_id"].as_i64() else {
+                    continue;
+                };
+                if prev_msg_id != message_id && prev_msg_id == recent_messages[0].id {
+                    // Create conversation flow edge
+                    self.persistence.insert_graph_edge(
+                        &self.session_id,
+                        node.id,
+                        message_node_id,
+                        EdgeType::FollowsFrom,
+                        Some("conversation_flow"),
+                        None,
+                        1.0,
+                    )?;
+                    break;
                 }
             }
         }

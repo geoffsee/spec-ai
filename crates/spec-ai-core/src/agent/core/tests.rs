@@ -199,7 +199,7 @@ impl ModelProvider for MultiStepProvider {
 #[tokio::test]
 async fn shipped_coding_profile_allows_complete_multi_step_projects() {
     let config: crate::config::AppConfig = toml::from_str(include_str!(
-        "../../../../../utilities/docker/spec-ai.groq.toml"
+        "../../../../../utilities/container/spec-ai.groq.toml"
     ))
     .unwrap();
     config.safety.validate().unwrap();
@@ -327,9 +327,9 @@ async fn execute_tool_streams_shell_output_between_call_and_result() {
                     assert_eq!(run_id, "run-output");
                     assert_eq!(tool_name, "shell");
                     chunks.push(chunk.clone());
-                }
+                },
                 RunEvent::ApprovalRequested { .. } | RunEvent::ApprovalDecision { .. } => continue,
-                _ => {}
+                _ => {},
             }
             kinds.push(serde_json::to_value(&event).unwrap()["type"].clone());
         }

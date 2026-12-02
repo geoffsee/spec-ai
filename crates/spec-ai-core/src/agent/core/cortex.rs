@@ -223,7 +223,7 @@ impl CortexSidecar {
                 result => {
                     tracing::warn!(path = %path.display(), error = ?result.err(), "Cortex snapshot invalid or configuration mismatch; starting fresh");
                     CortexObserver::new(config.observer.clone())?
-                }
+                },
             }
         } else {
             CortexObserver::new(config.observer.clone())?
@@ -330,44 +330,14 @@ impl CortexSidecar {
         tokio::task::spawn_blocking(move || {
             let signals = tracing::dispatcher::with_default(&dispatch, || {
                 span.in_scope(|| {
-                    // Poisoned observers are treated as unavailable by the receiver.
-                    let mut backend = backend.lock().ok()?;
-                    if correction {
-                        backend.reward(correction_reward);
-                        backend.train_route(1);
-                    }
-                    let started = std::time::Instant::now();
-                    let signals = backend.observe(&embedding);
-                    let attrs = [
-                        KeyValue::new("mode", mode),
-                        KeyValue::new(
-                            "outcome",
-                            if signals.healthy {
-                                "healthy"
-                            } else {
-                                "unhealthy"
-                            },
-                        ),
-                    ];
-                    record_counter("cortex.observe", 1, &attrs);
-                    record_histogram(
-                        "cortex.observe.duration",
-                        started.elapsed().as_secs_f64() * 1000.0,
-                        &attrs,
-                    );
-                    if signals.healthy {
-                        record_histogram(
-                            "cortex.novelty",
-                            f64::from(signals.novelty),
-                            &[KeyValue::new("mode", mode)],
-                        );
-                    }
-                    span.record("cortex.healthy", signals.healthy);
-                    span.record("cortex.novelty", signals.novelty);
-                    span.record("cortex.population_rate_hz", signals.population_rate_hz);
-                    span.record("cortex.active_fraction", signals.active_fraction);
-                    span.record("cortex.latency_ms", signals.latency_ms);
-                    Some(signals)
+                    observe_backend(
+                        &backend,
+                        &embedding,
+                        correction,
+                        correction_reward,
+                        &span,
+                        mode,
+                    )
                 })
             });
             drop(span);
@@ -487,17 +457,7 @@ impl CortexSidecar {
                 let _ = done.blocking_recv();
             }
             tracing::dispatcher::with_default(&dispatch, || {
-                span.in_scope(|| {
-                    if let Ok(mut backend) = backend.lock() {
-                        backend.reward(reward);
-                        if let Some(route) = route_label {
-                            backend.train_route(route);
-                        }
-                        if let Some(path) = snapshot {
-                            save_backend(&**backend, &path);
-                        }
-                    }
-                })
+                span.in_scope(|| apply_feedback(&backend, reward, route_label, snapshot))
             });
             drop(span);
             busy.store(false, Ordering::Release);
@@ -553,6 +513,71 @@ fn save_backend(backend: &dyn CortexBackend, path: &Path) {
     }
 }
 
+fn observe_backend(
+    backend: &Mutex<Box<dyn CortexBackend>>,
+    embedding: &[f32],
+    correction: bool,
+    correction_reward: f32,
+    span: &tracing::Span,
+    mode: &'static str,
+) -> Option<CortexSignals> {
+    // Poisoned observers are treated as unavailable by the receiver.
+    let mut backend = backend.lock().ok()?;
+    if correction {
+        backend.reward(correction_reward);
+        backend.train_route(1);
+    }
+    let started = std::time::Instant::now();
+    let signals = backend.observe(embedding);
+    let attrs = [
+        KeyValue::new("mode", mode),
+        KeyValue::new(
+            "outcome",
+            if signals.healthy {
+                "healthy"
+            } else {
+                "unhealthy"
+            },
+        ),
+    ];
+    record_counter("cortex.observe", 1, &attrs);
+    record_histogram(
+        "cortex.observe.duration",
+        started.elapsed().as_secs_f64() * 1000.0,
+        &attrs,
+    );
+    if signals.healthy {
+        record_histogram(
+            "cortex.novelty",
+            f64::from(signals.novelty),
+            &[KeyValue::new("mode", mode)],
+        );
+    }
+    span.record("cortex.healthy", signals.healthy);
+    span.record("cortex.novelty", signals.novelty);
+    span.record("cortex.population_rate_hz", signals.population_rate_hz);
+    span.record("cortex.active_fraction", signals.active_fraction);
+    span.record("cortex.latency_ms", signals.latency_ms);
+    Some(signals)
+}
+
+fn apply_feedback(
+    backend: &Mutex<Box<dyn CortexBackend>>,
+    reward: f32,
+    route_label: Option<usize>,
+    snapshot: Option<PathBuf>,
+) {
+    let Ok(mut backend) = backend.lock() else {
+        return;
+    };
+    backend.reward(reward);
+    if let Some(route) = route_label {
+        backend.train_route(route);
+    }
+    if let Some(path) = snapshot {
+        save_backend(&**backend, &path);
+    }
+}
 impl Drop for CortexSidecar {
     fn drop(&mut self) {
         let Some(path) = self.snapshot.clone() else {

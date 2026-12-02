@@ -454,7 +454,7 @@ impl NeocortexAgent {
             Some(client) => {
                 let embedding = client.embed(input).await?;
                 Ok(projection.encode(&embedding))
-            }
+            },
             // Without an embeddings model the input becomes a feature-hashed
             // bag of words through the same projection. Texts sharing tokens
             // then share active cells, which a plain string hash cannot do.

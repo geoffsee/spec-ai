@@ -491,7 +491,7 @@ impl UnifiedCortex {
             Some(client) => {
                 let embedding = client.embed(input).await?;
                 Ok(self.projection.encode(&embedding))
-            }
+            },
             // Without an embedding provider the input becomes a
             // feature-hashed bag of words through the same projection, so
             // texts that share tokens still share active cells.
@@ -638,7 +638,7 @@ impl UnifiedCortex {
             (Some(decoder), Some(laminar)) => {
                 let features = self.extract_l5_rates(laminar);
                 decoder.predict_proba(&features)
-            }
+            },
             (_, Some(laminar)) => laminar.decode(),
             _ => Vec::new(),
         }

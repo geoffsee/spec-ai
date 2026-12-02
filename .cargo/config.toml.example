@@ -1,4 +1,6 @@
-# Copy this file to config.toml and adjust paths for your system DuckDB installation.
+# Merge these optional settings into config.toml's existing [env] section and
+# adjust paths for your system DuckDB installation. Do not replace config.toml:
+# it contains shared aliases and ONNX Runtime settings.
 # This enables faster builds by using the system DuckDB instead of the bundled version.
 #
 # Alternatively, use `cargo build --features bundled` to compile DuckDB from source.

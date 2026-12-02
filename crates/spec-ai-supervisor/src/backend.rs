@@ -432,7 +432,7 @@ impl LocalJobBackend {
             Err(e) => {
                 self.close_admission(e.0);
                 false
-            }
+            },
         }
     }
 
@@ -562,7 +562,7 @@ impl LocalJobBackend {
                 Err(e) => {
                     tracing::error!(error = %e, "guardian channel failed");
                     break;
-                }
+                },
             }
         }
         self.guardian_lost(generation).await;
@@ -623,7 +623,7 @@ impl LocalJobBackend {
                 if let Some(link) = self.inner.guardian.lock().unwrap().as_mut() {
                     link.ready = true;
                 }
-            }
+            },
             GuardianMsg::Started { job_id } => {
                 let mut table = self.inner.table.lock().unwrap();
                 if table.get_internal(&job_id).map(|r| r.state) == Some(JobState::Starting)
@@ -634,7 +634,7 @@ impl LocalJobBackend {
                     drop(table);
                     self.after_change(vec![job_id]);
                 }
-            }
+            },
             GuardianMsg::Output {
                 job_id,
                 stdout_bytes,
@@ -647,7 +647,7 @@ impl LocalJobBackend {
                     record.activity.output_truncated = truncated;
                 }
                 self.bump();
-            }
+            },
             GuardianMsg::Cancelling { job_id, reason } => {
                 let mut table = self.inner.table.lock().unwrap();
                 let state = table.get_internal(&job_id).map(|r| r.state);
@@ -659,7 +659,7 @@ impl LocalJobBackend {
                     drop(table);
                     self.after_change(vec![job_id]);
                 }
-            }
+            },
             GuardianMsg::Finished {
                 job_id,
                 state,
@@ -685,7 +685,7 @@ impl LocalJobBackend {
                     },
                 )
                 .await;
-            }
+            },
             GuardianMsg::WorkerRequest {
                 job_id,
                 request_id,
@@ -703,7 +703,7 @@ impl LocalJobBackend {
                     let reply = match record {
                         Some(record) if !record.is_terminal() => {
                             backend.inner.authority.handle_request(&record, body).await
-                        }
+                        },
                         _ => serde_json::json!({ "error": "job is not live" }),
                     };
                     backend.send_guardian(ParentMsg::WorkerReply {
@@ -712,7 +712,7 @@ impl LocalJobBackend {
                         body: reply,
                     });
                 });
-            }
+            },
             GuardianMsg::WorkerEvent { job_id, body } => {
                 let mut table = self.inner.table.lock().unwrap();
                 if let Ok(event) =
@@ -722,14 +722,14 @@ impl LocalJobBackend {
                 }
                 drop(table);
                 self.bump();
-            }
+            },
             GuardianMsg::WorkerResult { job_id, body } => {
                 self.inner
                     .worker_results
                     .lock()
                     .unwrap()
                     .insert(job_id, body);
-            }
+            },
             GuardianMsg::Heartbeat { .. } => {
                 let mut table = self.inner.table.lock().unwrap();
                 let live: Vec<JobId> = table
@@ -742,8 +742,8 @@ impl LocalJobBackend {
                         record.activity.last_heartbeat_ms = Some(now);
                     }
                 }
-            }
-            GuardianMsg::ShutdownComplete => {}
+            },
+            GuardianMsg::ShutdownComplete => {},
         }
     }
 
@@ -822,7 +822,7 @@ impl LocalJobBackend {
             match table.transition(&job_id, target.0, target.1, message, now) {
                 Ok(event) => {
                     self.commit(&table, &event);
-                }
+                },
                 Err(e) => tracing::warn!(job = %job_id, error = %e, "unexpected job transition"),
             }
             if finish.state == JobState::Succeeded
@@ -858,7 +858,7 @@ impl LocalJobBackend {
                     self.commit(table, &event);
                 }
                 changed.push(id.clone());
-            }
+            },
             JobState::Starting | JobState::Running => {
                 if let Ok(event) = table.transition(id, JobState::Cancelling, reason, None, now) {
                     self.commit(table, &event);
@@ -868,13 +868,13 @@ impl LocalJobBackend {
                     reason,
                 });
                 changed.push(id.clone());
-            }
+            },
             JobState::Cancelling => {
                 self.send_guardian(ParentMsg::Cancel {
                     job_id: id.clone(),
                     reason,
                 });
-            }
+            },
             _ => return,
         }
         for child in table.children_of(id) {
@@ -898,18 +898,21 @@ impl LocalJobBackend {
                 }
                 if durable {
                     launches.push(id);
-                } else if let Ok(event) = table.transition(
+                    continue;
+                }
+                let Ok(event) = table.transition(
                     &id,
                     JobState::Failed,
                     ReasonCode::PersistenceUnavailable,
                     Some("the launch could not be journaled".into()),
                     now,
-                ) {
-                    if let Some(record) = table.get_internal_mut(&id) {
-                        record.cleanup_complete = true;
-                    }
-                    self.commit(&table, &event);
+                ) else {
+                    continue;
+                };
+                if let Some(record) = table.get_internal_mut(&id) {
+                    record.cleanup_complete = true;
                 }
+                self.commit(&table, &event);
             }
         }
         self.after_change(changed);
@@ -964,7 +967,7 @@ impl LocalJobBackend {
                 ) {
                     self.commit(&table, &event);
                 }
-            }
+            },
             (Some(JobState::Starting), Err(message)) => {
                 if let Ok(event) = table.transition(
                     &id,
@@ -975,7 +978,7 @@ impl LocalJobBackend {
                 ) {
                     self.commit(&table, &event);
                 }
-            }
+            },
             (Some(JobState::Cancelling), _) => {
                 let reason = table
                     .get_internal(&id)
@@ -984,7 +987,7 @@ impl LocalJobBackend {
                 if let Ok(event) = table.transition(&id, JobState::Cancelled, reason, None, now) {
                     self.commit(&table, &event);
                 }
-            }
+            },
             _ => return,
         }
         if let Some(record) = table.get_internal_mut(&id) {
@@ -1015,7 +1018,7 @@ impl LocalJobBackend {
                     record,
                     existing: false,
                 })
-            }
+            },
             _ => Err(SupervisorError::Unavailable("unsupported platform".into())),
         }
     }
@@ -1070,7 +1073,7 @@ impl JobBackend for LocalJobBackend {
                         record: r,
                         existing: true,
                     });
-                }
+                },
             };
             if let Err(e) = self.inner.journal.record(&record, &event) {
                 table.rollback(&record.id);
@@ -1187,15 +1190,15 @@ impl JobBackend for LocalJobBackend {
                             pending.insert(record.id.clone());
                             ids.insert(node.key.clone(), record.id.clone());
                             events.push((record, event));
-                        }
+                        },
                         Admission::Rejected(record, _) => {
                             table.rollback(&record.id);
                             failure = Some(SupervisorError::Unavailable(
                                 "capacity changed during graph admission".into(),
                             ));
                             break;
-                        }
-                        Admission::Existing(_) => {}
+                        },
+                        Admission::Existing(_) => {},
                     }
                 }
                 if failure.is_none() {
@@ -1419,7 +1422,7 @@ impl JobBackend for LocalJobBackend {
                             let _ = link.child.kill();
                             let _ = link.child.wait();
                             return;
-                        }
+                        },
                         Ok(None) => std::thread::sleep(Duration::from_millis(10)),
                     }
                 }

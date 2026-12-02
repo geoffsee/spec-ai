@@ -16,7 +16,7 @@ impl AgentCore {
                     super::DEFAULT_MAIN_TEMPERATURE
                 );
                 Some(super::DEFAULT_MAIN_TEMPERATURE)
-            }
+            },
             None => None,
         };
 
@@ -67,10 +67,11 @@ impl AgentCore {
         if !available_tools.is_empty() {
             prompt.push_str("Available tools:\n");
             for tool_name in &available_tools {
-                if self.is_tool_allowed(tool_name).await {
-                    if let Some(tool) = self.tool_registry.get(tool_name) {
-                        prompt.push_str(&format!("- {}: {}\n", tool_name, tool.description()));
-                    }
+                if !self.is_tool_allowed(tool_name).await {
+                    continue;
+                }
+                if let Some(tool) = self.tool_registry.get(tool_name) {
+                    prompt.push_str(&format!("- {}: {}\n", tool_name, tool.description()));
                 }
             }
             prompt.push('\n');

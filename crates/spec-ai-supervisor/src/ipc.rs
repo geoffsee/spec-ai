@@ -160,7 +160,7 @@ pub fn read_frame<T: DeserializeOwned, R: Read>(
             Ok(0) if filled == 0 => return Ok(None),
             Ok(0) => return Err(IpcError::Malformed("truncated length prefix".into())),
             Ok(n) => filled += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {},
             Err(e) => return Err(e.into()),
         }
     }
@@ -261,12 +261,12 @@ where
                         if tx.blocking_send(Ok(frame.msg)).is_err() {
                             return;
                         }
-                    }
+                    },
                     Ok(None) => return,
                     Err(e) => {
                         let _ = tx.blocking_send(Err(e));
                         return;
-                    }
+                    },
                 }
             }
         })

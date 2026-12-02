@@ -194,20 +194,21 @@ impl AgentCore {
         let mut completed_goals = Vec::new();
 
         for goal in &goal_nodes {
-            if let Some(status) = goal.properties["status"].as_str() {
-                match status {
-                    "pending" | "in_progress" => {
-                        if let Some(goal_text) = goal.properties["goal_text"].as_str() {
-                            pending_goals.push(goal_text.to_string());
-                        }
+            let Some(status) = goal.properties["status"].as_str() else {
+                continue;
+            };
+            match status {
+                "pending" | "in_progress" => {
+                    if let Some(goal_text) = goal.properties["goal_text"].as_str() {
+                        pending_goals.push(goal_text.to_string());
                     }
-                    "completed" => {
-                        if let Some(goal_text) = goal.properties["goal_text"].as_str() {
-                            completed_goals.push(goal_text.to_string());
-                        }
+                },
+                "completed" => {
+                    if let Some(goal_text) = goal.properties["goal_text"].as_str() {
+                        completed_goals.push(goal_text.to_string());
                     }
-                    _ => {}
-                }
+                },
+                _ => {},
             }
         }
 
@@ -242,13 +243,13 @@ impl AgentCore {
                     if let Some(name) = neighbor.properties["name"].as_str() {
                         key_entities.insert(name.to_string());
                     }
-                }
+                },
                 NodeType::Concept => {
                     if let Some(name) = neighbor.properties["name"].as_str() {
                         key_concepts.insert(name.to_string());
                     }
-                }
-                _ => {}
+                },
+                _ => {},
             }
         }
 
@@ -589,109 +590,103 @@ impl AgentCore {
         args: &Value,
         result: &ToolResult,
     ) -> Result<()> {
-        if let Some(goal_node_id) = goal.node_id {
-            let timestamp = Utc::now().to_rfc3339();
-            let mut properties = json!({
-                "tool": tool_name,
-                "arguments": args,
-                "success": result.success,
-                "output_preview": preview_text(&result.output),
-                "error": result.error,
+        let Some(goal_node_id) = goal.node_id else {
+            return Ok(());
+        };
+        let timestamp = Utc::now().to_rfc3339();
+        let mut properties = json!({
+            "tool": tool_name,
+            "arguments": args,
+            "success": result.success,
+            "output_preview": preview_text(&result.output),
+            "error": result.error,
+            "timestamp": timestamp,
+        });
+
+        let mut prompt_payload: Option<Value> = None;
+        if tool_name == "prompt_user" && result.success {
+            match serde_json::from_str::<Value>(&result.output) {
+                Ok(payload) => {
+                    attach_prompt_user_payload(&mut properties, &payload);
+                    prompt_payload = Some(payload);
+                },
+                Err(err) => {
+                    warn!("Failed to parse prompt_user payload for graph: {}", err);
+                    if let Some(props) = properties.as_object_mut() {
+                        props.insert(
+                            "prompt_user_parse_error".to_string(),
+                            Value::String(err.to_string()),
+                        );
+                    }
+                },
+            }
+        }
+
+        let tool_node_id = self.persistence.insert_graph_node(
+            &self.session_id,
+            NodeType::ToolResult,
+            tool_name,
+            &properties,
+            None,
+        )?;
+        self.persistence.insert_graph_edge(
+            &self.session_id,
+            tool_node_id,
+            goal_node_id,
+            EdgeType::Produces,
+            Some("satisfies"),
+            None,
+            if result.success { 1.0 } else { 0.1 },
+        )?;
+
+        if let Some(payload) = prompt_payload {
+            let response_preview = payload
+                .get("response")
+                .map(preview_json_value)
+                .unwrap_or_default();
+
+            let response_properties = json!({
+                "prompt": payload_field(&payload, "prompt"),
+                "input_type": payload_field(&payload, "input_type"),
+                "response": payload_field(&payload, "response"),
+                "display_value": payload_field(&payload, "display_value"),
+                "selections": payload_field(&payload, "selections"),
+                "metadata": payload_field(&payload, "metadata"),
+                "used_default": payload_field(&payload, "used_default"),
+                "used_prefill": payload_field(&payload, "used_prefill"),
+                "response_preview": response_preview,
                 "timestamp": timestamp,
             });
 
-            let mut prompt_payload: Option<Value> = None;
-            if tool_name == "prompt_user" && result.success {
-                match serde_json::from_str::<Value>(&result.output) {
-                    Ok(payload) => {
-                        if let Some(props) = properties.as_object_mut() {
-                            props.insert("prompt_user_payload".to_string(), payload.clone());
-                            if let Some(response) = payload.get("response") {
-                                props.insert(
-                                    "response_preview".to_string(),
-                                    Value::String(preview_json_value(response)),
-                                );
-                            }
-                        }
-                        prompt_payload = Some(payload);
-                    }
-                    Err(err) => {
-                        warn!("Failed to parse prompt_user payload for graph: {}", err);
-                        if let Some(props) = properties.as_object_mut() {
-                            props.insert(
-                                "prompt_user_parse_error".to_string(),
-                                Value::String(err.to_string()),
-                            );
-                        }
-                    }
-                }
-            }
-
-            let tool_node_id = self.persistence.insert_graph_node(
+            let response_node_id = self.persistence.insert_graph_node(
                 &self.session_id,
-                NodeType::ToolResult,
-                tool_name,
-                &properties,
+                NodeType::Event,
+                "UserInput",
+                &response_properties,
                 None,
             )?;
+
             self.persistence.insert_graph_edge(
                 &self.session_id,
                 tool_node_id,
-                goal_node_id,
+                response_node_id,
                 EdgeType::Produces,
-                Some("satisfies"),
+                Some("captures_input"),
                 None,
-                if result.success { 1.0 } else { 0.1 },
+                1.0,
             )?;
 
-            if let Some(payload) = prompt_payload {
-                let response_preview = payload
-                    .get("response")
-                    .map(preview_json_value)
-                    .unwrap_or_default();
-
-                let response_properties = json!({
-                    "prompt": payload_field(&payload, "prompt"),
-                    "input_type": payload_field(&payload, "input_type"),
-                    "response": payload_field(&payload, "response"),
-                    "display_value": payload_field(&payload, "display_value"),
-                    "selections": payload_field(&payload, "selections"),
-                    "metadata": payload_field(&payload, "metadata"),
-                    "used_default": payload_field(&payload, "used_default"),
-                    "used_prefill": payload_field(&payload, "used_prefill"),
-                    "response_preview": response_preview,
-                    "timestamp": timestamp,
-                });
-
-                let response_node_id = self.persistence.insert_graph_node(
-                    &self.session_id,
-                    NodeType::Event,
-                    "UserInput",
-                    &response_properties,
-                    None,
-                )?;
-
-                self.persistence.insert_graph_edge(
-                    &self.session_id,
-                    tool_node_id,
-                    response_node_id,
-                    EdgeType::Produces,
-                    Some("captures_input"),
-                    None,
-                    1.0,
-                )?;
-
-                self.persistence.insert_graph_edge(
-                    &self.session_id,
-                    response_node_id,
-                    goal_node_id,
-                    EdgeType::RelatesTo,
-                    Some("addresses_goal"),
-                    None,
-                    0.9,
-                )?;
-            }
+            self.persistence.insert_graph_edge(
+                &self.session_id,
+                response_node_id,
+                goal_node_id,
+                EdgeType::RelatesTo,
+                Some("addresses_goal"),
+                None,
+                0.9,
+            )?;
         }
+
         Ok(())
     }
 
@@ -748,15 +743,17 @@ impl AgentCore {
     pub(super) fn parse_confidence(text: &str) -> Option<f32> {
         for line in text.lines() {
             let lower = line.to_lowercase();
-            if lower.contains("confidence") {
-                let token = lower
-                    .split(|c: char| !(c.is_ascii_digit() || c == '.'))
-                    .find(|chunk| !chunk.is_empty())?;
-                if let Ok(value) = token.parse::<f32>() {
-                    if (0.0..=1.0).contains(&value) {
-                        return Some(value);
-                    }
-                }
+            if !lower.contains("confidence") {
+                continue;
+            }
+            let token = lower
+                .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .find(|chunk| !chunk.is_empty())?;
+            let Ok(value) = token.parse::<f32>() else {
+                continue;
+            };
+            if (0.0..=1.0).contains(&value) {
+                return Some(value);
             }
         }
         None
@@ -775,5 +772,18 @@ impl AgentCore {
         } else {
             answer
         }
+    }
+}
+
+fn attach_prompt_user_payload(properties: &mut Value, payload: &Value) {
+    let Some(props) = properties.as_object_mut() else {
+        return;
+    };
+    props.insert("prompt_user_payload".to_string(), payload.clone());
+    if let Some(response) = payload.get("response") {
+        props.insert(
+            "response_preview".to_string(),
+            Value::String(preview_json_value(response)),
+        );
     }
 }

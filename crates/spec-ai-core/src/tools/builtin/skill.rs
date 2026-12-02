@@ -26,6 +26,10 @@ impl Tool for ActivateSkillTool {
         "Activates a specialized agent skill by name. Returns the skill's instructions wrapped in <activated_skill> tags. These provide specialized guidance for the current task. Use this when you identify a task that matches a skill's description. ONLY use names exactly as they appear in the <available_skills> section."
     }
 
+    fn is_read_only(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
@@ -51,7 +55,7 @@ impl Tool for ActivateSkillTool {
 
         match skill {
             Some(skill) => {
-                let skill_content = std::fs::read_to_string(&skill.path)?;
+                let skill_content = crate::agent::skills::read_skill_body(&skill.path)?;
                 let dir = skill.path.parent().unwrap_or(&skill.path);
 
                 // List files in the skill directory to aid discovery

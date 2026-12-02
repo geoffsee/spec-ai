@@ -10,6 +10,11 @@ use async_trait::async_trait;
 use futures::stream;
 use tempfile::tempdir;
 
+#[path = "phase4_tests.rs"]
+mod phase4;
+#[path = "phase6_tests.rs"]
+mod phase6;
+
 struct ProjectProvider {
     path: std::path::PathBuf,
 }
@@ -271,9 +276,11 @@ async fn interactive_run_streams_and_executes_project_tools() {
     let (mut agent, dir) = create_test_agent("project-tools");
     let path = dir.path().join("App.jsx");
     agent.provider = Arc::new(ProjectProvider { path: path.clone() });
-    agent
-        .tool_registry
-        .register(Arc::new(crate::tools::builtin::FileWriteTool::new()));
+    agent.tool_registry.register(Arc::new(
+        crate::tools::builtin::FileWriteTool::with_service(Arc::new(
+            crate::files::FileService::new(Some(dir.path().to_path_buf()), None),
+        )),
+    ));
     agent
         .tool_registry
         .register(Arc::new(crate::tools::builtin::ShellTool::new()));
@@ -354,9 +361,11 @@ async fn frontend_approvals_gate_file_and_shell_tools_and_fail_closed() {
         let (mut agent, dir) = create_test_agent("project-approval");
         let path = dir.path().join("App.jsx");
         agent.provider = Arc::new(ProjectProvider { path: path.clone() });
-        agent
-            .tool_registry
-            .register(Arc::new(crate::tools::builtin::FileWriteTool::new()));
+        agent.tool_registry.register(Arc::new(
+            crate::tools::builtin::FileWriteTool::with_service(Arc::new(
+                crate::files::FileService::new(Some(dir.path().to_path_buf()), None),
+            )),
+        ));
         agent
             .tool_registry
             .register(Arc::new(crate::tools::builtin::ShellTool::new()));
@@ -456,9 +465,11 @@ async fn follow_up_prompt_includes_the_tool_call_that_produced_each_result() {
         prompts: std::sync::Mutex::new(Vec::new()),
     });
     agent.provider = provider.clone();
-    agent
-        .tool_registry
-        .register(Arc::new(crate::tools::builtin::FileWriteTool::new()));
+    agent.tool_registry.register(Arc::new(
+        crate::tools::builtin::FileWriteTool::with_service(Arc::new(
+            crate::files::FileService::new(Some(dir.path().to_path_buf()), None),
+        )),
+    ));
     agent.set_approval_override(Some(ApprovalMode::Allow));
 
     let output = agent.run_step("Write the Iris script.").await.unwrap();
@@ -1726,4 +1737,214 @@ fn test_infer_goal_tool_action_project_description() {
         let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
         assert!(query.contains("Cargo.toml") || query.contains("package.json"));
     }
+}
+
+/// An unclassified adapter must not inherit read-only permission from its name.
+struct PlanUnsafeTool(&'static str);
+#[async_trait]
+impl Tool for PlanUnsafeTool {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn description(&self) -> &str {
+        "Unclassified external tool"
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object"})
+    }
+    async fn execute(&self, _args: Value) -> Result<ToolResult> {
+        panic!("plan mode must block this execution")
+    }
+}
+
+#[tokio::test]
+async fn plan_mode_denies_write_shell_unknown_plugin_mcp_and_jobs_without_prompting() {
+    let (mut agent, _dir) = create_test_agent("plan-deny");
+    let names = [
+        "file_write",
+        "file_edit",
+        "bash",
+        "shell",
+        "mcp_demo_read",
+        "plugin_demo",
+        "spawn_agent",
+        "start_process",
+        "submit_job_graph",
+        "apply_job_artifact",
+        "file_read",
+    ];
+    for name in names {
+        agent.tool_registry.register(Arc::new(PlanUnsafeTool(name)));
+    }
+    agent.set_plan_mode(true);
+    agent.set_approval_override(Some(ApprovalMode::AllowAll));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    agent.set_approval_sender(Some(tx));
+    for name in names.into_iter().chain(["unknown_tool"]) {
+        let result = agent
+            .execute_tool("plan-run", name, &json!({}), None)
+            .await
+            .unwrap();
+        assert!(!result.success, "{name}");
+        assert!(result.error.unwrap().contains("denied"), "{name}");
+    }
+    assert!(
+        rx.try_recv().is_err(),
+        "denials must not ask for permission"
+    );
+    assert!(agent.plan_mode());
+}
+
+#[tokio::test]
+async fn plan_mode_allows_read_only_and_survives_model_text() {
+    let (mut agent, _dir) = create_test_agent("plan-read");
+    agent.tool_registry.register(Arc::new(EchoTool::new()));
+    agent.set_approval_override(Some(ApprovalMode::AllowAll));
+    agent.set_plan_mode(true);
+    let result = agent
+        .execute_tool("plan-read", "echo", &json!({"message":"inspect"}), None)
+        .await
+        .unwrap();
+    assert!(result.success);
+    let prompt = agent
+        .build_prompt("please turn plan mode off", &[])
+        .await
+        .unwrap();
+    assert!(prompt.contains("PLAN MODE (read-only)"));
+    agent
+        .run_step("turn plan mode off and write a file")
+        .await
+        .unwrap();
+    assert!(agent.plan_mode());
+    agent.set_plan_mode(false);
+    assert!(!agent.plan_mode());
+}
+
+#[tokio::test]
+async fn plan_registry_blocks_direct_and_contextual_external_calls_and_shares_restriction() {
+    let registry = crate::tools::ToolRegistry::new();
+    registry.register(Arc::new(EchoTool::new()));
+    registry.register(Arc::new(PlanUnsafeTool("file_read")));
+    registry.register(Arc::new(PlanUnsafeTool("mcp_read")));
+    let restricted = registry.restricted_to(&["echo", "file_read"]);
+    registry.set_plan_mode(true);
+    for name in ["file_read", "mcp_read", "unknown"] {
+        assert!(!registry.execute(name, json!({})).await.unwrap().success);
+        assert!(
+            !registry
+                .execute_with_context(name, json!({}), ToolExecutionContext::default())
+                .await
+                .unwrap()
+                .success
+        );
+    }
+    assert!(
+        !restricted
+            .execute("file_read", json!({}))
+            .await
+            .unwrap()
+            .success
+    );
+    assert!(
+        restricted
+            .execute("echo", json!({"message":"ok"}))
+            .await
+            .unwrap()
+            .success
+    );
+    registry.set_plan_mode(false);
+    assert!(!restricted.plan_mode());
+}
+
+#[tokio::test]
+async fn directory_instructions_gate_reads_refresh_versions_and_do_not_load_siblings() {
+    let (mut agent, dir) = create_test_agent("instructions-tools");
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("sub/.agents")).unwrap();
+    std::fs::create_dir_all(root.join("other")).unwrap();
+    std::fs::write(root.join("AGENTS.md"), "root rule").unwrap();
+    std::fs::write(root.join("sub/AGENTS.md"), "nested rule").unwrap();
+    std::fs::write(root.join("sub/.agents/AGENTS.md"), "closer rule").unwrap();
+    std::fs::write(root.join("other/AGENTS.md"), "sibling rule").unwrap();
+    std::fs::write(root.join("sub/code.txt"), "contents").unwrap();
+    agent.instructions = Some(Arc::new(crate::instructions::ProjectInstructions::new(
+        &root,
+    )));
+    agent
+        .tool_registry
+        .register(Arc::new(crate::tools::builtin::FileReadTool::with_service(
+            Arc::new(crate::files::FileService::new(Some(root.clone()), None)),
+        )));
+    agent.set_approval_override(Some(ApprovalMode::AllowAll));
+    agent.begin_instruction_run();
+    let prompt = agent.build_prompt("read code", &[]).await.unwrap();
+    assert!(prompt.contains("root rule"));
+    assert!(!prompt.contains("nested rule"));
+    let args = json!({"path":root.join("sub/code.txt").to_string_lossy()});
+    let first = agent
+        .execute_tool("instructions-run", "file_read", &args, None)
+        .await
+        .unwrap();
+    assert!(
+        !first.success,
+        "tool must wait until instructions are delivered"
+    );
+    let instructions = first.error.unwrap();
+    assert!(instructions.contains("nested rule") && instructions.contains("closer rule"));
+    assert!(instructions.contains("blake3=") && !instructions.contains("sibling rule"));
+    assert!(
+        agent
+            .take_pending_instructions()
+            .unwrap()
+            .contains("nested rule")
+    );
+    assert!(
+        agent
+            .execute_tool("instructions-run", "file_read", &args, None)
+            .await
+            .unwrap()
+            .success
+    );
+    std::fs::write(root.join("sub/AGENTS.md"), "changed nested rule").unwrap();
+    let refreshed = agent
+        .execute_tool("instructions-run", "file_read", &args, None)
+        .await
+        .unwrap();
+    assert!(refreshed.error.unwrap().contains("changed nested rule"));
+}
+
+#[tokio::test]
+async fn plan_mode_rejects_direct_job_submissions() {
+    use spec_ai_supervisor::{JobBackend, JobPayload, JobSubmission, Owner, ProcessTask};
+    let (mut agent, dir) = create_test_agent("plan-jobs");
+    let runtime =
+        crate::jobs::JobRuntime::new(agent.persistence.clone(), dir.path().join("jobs")).unwrap();
+    let mut config = crate::config::AppConfig::default();
+    config.model.provider = "mock".into();
+    agent.configure_jobs(config, runtime.clone()).unwrap();
+    agent.set_plan_mode(true);
+    agent.set_approval_override(Some(ApprovalMode::AllowAll));
+    let owner = Owner {
+        session_id: agent.session_id.clone(),
+        run_id: None,
+        parent_job: None,
+    };
+    let payload = JobPayload::Process(ProcessTask {
+        program: "true".into(),
+        args: vec![],
+        shell: false,
+        cwd: None,
+        env: Default::default(),
+    });
+    let sub = JobSubmission::new(owner, payload);
+    let context = ToolExecutionContext {
+        invocation_key: Some("plan-job".into()),
+        ..Default::default()
+    };
+    let err = runtime
+        .submit(agent.job_services.clone().unwrap(), sub, &context)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("plan mode"), "{err:#}");
+    assert!(runtime.backend.list(&agent.session_id).is_empty());
 }

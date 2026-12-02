@@ -8,6 +8,7 @@ struct ModelLoopState {
     cortex_outcome: cortex::TurnOutcome,
     accumulated_usage: Option<TokenUsage>,
     approval_denied: bool,
+    tool_images: Vec<ImageAttachment>,
 }
 
 struct ModelLoopOutcome {
@@ -105,12 +106,14 @@ impl AgentCore {
         input: &str,
         attachments: &[ImageAttachment],
     ) -> Result<AgentOutput> {
+        self.current_run_id = Some(run_id.to_string());
         self.emit_event(RunEvent::RunStarted {
             run_id: run_id.to_string(),
             instruction: input.to_string(),
         });
         let total_timer = Instant::now();
         let safety = self.start_safety_budget();
+        self.begin_instruction_run();
         let mut safety_stop: Option<SafetyLimitHit> = None;
         let mut cortex_outcome = cortex::TurnOutcome::default();
 
@@ -213,6 +216,7 @@ impl AgentCore {
                         cortex_outcome,
                         accumulated_usage,
                         approval_denied: false,
+                        tool_images: Vec::new(),
                     },
                 )
                 .await?;
@@ -403,6 +407,12 @@ impl AgentCore {
                 break;
             }
 
+            if let Some(instructions) = self.take_pending_instructions() {
+                prompt
+                    .push_str("\n\nPROJECT_INSTRUCTIONS for the directories you just worked in:\n");
+                prompt.push_str(&instructions);
+            }
+
             if let Some(runtime) = &self.job_runtime {
                 let failures = runtime.take_unreported_failures(&self.session_id);
                 if !failures.is_empty() {
@@ -428,11 +438,32 @@ impl AgentCore {
                 "gen_ai.system" = self.provider.kind().as_str(),
                 "gen_ai.operation.name" = "chat",
             );
+            let mut all_images = attachments.to_vec();
+            all_images.extend(state.tool_images.iter().cloned());
             let response_result = self
-                .generate_interactive_response(run_id, prompt, attachments, &generation_config)
+                .generate_interactive_response(run_id, prompt, &all_images, &generation_config)
                 .instrument(infer_span)
                 .await;
             self.log_timing("run_step.main_model_call", model_timer);
+            match &response_result {
+                Ok(response) => self.record_response(
+                    self.provider.as_ref(),
+                    self.usage_purpose,
+                    prompt,
+                    response,
+                ),
+                Err(_) => crate::agent::usage::record(
+                    &self.persistence,
+                    &self.session_id,
+                    Some(run_id),
+                    self.provider.as_ref(),
+                    self.usage_purpose,
+                    prompt,
+                    "",
+                    None,
+                    None,
+                ),
+            }
             match &response_result {
                 Ok(response) => {
                     if let Some(u) = &response.usage {
@@ -751,6 +782,7 @@ impl AgentCore {
         }
 
         if was_success {
+            let tool_output = self.attach_tool_images(tool_name, result, tool_output, state);
             // Add tool result to prompt for next iteration
             prompt.push_str(&format!(
                 "\n\nTOOL_RESULT from {}:\n{}\n\nBased on this result, please continue.",
@@ -785,6 +817,46 @@ impl AgentCore {
             }
         }
         None
+    }
+    fn attach_tool_images(
+        &self,
+        source: &str,
+        result: &ToolResult,
+        mut output: String,
+        state: &mut ModelLoopState,
+    ) -> String {
+        if !self.provider.supports_images() {
+            return output;
+        }
+        let root = self
+            .persistence
+            .project_storage_dir()
+            .map(|d| d.join("blobs"));
+        let mut bytes: usize = state.tool_images.iter().map(|i| i.data.len()).sum();
+        for image in result.images(root.as_deref()) {
+            if !matches!(
+                image.mime.as_str(),
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            ) {
+                continue;
+            }
+            if state.tool_images.len() >= 20 || bytes + image.data.len() > 20 * 1024 * 1024 {
+                output.push_str("\n[image omitted: tool-loop attachment limit reached]");
+                continue;
+            }
+            let placeholder = format!(
+                "[image {} {} bytes from {source}: not supported by this provider]",
+                image.mime,
+                image.data.len()
+            );
+            output = output.replace(
+                &placeholder,
+                &placeholder.replace("not supported by this provider", "attached"),
+            );
+            bytes += image.data.len();
+            state.tool_images.push(image);
+        }
+        output
     }
     async fn try_fast_model(
         &self,
@@ -1030,6 +1102,7 @@ impl AgentCore {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ModelStreamItem>> + Send>>> {
         let safety = self.start_safety_budget();
         self.streaming_safety = Some(safety.clone());
+        self.begin_instruction_run();
 
         let embedding = self.begin_cortex_turn(input).await;
         let (memory_k, graph_depth) = self.cortex_recall_limits();
@@ -1092,6 +1165,8 @@ impl AgentCore {
             },
         };
 
+        self.streaming_prompt = Some(prompt);
+        self.current_run_id = Some(format!("run-{}", Utc::now().timestamp_micros()));
         // Step 4: Store user message
         let user_message_id = self
             .store_message_with_embedding(MessageRole::User, input, None, embedding.as_deref())
@@ -1118,7 +1193,23 @@ impl AgentCore {
         token_usage: Option<TokenUsage>,
         finish_reason: Option<String>,
     ) -> Result<AgentOutput> {
-        let run_id = format!("run-{}", Utc::now().timestamp_micros());
+        let run_id = self
+            .current_run_id
+            .clone()
+            .unwrap_or_else(|| format!("run-{}", Utc::now().timestamp_micros()));
+        if let Some(prompt) = self.streaming_prompt.take() {
+            crate::agent::usage::record(
+                &self.persistence,
+                &self.session_id,
+                Some(&run_id),
+                self.provider.as_ref(),
+                crate::persistence::usage::UsagePurpose::Streaming,
+                &prompt,
+                content,
+                None,
+                token_usage.as_ref(),
+            );
+        }
         let finalize_timer = Instant::now();
         let safety = self
             .streaming_safety

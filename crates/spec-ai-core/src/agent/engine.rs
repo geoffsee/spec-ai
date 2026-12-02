@@ -30,6 +30,35 @@ pub trait AgentEngine: Send + Sync {
     ) -> Result<()> {
         Ok(())
     }
+    /// Supervisor authority bound by `configure_jobs`, used to dispatch jobs on
+    /// the engine's behalf (for example coordinated goal tasks).
+    fn job_services(&self) -> Option<Arc<crate::jobs::ParentServices>> {
+        None
+    }
+    /// The language model behind the engine, for callers that need a plain
+    /// tool-free completion. Engines without one return none.
+    fn model_provider(&self) -> Option<Arc<dyn ModelProvider>> {
+        None
+    }
+    /// Toggle the execution-boundary read-only restriction.
+    fn set_plan_mode(&mut self, _enabled: bool) {}
+
+    fn plan_mode(&self) -> bool {
+        false
+    }
+
+    fn set_effort(&mut self, _effort: Option<crate::config::Effort>) {}
+    fn effort(&self) -> Option<crate::config::Effort> {
+        None
+    }
+    fn effort_control(&self) -> Option<String> {
+        None
+    }
+    fn set_usage_purpose(&mut self, _purpose: crate::persistence::usage::UsagePurpose) {}
+    async fn compact(&mut self, _instructions: Option<&str>) -> Result<String> {
+        anyhow::bail!("This engine does not support context compaction")
+    }
+
     /// Run a single interaction step
     async fn run_step(&mut self, input: &str) -> Result<AgentOutput>;
 
@@ -82,6 +111,10 @@ pub trait AgentEngine: Send + Sync {
         &mut self,
         _sender: Option<mpsc::UnboundedSender<crate::agent::output::ToolApprovalRequest>>,
     ) {
+    }
+
+    fn mcp_manager(&self) -> Option<Arc<crate::tools::mcp::McpManager>> {
+        None
     }
 
     /// Load MCP tools
@@ -257,12 +290,40 @@ impl AgentCoreEngine {
 
 #[async_trait::async_trait]
 impl AgentEngine for AgentCoreEngine {
+    fn set_effort(&mut self, effort: Option<crate::config::Effort>) {
+        self.inner.set_effort(effort);
+    }
+    fn effort(&self) -> Option<crate::config::Effort> {
+        self.inner.effort()
+    }
+    fn effort_control(&self) -> Option<String> {
+        self.inner.effort_control()
+    }
+    fn set_usage_purpose(&mut self, purpose: crate::persistence::usage::UsagePurpose) {
+        self.inner.set_usage_purpose(purpose);
+    }
+    async fn compact(&mut self, instructions: Option<&str>) -> Result<String> {
+        self.inner.compact(instructions).await
+    }
+
+    fn set_plan_mode(&mut self, enabled: bool) {
+        self.inner.set_plan_mode(enabled);
+    }
+    fn plan_mode(&self) -> bool {
+        self.inner.plan_mode()
+    }
     fn configure_jobs(
         &mut self,
         config: crate::config::AppConfig,
         runtime: Arc<crate::jobs::JobRuntime>,
     ) -> Result<()> {
         self.inner.configure_jobs(config, runtime)
+    }
+    fn job_services(&self) -> Option<Arc<crate::jobs::ParentServices>> {
+        self.inner.job_services()
+    }
+    fn model_provider(&self) -> Option<Arc<dyn ModelProvider>> {
+        Some(self.inner.model_provider())
     }
     fn cortex_record(&self) -> Option<&crate::agent::core::cortex::CortexTurnRecord> {
         self.inner.cortex_record()
@@ -333,6 +394,10 @@ impl AgentEngine for AgentCoreEngine {
         self.inner.load_mcp(mcp_config).await
     }
 
+    fn mcp_manager(&self) -> Option<Arc<crate::tools::mcp::McpManager>> {
+        self.inner.mcp_manager()
+    }
+
     fn set_speak_responses(&mut self, enabled: bool) {
         self.inner.set_speak_responses(enabled);
     }
@@ -395,6 +460,12 @@ impl NeocortexAgentEngine {
 
 #[async_trait::async_trait]
 impl AgentEngine for NeocortexAgentEngine {
+    fn set_plan_mode(&mut self, enabled: bool) {
+        self.inner.set_plan_mode(enabled);
+    }
+    fn plan_mode(&self) -> bool {
+        self.inner.plan_mode()
+    }
     async fn run_step(&mut self, input: &str) -> Result<AgentOutput> {
         self.inner.run_step(input).await
     }

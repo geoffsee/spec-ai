@@ -34,6 +34,7 @@ impl AgentCore {
                 top_p: Some(DEFAULT_TOP_P),
                 frequency_penalty: None,
                 presence_penalty: None,
+                effort: self.effort,
             });
 
             if let Err(hit) = safety.record_model_call(&prompt) {
@@ -41,7 +42,16 @@ impl AgentCore {
             }
 
             let call_timer = Instant::now();
-            let response_result = fast_provider.generate(&prompt, &config).await;
+            let response_result = crate::agent::usage::generate(
+                &self.persistence,
+                &self.session_id,
+                self.current_run_id.as_deref(),
+                fast_provider.as_ref(),
+                crate::persistence::usage::UsagePurpose::Fast,
+                &prompt,
+                &config,
+            )
+            .await;
             self.log_timing("fast_reasoning.generate", call_timer);
             let response = response_result?;
             if let Some(u) = &response.usage {

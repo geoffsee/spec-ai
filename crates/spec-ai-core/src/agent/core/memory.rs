@@ -26,6 +26,30 @@ impl AgentCore {
         let mut context = Vec::new();
         let mut seen_ids = HashSet::new();
 
+        if let (Some(c), messages) = self
+            .persistence
+            .active_context(&self.session_id, memory_k.max(2) as i64)?
+        {
+            // Summarized history must not re-enter through semantic or graph recall.
+            let summary = Message {
+                id: 0,
+                session_id: self.session_id.clone(),
+                role: MessageRole::System,
+                content: format!(
+                    "Context compaction summary:\n{}\nPreserved instruction provenance and goal state:\n{}",
+                    c.summary,
+                    c.provenance.as_deref().unwrap_or("{}")
+                ),
+                created_at: Utc::now(),
+            };
+            let mut context = vec![summary];
+            context.extend(messages);
+            return Ok(RecallResult {
+                messages: context,
+                stats: None,
+            });
+        }
+
         let recent_messages = self
             .persistence
             .list_messages(&self.session_id, RECENT_CONTEXT)?;

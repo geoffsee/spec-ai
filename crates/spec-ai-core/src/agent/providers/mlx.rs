@@ -133,6 +133,9 @@ impl MLXProvider {
 
 #[async_trait]
 impl ModelProvider for MLXProvider {
+    fn model_name(&self) -> Option<String> {
+        Some(self.model.clone())
+    }
     // A15: provider-level span.
     #[tracing::instrument(name = "gen_ai.mlx.chat", skip_all, fields(gen_ai.system = "mlx", gen_ai.operation.name = "chat"))]
     async fn generate(&self, prompt: &str, config: &GenerationConfig) -> Result<ModelResponse> {

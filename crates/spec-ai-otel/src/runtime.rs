@@ -121,6 +121,9 @@ impl TelemetryRuntime {
         registry
             .with(otel_span_layer)
             .with(fmt_layer)
+            .with(tracing_subscriber::filter::filter_fn(|metadata| {
+                !metadata.target().starts_with("rmcp")
+            }))
             .try_init()
             .map_err(|e| InstallError::Subscriber(e.to_string()))?;
 

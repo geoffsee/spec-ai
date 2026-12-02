@@ -135,6 +135,11 @@ fn install_subscriber(guard: Option<&TelemetryGuard>, console: bool) -> Result<(
                 .with_target(true)
                 .with_writer(std::io::stderr)
         }))
+        // rmcp wire diagnostics can include arbitrary remote bodies/credentials.
+        // Keep our sanitized MCP lifecycle metrics/logs, never raw SDK messages.
+        .with(tracing_subscriber::filter::filter_fn(|metadata| {
+            !metadata.target().starts_with("rmcp")
+        }))
         .try_init()
         .map_err(|err| InstallError::Subscriber(err.to_string()))
 }
@@ -174,6 +179,38 @@ impl Drop for ShutdownOnDrop {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn default_http_logs_can_be_emitted_from_tokio() {
+        const PROBE: &str = "SPEC_AI_ASYNC_LOG_PROBE";
+        if std::env::var_os(PROBE).is_some() {
+            super::init(None).unwrap();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                tracing::error!("async-log-probe");
+            });
+            super::flush_before_exit(0);
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "telemetry::tests::default_http_logs_can_be_emitted_from_tokio",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(PROBE, "1")
+            .env("OTEL_SDK_DISABLED", "false")
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
+            .env("OTEL_EXPORTER_OTLP_TIMEOUT", "100")
+            .env("RUST_LOG", "error")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("async-log-probe"),
+            "{output:?}"
+        );
+    }
+
     fn check_console_output(tui: bool) {
         if std::env::var_os("SPEC_AI_CONSOLE_PROBE").is_some() {
             if tui {

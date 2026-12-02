@@ -127,6 +127,10 @@ impl Tool for SearchTool {
         "search"
     }
 
+    fn is_read_only(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Searches local files using literal or regex queries"
     }

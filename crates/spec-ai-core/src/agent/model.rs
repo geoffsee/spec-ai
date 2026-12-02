@@ -9,6 +9,8 @@ use futures::Stream;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 
+pub use crate::config::Effort;
+
 /// Configuration for model generation requests
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenerationConfig {
@@ -24,6 +26,9 @@ pub struct GenerationConfig {
     pub frequency_penalty: Option<f32>,
     /// Presence penalty
     pub presence_penalty: Option<f32>,
+    /// Requested reasoning effort; providers without a native control ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
 }
 
 impl Default for GenerationConfig {
@@ -35,6 +40,7 @@ impl Default for GenerationConfig {
             top_p: Some(1.0),
             frequency_penalty: None,
             presence_penalty: None,
+            effort: None,
         }
     }
 }
@@ -216,6 +222,10 @@ pub enum ModelStreamItem {
 /// Core trait that all model providers must implement
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
+    /// Whether this adapter forwards binary image attachments to its API.
+    fn supports_images(&self) -> bool {
+        false
+    }
     /// Generate a complete, tool-capable response while delivering optional text deltas.
     /// Providers without tool-capable streaming retain their normal generation path.
     async fn generate_with_deltas(
@@ -271,6 +281,23 @@ pub trait ModelProvider: Send + Sync {
 
     /// Get the provider kind
     fn kind(&self) -> ProviderKind;
+
+    /// Model this provider sends requests to, when known.
+    fn model_name(&self) -> Option<String> {
+        None
+    }
+
+    /// Native request field that carries `GenerationConfig::effort` for the
+    /// current model, or `None` when effort has no effect.
+    fn effort_control(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether model usage is already recorded elsewhere (for example by the
+    /// parent process of a delegated job), so callers must not record it again.
+    fn records_usage(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -307,6 +334,7 @@ mod tests {
             top_p: Some(0.95),
             frequency_penalty: None,
             presence_penalty: None,
+            effort: None,
         };
 
         let json = serde_json::to_string(&config).unwrap();

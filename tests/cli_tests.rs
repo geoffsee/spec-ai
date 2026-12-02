@@ -82,10 +82,13 @@ async fn test_full_cli_workflow() {
             embeddings_model: None,
             api_key_source: None,
             temperature: 0.7,
+            default_effort: None,
+            effort_routes: Default::default(),
         },
         ui: UiConfig {
             prompt: "> ".into(),
             theme: "default".into(),
+            osc52: Default::default(),
         },
         logging: LoggingConfig {
             level: "info".into(),
@@ -216,10 +219,13 @@ deliverables = [
             embeddings_model: None,
             api_key_source: None,
             temperature: 0.7,
+            default_effort: None,
+            effort_routes: Default::default(),
         },
         ui: UiConfig {
             prompt: "> ".into(),
             theme: "default".into(),
+            osc52: Default::default(),
         },
         logging: LoggingConfig {
             level: "info".into(),
@@ -274,10 +280,13 @@ async fn test_session_isolation() {
             embeddings_model: None,
             api_key_source: None,
             temperature: 0.7,
+            default_effort: None,
+            effort_routes: Default::default(),
         },
         ui: UiConfig {
             prompt: "> ".into(),
             theme: "default".into(),
+            osc52: Default::default(),
         },
         logging: LoggingConfig {
             level: "info".into(),
@@ -342,10 +351,13 @@ async fn test_init_command_gating() {
             embeddings_model: None,
             api_key_source: None,
             temperature: 0.7,
+            default_effort: None,
+            effort_routes: Default::default(),
         },
         ui: UiConfig {
             prompt: "> ".into(),
             theme: "default".into(),
+            osc52: Default::default(),
         },
         logging: LoggingConfig {
             level: "info".into(),
@@ -401,10 +413,13 @@ async fn test_agent_switching_preserves_session() {
             embeddings_model: None,
             api_key_source: None,
             temperature: 0.7,
+            default_effort: None,
+            effort_routes: Default::default(),
         },
         ui: UiConfig {
             prompt: "> ".into(),
             theme: "default".into(),
+            osc52: Default::default(),
         },
         logging: LoggingConfig {
             level: "info".into(),
@@ -455,10 +470,13 @@ async fn test_config_reload() {
             embeddings_model: None,
             api_key_source: None,
             temperature: 0.7,
+            default_effort: None,
+            effort_routes: Default::default(),
         },
         ui: UiConfig {
             prompt: "> ".into(),
             theme: "default".into(),
+            osc52: Default::default(),
         },
         logging: LoggingConfig {
             level: "info".into(),
@@ -516,10 +534,13 @@ async fn test_empty_commands() {
             embeddings_model: None,
             api_key_source: None,
             temperature: 0.7,
+            default_effort: None,
+            effort_routes: Default::default(),
         },
         ui: UiConfig {
             prompt: "> ".into(),
             theme: "default".into(),
+            osc52: Default::default(),
         },
         logging: LoggingConfig {
             level: "info".into(),
@@ -565,10 +586,13 @@ async fn test_list_agents_empty() {
             embeddings_model: None,
             api_key_source: None,
             temperature: 0.7,
+            default_effort: None,
+            effort_routes: Default::default(),
         },
         ui: UiConfig {
             prompt: "> ".into(),
             theme: "default".into(),
+            osc52: Default::default(),
         },
         logging: LoggingConfig {
             level: "info".into(),

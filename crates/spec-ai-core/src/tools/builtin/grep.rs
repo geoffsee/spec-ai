@@ -254,6 +254,10 @@ impl Tool for GrepTool {
         "grep"
     }
 
+    fn is_read_only(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Search for patterns in files using grep-like matching. Returns matching lines with optional context to avoid loading entire files into context."
     }

@@ -574,6 +574,10 @@ impl Tool for PromptUserTool {
         "prompt_user"
     }
 
+    fn is_read_only(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Prompts the human user for structured input (text, boolean, number, selections, or JSON)."
     }

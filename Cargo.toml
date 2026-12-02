@@ -7,6 +7,7 @@ members = [
     "crates/spec-ai-config",
     "crates/spec-ai-policy",
     "crates/spec-ai-api",
+    "crates/spec-ai-a2a",
     "crates/spec-ai-cli",
     "crates/spec-ai-plugin",
     "crates/spec-ai-collective",
@@ -69,6 +70,7 @@ async-openai = { version = "0.40.3", features = ["full"] }
 async-stream = "0.3"
 async-trait = "0.1"
 axum = { version = "0.8.9", default-features = true }
+eventsource-stream = "0.2.3"
 base64 = "0.22"
 blake3 = "1.8.5"
 chrono = { version = "0.4", features = ["serde"] }
@@ -96,8 +98,10 @@ rustls-pemfile = "2"
 tokio-rustls = "0.26"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_yaml = "0.9"
 spider = "2.51.208"
 tempfile = "3"
+similar = "2.6.0"
 terminal_size = "0.4"
 time = { version = "0.3", features = ["formatting"] }
 thiserror = "1.0"
@@ -120,6 +124,7 @@ fastrand = "2"
 # here: that would re-introduce the drift between `[workspace.package].version`
 # and these entries that `release-please` previously caused.
 spec-ai-api = { path = "crates/spec-ai-api" }
+spec-ai-a2a = { path = "crates/spec-ai-a2a" }
 spec-ai-config = { path = "crates/spec-ai-config" }
 spec-ai-core = { path = "crates/spec-ai-core" }
 spec-ai-neocortex = { path = "crates/spec-ai-neocortex" }

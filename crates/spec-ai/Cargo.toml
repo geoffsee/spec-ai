@@ -21,7 +21,7 @@ lmstudio = ["spec-ai-core/lmstudio"]
 vttrs = ["spec-ai-core/vttrs"]
 web-scraping = ["spec-ai-core/web-scraping"]
 integration-tests = ["spec-ai-core/integration-tests"]
-api = ["dep:spec-ai-api", "spec-ai-core/api"]
+api = ["dep:spec-ai-api", "spec-ai-core/api", "spec-ai-cli?/api"]
 cli = ["dep:spec-ai-cli"]
 axum-extra = ["api"]
 

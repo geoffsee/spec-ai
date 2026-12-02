@@ -13,6 +13,10 @@ use spec_ai_tui::{
 };
 
 pub fn render(state: &AppState, area: Rect, buf: &mut Buffer) {
+    let goal_height = state
+        .goal_panel
+        .as_ref()
+        .map_or(0, |lines| lines.len().min(8) as u16 + 2);
     let jobs_height = if state.jobs.is_empty() {
         0
     } else {
@@ -21,6 +25,7 @@ pub fn render(state: &AppState, area: Rect, buf: &mut Buffer) {
     let layout = Layout::vertical()
         .constraints([
             Constraint::Fill(1),
+            Constraint::Fixed(goal_height),
             Constraint::Fixed(jobs_height),
             Constraint::Fixed(6),
             Constraint::Fixed(3),
@@ -29,12 +34,34 @@ pub fn render(state: &AppState, area: Rect, buf: &mut Buffer) {
         .split(area);
 
     render_chat(state, layout[0], buf);
-    if jobs_height > 0 {
-        render_jobs(state, layout[1], buf);
+    if goal_height > 0 {
+        render_goal(state, layout[1], buf);
     }
-    render_input(state, layout[2], buf);
-    render_reasoning(state, layout[3], buf);
-    render_status(state, layout[4], buf);
+    if jobs_height > 0 {
+        render_jobs(state, layout[2], buf);
+    }
+    render_input(state, layout[3], buf);
+    render_reasoning(state, layout[4], buf);
+    render_status(state, layout[5], buf);
+}
+
+fn render_goal(state: &AppState, area: Rect, buf: &mut Buffer) {
+    let block = Block::bordered()
+        .title("Standing goal · /goal status · /goal pause · /goal resume")
+        .border_style(Style::new().fg(Color::Cyan));
+    Widget::render(&block, area, buf);
+    let inner = block.inner(area);
+    if let Some(lines) = &state.goal_panel {
+        for (row, line) in lines.iter().take(inner.height as usize).enumerate() {
+            let text: String = line.chars().take(inner.width as usize).collect();
+            buf.set_string(
+                inner.x,
+                inner.y + row as u16,
+                &text,
+                Style::new().fg(Color::White),
+            );
+        }
+    }
 }
 
 const JOBS_SHOWN: usize = 4;
@@ -404,7 +431,18 @@ fn render_reasoning(state: &AppState, area: Rect, buf: &mut Buffer) {
 }
 
 fn render_status(state: &AppState, area: Rect, buf: &mut Buffer) {
-    let mut left_sections = Vec::new();
+    let mut left_sections = vec![StatusSection::new(format!(
+        "Effort: {}",
+        state
+            .effort
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "default".into())
+    ))];
+    if state.plan_mode_active {
+        left_sections.push(
+            StatusSection::new("PLAN MODE ACTIVE").style(Style::new().fg(Color::Yellow).bold()),
+        );
+    }
     if state.yolo_mode_active {
         left_sections
             .push(StatusSection::new("YOLO MODE ACTIVE").style(Style::new().fg(Color::Red).bold()));

@@ -1,7 +1,13 @@
+pub mod a2a;
 pub mod agent;
 pub mod bootstrap_self;
 pub mod cli;
+pub mod clipboard;
 pub mod embeddings;
+pub mod export;
+pub mod files;
+pub mod goals;
+pub mod instructions;
 pub mod jobs;
 #[cfg(feature = "api")]
 pub mod mesh;

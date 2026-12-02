@@ -4,10 +4,23 @@
 # Default agent with advanced features
 default_agent = "default"
 
+# Standing goals share one token allowance; this is not an exact billing cap.
+[goals]
+default_budget_tokens = 200000
+max_turns = 20
+coordinate_concurrency = 2
+turn_reserve_tokens = 16000
+task_timeout_secs = 600
+
 [database]
-path = "~/.spec-ai/demo-agent_data.db"
+# Session catalog; project databases live in sibling projects/ directories.
+path = "~/.spec-ai/sessions.duckdb"
 
 [model]
+# Optional session default: low | medium | high | xhigh (restored on resume)
+# default_effort = "medium"
+# Optional model routes for providers without native reasoning_effort, e.g. Grok:
+# effort_routes = { low = "grok-4.7", medium = "grok-4.7", high = "grok-4.7", xhigh = "grok-4.7" }
 provider = "openai"
 model_name = "gpt-5"
 code_model = "gpt-5"     # Optional dedicated model for code-heavy tasks
@@ -22,6 +35,8 @@ temperature = 0.7
 
 # UI configuration
 [ui]
+# Clipboard fallback: auto (terminal only) | always | never; limit 100 KiB
+osc52 = "auto"
 # Theme: "default", "dark", "light"
 theme = "default"
 # Prompt string
@@ -208,3 +223,43 @@ memory_k = 10
 # Disable advanced features
 enable_graph = false
 fast_reasoning = false
+
+# Project skills are discovered from <project>/.agents/skills.
+[skills]
+enabled = true
+skills_dirs = ["./skills"]
+project_skills = true
+
+# Application servers override names in <project>/.agents/mcp.json.
+[mcp]
+enabled = true
+trust_project_servers = false # /mcp trust <name> saves project-scoped approval
+
+# Example application server (stdio); disabled entries are never launched.
+# [mcp.servers.example]
+# command = "example-mcp-server"
+# args = []
+# disabled = true
+
+# Streamable HTTP alternative; command/args/env must be omitted for HTTP.
+# [mcp.servers.remote]
+# url = "https://mcp.example.com/mcp"
+# headers = { "X-Api-Key" = "env:MCP_API_KEY" }
+# bearer_token_env = "MCP_TOKEN"
+# timeout_secs = 30 # 1..=3600; applies to connection and each request
+# disabled = true
+# MCP tools/resources/prompts are not available in plan mode.
+
+# Agent2Agent (A2A 1.0, JSON-RPC binding). Off unless [a2a.server] enabled = true.
+# Credentials are env:NAME references only; the server binds loopback by default
+# and requires a bearer token unless allow_unauthenticated_loopback = true.
+# Remote delegation needs a policy rule with action "a2a_delegate".
+# [a2a.server]
+# enabled = false
+# host = "127.0.0.1"
+# port = 8790
+# tokens = { alice = "env:SPEC_AI_A2A_ALICE_TOKEN" }
+#
+# [a2a.remotes.peer]
+# url = "http://127.0.0.1:8790"
+# auth = "env:SPEC_AI_A2A_PEER_TOKEN"

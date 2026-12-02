@@ -17,6 +17,27 @@ const DEFAULT_CONFIG: &str =
 /// Configuration file name
 const CONFIG_FILE_NAME: &str = "spec-ai.config.toml";
 
+#[cfg(test)]
+mod phase4_tests {
+    use super::*;
+    #[test]
+    fn samples_and_effort_settings_parse() {
+        for text in [
+            DEFAULT_CONFIG,
+            include_str!("../../../../spec-ai.config.toml"),
+            include_str!("../../../spec-ai/spec-ai.config.toml"),
+            include_str!("../../../spec-ai-tui-app/spec-ai.config.toml"),
+        ] {
+            let config: AppConfig = toml::from_str(text).unwrap();
+            assert_eq!(config.ui.osc52, Osc52Mode::Auto);
+        }
+        let config: AppConfig = toml::from_str("[model]\nprovider = 'mock'\ndefault_effort = 'xhigh'\neffort_routes = { high = 'grok-4.7' }\n[ui]\nprompt = '> '\ntheme = 'default'\nosc52 = 'never'").unwrap();
+        assert_eq!(config.model.default_effort, Some(Effort::XHigh));
+        assert_eq!(config.model.effort_routes[&Effort::High], "grok-4.7");
+        assert_eq!(config.ui.osc52, Osc52Mode::Never);
+    }
+}
+
 /// Top-level application configuration
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
@@ -59,6 +80,12 @@ pub struct AppConfig {
     /// Tool approval behavior for eligible tools
     #[serde(default)]
     pub approval: ApprovalConfig,
+    /// Standing goal and coordination settings
+    #[serde(default)]
+    pub goals: GoalsConfig,
+    /// Agent2Agent protocol server and remote agents
+    #[serde(default)]
+    pub a2a: crate::config::a2a::A2aConfig,
     /// Available agent profiles
     #[serde(default)]
     pub agents: HashMap<String, AgentProfile>,
@@ -164,6 +191,11 @@ impl AppConfig {
 
     /// Validate the configuration
     pub fn validate(&self) -> Result<()> {
+        for (name, server) in &self.mcp.servers {
+            server
+                .validate()
+                .map_err(|e| anyhow::anyhow!("MCP server '{name}': {e}"))?;
+        }
         // Validate model provider: must be non-empty and supported
         if self.model.provider.is_empty() {
             return Err(anyhow::anyhow!("Model provider cannot be empty"));
@@ -190,6 +222,7 @@ impl AppConfig {
 
         self.safety.validate()?;
         self.approval.validate()?;
+        self.a2a.validate()?;
 
         // Validate log level
         match self.logging.level.as_str() {
@@ -301,6 +334,9 @@ impl AppConfig {
             summary.push_str(&format!("Code Model: {}\n", code_model));
         }
         summary.push_str(&format!("Temperature: {}\n", self.model.temperature));
+        if let Some(effort) = self.model.default_effort {
+            summary.push_str(&format!("Default Effort: {}\n", effort));
+        }
         summary.push_str(&format!("Logging Level: {}\n", self.logging.level));
         summary.push_str(&format!("Approval Mode: {}\n", self.approval.mode.as_str()));
         summary.push_str(&format!("UI Theme: {}\n", self.ui.theme));
@@ -388,16 +424,71 @@ fn default_approval_mode() -> ApprovalMode {
 /// Database configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatabaseConfig {
-    /// Path to the database file
+    /// Path to the global session catalog. Project databases live in a
+    /// `projects/` directory beside it.
+    #[serde(default = "crate::persistence::storage::default_catalog_path")]
     pub path: PathBuf,
 }
 
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
-            path: PathBuf::from("spec-ai.duckdb"),
+            path: crate::persistence::storage::default_catalog_path(),
         }
     }
+}
+
+/// Reasoning effort requested for model calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    #[serde(rename = "xhigh")]
+    XHigh,
+}
+
+impl Effort {
+    pub const ALL: [Effort; 4] = [Effort::Low, Effort::Medium, Effort::High, Effort::XHigh];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::XHigh => "xhigh",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Effort::Low),
+            "medium" | "med" => Some(Effort::Medium),
+            "high" => Some(Effort::High),
+            "xhigh" | "x-high" | "extra-high" => Some(Effort::XHigh),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Effort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// When copy commands may fall back to the OSC 52 terminal clipboard sequence.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Osc52Mode {
+    /// Use OSC 52 only when the native clipboard fails and stderr is a terminal.
+    #[default]
+    Auto,
+    /// Always emit OSC 52 as well as trying the native clipboard.
+    Always,
+    /// Never emit OSC 52.
+    Never,
 }
 
 /// Model provider configuration
@@ -420,6 +511,12 @@ pub struct ModelConfig {
     /// Default temperature for model completions (0.0 to 2.0)
     #[serde(default = "default_temperature")]
     pub temperature: f32,
+    /// Effort used by new sessions until `/effort` changes it.
+    #[serde(default)]
+    pub default_effort: Option<Effort>,
+    /// Per-effort model name routes used instead of native effort controls.
+    #[serde(default)]
+    pub effort_routes: std::collections::BTreeMap<Effort, String>,
 }
 
 /// Recursion and cost safety configuration.
@@ -565,6 +662,62 @@ impl Default for SafetyConfig {
     }
 }
 
+/// Standing goal (`/goal`) and coordination (`/coordinate`) settings.
+///
+/// Token budgets are enforced from the usage ledger: provider-reported usage
+/// is exact, unreported usage is estimated from text sizes, so a budget is a
+/// guard rail rather than an exact billing limit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalsConfig {
+    /// Budget used when `/goal` or `/coordinate` is given no `--budget`.
+    #[serde(default = "default_goal_budget_tokens")]
+    pub default_budget_tokens: u64,
+    /// Upper bound on work/verify rounds before a goal pauses for review.
+    #[serde(default = "default_goal_max_turns")]
+    pub max_turns: usize,
+    /// Parallel tasks `/coordinate` runs at once unless `--concurrency` is given.
+    #[serde(default = "default_coordinate_concurrency")]
+    pub coordinate_concurrency: usize,
+    /// Tokens reserved from the goal ledger before each turn or task dispatch.
+    #[serde(default = "default_turn_reserve_tokens")]
+    pub turn_reserve_tokens: u64,
+    /// Wall-clock limit for each coordinated task job, in seconds.
+    #[serde(default = "default_task_timeout_secs")]
+    pub task_timeout_secs: u64,
+}
+
+fn default_goal_budget_tokens() -> u64 {
+    200_000
+}
+
+fn default_goal_max_turns() -> usize {
+    20
+}
+
+fn default_coordinate_concurrency() -> usize {
+    2
+}
+
+fn default_turn_reserve_tokens() -> u64 {
+    16_000
+}
+
+fn default_task_timeout_secs() -> u64 {
+    600
+}
+
+impl Default for GoalsConfig {
+    fn default() -> Self {
+        Self {
+            default_budget_tokens: default_goal_budget_tokens(),
+            max_turns: default_goal_max_turns(),
+            coordinate_concurrency: default_coordinate_concurrency(),
+            turn_reserve_tokens: default_turn_reserve_tokens(),
+            task_timeout_secs: default_task_timeout_secs(),
+        }
+    }
+}
+
 fn default_temperature() -> f32 {
     0.7
 }
@@ -578,6 +731,8 @@ impl Default for ModelConfig {
             embeddings_model: None,
             api_key_source: None,
             temperature: default_temperature(),
+            default_effort: None,
+            effort_routes: Default::default(),
         }
     }
 }
@@ -589,6 +744,9 @@ pub struct UiConfig {
     pub prompt: String,
     /// UI theme name
     pub theme: String,
+    /// OSC 52 clipboard fallback for /copy commands.
+    #[serde(default)]
+    pub osc52: Osc52Mode,
 }
 
 impl Default for UiConfig {
@@ -596,6 +754,7 @@ impl Default for UiConfig {
         Self {
             prompt: "> ".to_string(),
             theme: "default".to_string(),
+            osc52: Osc52Mode::default(),
         }
     }
 }
@@ -936,6 +1095,24 @@ mod tests {
     }
 
     #[test]
+    fn mcp_and_skills_settings_default_safely() {
+        let config: AppConfig =
+            toml::from_str("[model]\nprovider = 'mock'\n[mcp.servers.fs]\ncommand = 'mcp-fs'\n")
+                .unwrap();
+        assert!(!config.mcp.trust_project_servers);
+        assert!(!config.mcp.servers["fs"].disabled);
+        assert!(config.skills.project_skills);
+
+        let config: AppConfig = toml::from_str(
+            "[model]\nprovider = 'mock'\n[mcp]\ntrust_project_servers = true\n[mcp.servers.fs]\ncommand = 'mcp-fs'\ndisabled = true\n[skills]\nproject_skills = false\n",
+        )
+        .unwrap();
+        assert!(config.mcp.trust_project_servers);
+        assert!(config.mcp.servers["fs"].disabled);
+        assert!(!config.skills.project_skills);
+    }
+
+    #[test]
     fn app_config_parses_safety_section() {
         let toml = r#"
 [model]
@@ -1035,6 +1212,10 @@ pub struct SkillsConfig {
     /// Directories to scan for skills (SKILL.md files)
     #[serde(default = "default_skills_dirs")]
     pub skills_dirs: Vec<PathBuf>,
+
+    /// Also scan `<project root>/.agents/skills`
+    #[serde(default = "default_true")]
+    pub project_skills: bool,
 }
 
 fn default_skills_dirs() -> Vec<PathBuf> {
@@ -1046,6 +1227,7 @@ impl Default for SkillsConfig {
         Self {
             enabled: true,
             skills_dirs: default_skills_dirs(),
+            project_skills: true,
         }
     }
 }
@@ -1060,12 +1242,18 @@ pub struct McpConfig {
     /// Configuration for MCP servers
     #[serde(default)]
     pub servers: HashMap<String, McpServerConfig>,
+
+    /// Launch servers from `<project root>/.agents/mcp.json` without asking.
+    /// When false, each project server must be approved with `/mcp trust`.
+    #[serde(default)]
+    pub trust_project_servers: bool,
 }
 
 /// Configuration for an individual MCP server
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct McpServerConfig {
     /// Command to execute (stdio transport)
+    #[serde(default)]
     pub command: String,
 
     /// Arguments to pass to the command
@@ -1075,8 +1263,128 @@ pub struct McpServerConfig {
     /// Environment variables for the server process
     #[serde(default)]
     pub env: HashMap<String, String>,
+
+    /// Keep the server configured but never launch it
+    #[serde(default)]
+    pub disabled: bool,
+    /// Streamable HTTP endpoint; mutually exclusive with command.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Header values may be credential references (`env:NAME`).
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    /// Environment variable containing a bearer token, resolved at connect time.
+    #[serde(default)]
+    pub bearer_token_env: Option<String>,
+    /// Deadline for connection and each RPC.
+    #[serde(default = "default_mcp_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_mcp_timeout() -> u64 {
+    30
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            command: String::new(),
+            args: Vec::new(),
+            env: HashMap::new(),
+            disabled: false,
+            url: None,
+            headers: HashMap::new(),
+            bearer_token_env: None,
+            timeout_secs: default_mcp_timeout(),
+        }
+    }
+}
+
+impl std::fmt::Debug for McpServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpServerConfig")
+            .field(
+                "transport",
+                &if self.url.is_some() { "http" } else { "stdio" },
+            )
+            .field("credentials", &"[redacted]")
+            .field("timeout_secs", &self.timeout_secs)
+            .field("disabled", &self.disabled)
+            .finish()
+    }
+}
+
+impl McpServerConfig {
+    pub fn validate(&self) -> Result<()> {
+        let stdio = !self.command.trim().is_empty();
+        let http = self.url.as_ref().is_some_and(|u| !u.trim().is_empty());
+        if stdio == http {
+            anyhow::bail!("exactly one transport (command or url) is required");
+        }
+        if self.timeout_secs == 0 || self.timeout_secs > 3600 {
+            anyhow::bail!("timeout_secs must be in 1..=3600");
+        }
+        if http && (!self.args.is_empty() || !self.env.is_empty()) {
+            anyhow::bail!("args/env are only valid for stdio transport");
+        }
+        if stdio && (!self.headers.is_empty() || self.bearer_token_env.is_some()) {
+            anyhow::bail!("headers/bearer_token_env are only valid for HTTP transport");
+        }
+        if let Some(url) = &self.url
+            && !(url.starts_with("https://") || url.starts_with("http://"))
+        {
+            anyhow::bail!("url must use http or https");
+        }
+        Ok(())
+    }
 }
 
 fn default_true() -> bool {
     true
+}
+
+#[cfg(test)]
+mod mcp_config_tests {
+    use super::*;
+
+    #[test]
+    fn validates_exactly_one_transport_and_timeout() {
+        assert!(McpServerConfig::default().validate().is_err());
+        let mut config = McpServerConfig {
+            command: "fixture".into(),
+            ..Default::default()
+        };
+        assert!(config.validate().is_ok());
+        config.url = Some("https://example.com/mcp".into());
+        assert!(config.validate().is_err());
+        config.command.clear();
+        assert!(config.validate().is_ok());
+        config.timeout_secs = 0;
+        assert!(config.validate().is_err());
+        config.timeout_secs = 3601;
+        assert!(config.validate().is_err());
+        config.timeout_secs = 1;
+        config.args.push("invalid-for-http".into());
+        assert!(config.validate().is_err());
+        config.args.clear();
+        config.url = Some("file:///tmp/mcp".into());
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn credentials_are_redacted_from_debug_and_defaults_parse() {
+        let config: McpServerConfig = toml::from_str("url = 'https://example.com/mcp'\nheaders = { Authorization = 'secret-value' }\nbearer_token_env = 'SECRET_ENV'").unwrap();
+        assert_eq!(config.timeout_secs, 30);
+        assert!(!format!("{config:?}").contains("secret-value"));
+        assert!(!format!("{config:?}").contains("SECRET_ENV"));
+        for sample in [
+            include_str!("../../spec-ai.config.toml"),
+            include_str!("../../../../spec-ai.config.toml"),
+            include_str!("../../../spec-ai/spec-ai.config.toml"),
+            include_str!("../../../spec-ai-tui-app/spec-ai.config.toml"),
+        ] {
+            let defaults: AppConfig = toml::from_str(sample).unwrap();
+            assert!(defaults.mcp.enabled);
+        }
+    }
 }

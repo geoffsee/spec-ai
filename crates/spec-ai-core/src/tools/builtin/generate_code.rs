@@ -106,6 +106,7 @@ impl Tool for GenerateCodeTool {
             top_p: None,
             frequency_penalty: None,
             presence_penalty: None,
+            effort: context.effort,
         };
 
         if let Some(safety) = &context.safety {
@@ -115,12 +116,22 @@ impl Tool for GenerateCodeTool {
             }
         }
 
-        let response = self
-            .provider
-            .generate(prompt, &generation_config)
-            .await
-            .context("calling code model")?;
-
+        let response = match (&context.persistence, &context.session_id) {
+            (Some(p), Some(session)) => {
+                crate::agent::usage::generate(
+                    p,
+                    session,
+                    context.run_id.as_deref(),
+                    self.provider.as_ref(),
+                    crate::persistence::usage::UsagePurpose::Code,
+                    prompt,
+                    &generation_config,
+                )
+                .await
+            },
+            _ => self.provider.generate(prompt, &generation_config).await,
+        }
+        .context("calling code model")?;
         if let (Some(safety), Some(usage)) = (&context.safety, &response.usage) {
             if let Err(hit) = safety.record_token_usage(usage) {
                 return Ok(ToolResult::failure(hit.message));

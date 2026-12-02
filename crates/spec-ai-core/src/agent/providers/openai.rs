@@ -119,6 +119,14 @@ impl OpenAIProvider {
         self
     }
 
+    fn supports_effort(model: &str) -> bool {
+        let model = model.to_ascii_lowercase();
+        model.starts_with("gpt-5")
+            || model.starts_with("o1")
+            || model.starts_with("o3")
+            || model.starts_with("o4")
+    }
+
     fn model_requires_default_sampling(model: &str) -> bool {
         model.to_ascii_lowercase().starts_with("gpt-5")
     }
@@ -137,6 +145,16 @@ impl OpenAIProvider {
             }
         }
 
+        if let Some(effort) = config.effort.filter(|_| Self::supports_effort(model)) {
+            use async_openai::types::responses::ReasoningEffort;
+            let native = match effort {
+                crate::config::Effort::Low => ReasoningEffort::Low,
+                crate::config::Effort::Medium => ReasoningEffort::Medium,
+                crate::config::Effort::High => ReasoningEffort::High,
+                crate::config::Effort::XHigh => ReasoningEffort::Xhigh,
+            };
+            request_builder.reasoning_effort(native);
+        }
         if let Some(max_tokens) = config.max_tokens {
             request_builder.max_completion_tokens(max_tokens);
         }
@@ -267,6 +285,16 @@ impl Default for OpenAIProvider {
 
 #[async_trait]
 impl ModelProvider for OpenAIProvider {
+    fn supports_images(&self) -> bool {
+        true
+    }
+    fn model_name(&self) -> Option<String> {
+        Some(self.model.clone())
+    }
+    fn effort_control(&self) -> Option<String> {
+        Self::supports_effort(&self.model).then(|| "reasoning_effort".into())
+    }
+
     #[tracing::instrument(name = "gen_ai.openai.chat", skip_all, fields(gen_ai.system = "openai", gen_ai.operation.name = "stream"))]
     async fn generate_with_deltas(
         &self,
@@ -1141,5 +1169,26 @@ mod tests {
         assert_eq!(request.temperature, None);
         assert_eq!(request.top_p, None);
         assert_eq!(request.max_completion_tokens, Some(256));
+    }
+
+    #[test]
+    fn reasoning_effort_is_in_native_payload() {
+        for effort in crate::config::Effort::ALL {
+            let config = GenerationConfig {
+                effort: Some(effort),
+                ..Default::default()
+            };
+            let mut builder = CreateChatCompletionRequestArgs::default();
+            builder.model("gpt-5").messages(vec![test_message()]);
+            OpenAIProvider::apply_generation_config_for_model("gpt-5", &mut builder, &config);
+            let value = serde_json::to_value(builder.build().unwrap()).unwrap();
+            assert_eq!(value["reasoning_effort"], effort.as_str());
+        }
+        assert!(
+            OpenAIProvider::new()
+                .with_model("grok-4.7")
+                .effort_control()
+                .is_none()
+        );
     }
 }

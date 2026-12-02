@@ -124,6 +124,9 @@ impl LMStudioProvider {
 
 #[async_trait]
 impl ModelProvider for LMStudioProvider {
+    fn model_name(&self) -> Option<String> {
+        Some(self.model.clone())
+    }
     // A16: provider-level span.
     #[tracing::instrument(name = "gen_ai.lmstudio.chat", skip_all, fields(gen_ai.system = "lmstudio", gen_ai.operation.name = "chat"))]
     async fn generate(&self, prompt: &str, config: &GenerationConfig) -> Result<ModelResponse> {

@@ -218,7 +218,7 @@ fn submit_text(state: &mut AppState, backend_tx: &UnboundedSender<BackendRequest
         return;
     }
 
-    if matches!(trimmed, "/copy-convo" | "/copy-last") {
+    if matches!(trimmed, "/copy-convo" | "/copy-last" | "/copy") {
         let content = if trimmed == "/copy-convo" {
             Some(conversation_text(state))
         } else {
@@ -226,9 +226,11 @@ fn submit_text(state: &mut AppState, backend_tx: &UnboundedSender<BackendRequest
         };
 
         state.status = match content {
-            Some(content) if !content.is_empty() => match write_clipboard_text(&content) {
-                Ok(()) => format!("Status: copied {}", trimmed.trim_start_matches('/')),
-                Err(err) => format!("Status: clipboard error: {err}"),
+            Some(content) if !content.is_empty() => {
+                match spec_ai_core::clipboard::copy(&content, state.osc52) {
+                    Ok(message) => format!("Status: {message}"),
+                    Err(err) => format!("Status: clipboard error: {err}"),
+                }
             },
             _ => "Status: nothing to copy".to_string(),
         };
@@ -311,13 +313,6 @@ fn last_message_text(state: &AppState) -> Option<&str> {
         .rev()
         .find(|message| message.role == crate::models::ChatRole::Assistant)
         .map(|message| message.content.as_str())
-}
-
-fn write_clipboard_text(text: &str) -> Result<()> {
-    let mut clipboard = arboard::Clipboard::new().context("open clipboard")?;
-    clipboard
-        .set_text(text.to_string())
-        .context("copy text to clipboard")
 }
 
 fn read_clipboard_image() -> Result<Option<ImageAttachment>> {

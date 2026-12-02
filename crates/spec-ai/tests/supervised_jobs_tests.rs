@@ -110,7 +110,8 @@ fn harness_with(mode: ApprovalMode, deny_worker_tools: bool) -> Harness {
         admission: AdmissionConfig::default(),
         heartbeat_ms: 500,
     };
-    let runtime = JobRuntime::with_backend_config(persistence, work.clone(), config).unwrap();
+    let runtime =
+        JobRuntime::with_backend_config(persistence.clone(), work.clone(), config).unwrap();
     let mut app = AppConfig::default();
     app.agents.insert("helper".into(), AgentProfile::default());
     let mut policy = PolicyEngine::new();
@@ -141,6 +142,8 @@ fn harness_with(mode: ApprovalMode, deny_worker_tools: bool) -> Harness {
         agent_name: "parent".into(),
         session_id: "session-a".into(),
         provider: provider.clone(),
+        persistence,
+        effort: RwLock::new(None),
         tools: Arc::new(ToolRegistry::with_builtin_tools(None, None, None, vec![])),
         policy: RwLock::new(Arc::new(policy)),
         approval_override: RwLock::new(Some(mode)),
@@ -164,7 +167,7 @@ fn context(budget: &RunSafetyBudget, key: &str) -> ToolExecutionContext {
         delegation_depth: 0,
         invocation_key: Some(key.into()),
         run_id: Some("run-1".into()),
-        output_sink: None,
+        ..Default::default()
     }
 }
 
@@ -251,6 +254,17 @@ async fn test_agent_worker_runs_through_parent_authority_and_applies_artifact() 
     assert_eq!(record.usage.model_calls, 2);
     assert_eq!(record.usage.tool_calls, 1);
     assert_eq!(h.provider.calls.load(Ordering::SeqCst), 2);
+    let usage = h.services.persistence.list_usage("session-a").unwrap();
+    assert_eq!(
+        usage.len(),
+        2,
+        "parent records once; workers never double count"
+    );
+    assert!(
+        usage
+            .iter()
+            .all(|r| r.purpose == "delegated" && r.run_id.as_deref() == Some("run-1"))
+    );
 
     // The child wrote only inside its workspace, and the approval named the job.
     assert!(!h.work.join("out.txt").exists());

@@ -6223,20 +6223,29 @@ checksum = "0810a9f717d9828f475fe1f629f4c305c8464b7f496c3a854b58d29e65f4058e"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "futures",
+ "http 1.4.1",
+ "http-body 1.0.1",
+ "http-body-util",
  "pastey 0.2.3",
  "pin-project-lite",
  "process-wrap",
+ "rand 0.10.1",
+ "reqwest 0.13.4",
  "rmcp-macros",
  "schemars",
  "serde",
  "serde_json",
+ "sse-stream",
  "thiserror 2.0.18",
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "tower-service",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -6749,6 +6758,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_yaml"
+version = "0.9.34+deprecated"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
+dependencies = [
+ "indexmap",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml",
+]
+
+[[package]]
 name = "servo_arc"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6880,6 +6902,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
+name = "similar"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
+
+[[package]]
 name = "siphasher"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6957,6 +6985,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "spec-ai-a2a"
+version = "0.8.4"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "async-trait",
+ "axum",
+ "chrono",
+ "eventsource-stream",
+ "futures",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "spec-ai-config",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "spec-ai-api"
 version = "0.8.4"
 dependencies = [
@@ -6997,11 +7044,14 @@ name = "spec-ai-cli"
 version = "0.8.4"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "axum",
  "chrono",
  "clap",
  "futures",
  "reqwest 0.12.28",
  "serde_json",
+ "spec-ai-a2a",
  "spec-ai-api",
  "spec-ai-config",
  "spec-ai-core",
@@ -7009,6 +7059,7 @@ dependencies = [
  "spec-ai-policy",
  "spec-ai-sidecar",
  "spec-ai-tui-app",
+ "tempfile",
  "tokio",
  "toml 0.8.23",
  "tracing",
@@ -7066,9 +7117,11 @@ name = "spec-ai-core"
 version = "0.8.4"
 dependencies = [
  "anyhow",
+ "arboard",
  "async-openai",
  "async-stream",
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "blake3",
  "chrono",
@@ -7092,6 +7145,9 @@ dependencies = [
  "rodio",
  "serde",
  "serde_json",
+ "serde_yaml",
+ "similar",
+ "spec-ai-a2a",
  "spec-ai-config",
  "spec-ai-graph-sync",
  "spec-ai-knowledge-graph",
@@ -7581,6 +7637,19 @@ dependencies = [
  "thiserror 2.0.18",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "sse-stream"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c25ac7aff0abd1dbc474536e40416e1102c7dd9bfba0b9861c6d357f835dcfb4"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http-body 1.0.1",
+ "http-body-util",
+ "pin-project-lite",
 ]
 
 [[package]]
@@ -8683,6 +8752,12 @@ name = "unicode_categories"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39ec24b3121d976906ece63c9daad25b85969647682eee313cb5779fdd69e14e"
+
+[[package]]
+name = "unsafe-libyaml"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"

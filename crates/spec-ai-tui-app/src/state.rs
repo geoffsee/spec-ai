@@ -24,8 +24,11 @@ pub struct AppState {
     pub busy: bool,
     pub tick: u64,
     pub yolo_mode_active: bool,
+    pub plan_mode_active: bool,
     pub active_agent: Option<String>,
     pub active_model: Option<String>,
+    pub effort: Option<spec_ai_core::config::Effort>,
+    pub osc52: spec_ai_core::config::Osc52Mode,
     pub token_usage: Option<TokenUsage>,
     pub error: Option<String>,
     pub backend_rx: UnboundedReceiver<BackendEvent>,
@@ -34,6 +37,7 @@ pub struct AppState {
     pub pending_approval: Option<spec_ai_core::agent::output::ToolApprovalRequest>,
     /// Latest lifecycle notice per job, oldest first.
     pub jobs: Vec<spec_ai_supervisor::JobNotice>,
+    pub goal_panel: Option<Vec<String>>,
     /// Whether tool activity entries show full arguments and longer output.
     pub activities_expanded: bool,
     /// Index of the currently streaming assistant message, if any
@@ -55,8 +59,11 @@ impl AppState {
             busy: true,
             tick: 0,
             yolo_mode_active: false,
+            plan_mode_active: false,
             active_agent: None,
             active_model: None,
+            effort: None,
+            osc52: Default::default(),
             token_usage: None,
             error: None,
             backend_rx,
@@ -64,6 +71,7 @@ impl AppState {
             pending_images: Vec::new(),
             pending_approval: None,
             jobs: Vec::new(),
+            goal_panel: None,
             activities_expanded: false,
             streaming_message_idx: None,
         }
@@ -77,6 +85,11 @@ impl AppState {
 
     fn apply_backend_event(&mut self, event: BackendEvent) {
         match event {
+            BackendEvent::GoalUpdate { lines } => self.goal_panel = lines,
+            BackendEvent::Preferences { effort, osc52 } => {
+                self.effort = effort;
+                self.osc52 = osc52;
+            },
             BackendEvent::ApprovalRequested { request } => {
                 self.status = format!(
                     "Approve {}? Press y to allow, n or Esc to deny.",
@@ -179,6 +192,7 @@ impl AppState {
                 agent,
                 active_model,
                 yolo_mode_active,
+                plan_mode_active,
                 messages,
                 reasoning,
                 token_usage,
@@ -187,6 +201,7 @@ impl AppState {
                 self.active_agent = agent;
                 self.active_model = active_model;
                 self.yolo_mode_active = yolo_mode_active;
+                self.plan_mode_active = plan_mode_active;
                 self.streaming_message_idx = None;
                 self.pending_approval = None;
                 self.token_usage = token_usage;
@@ -431,6 +446,21 @@ fn default_reasoning() -> Vec<String> {
 fn default_slash_commands() -> Vec<SlashCommand> {
     vec![
         SlashCommand::new("help", "Show available commands"),
+        SlashCommand::new("a2a", "Remote agents: agents|card|send|tasks|cancel"),
+        SlashCommand::new("plan", "Read-only planning (/plan [objective]|off)"),
+        SlashCommand::new(
+            "goal",
+            "Standing goal (/goal objective|status|pause|resume|clear)",
+        ),
+        SlashCommand::new(
+            "coordinate",
+            "Coordinate agents (/coordinate objective --concurrency N)",
+        ),
+        SlashCommand::new(
+            "mcp",
+            "MCP servers: tools|prompts|prompt|resources|read|trust|untrust",
+        ),
+        SlashCommand::new("skills", "List skills and skipped-file warnings"),
         SlashCommand::new("config", "Reload or show config (/config reload|show)"),
         SlashCommand::new("policy", "Reload policies"),
         SlashCommand::new("agents", "List configured agents"),
@@ -439,6 +469,11 @@ fn default_slash_commands() -> Vec<SlashCommand> {
         SlashCommand::new("model", "Show or switch model name"),
         SlashCommand::new("memory", "Show recent memory (/memory show [n])"),
         SlashCommand::new("session", "Session actions (/session new|list|switch)"),
+        SlashCommand::new("resume", "List or restore saved sessions (/resume [id])"),
+        SlashCommand::new("diff", "Show tracked file changes and repository changes"),
+        SlashCommand::new("undo", "Revert the latest file checkpoint (/undo [n|list])"),
+        SlashCommand::new("checkpoints", "List this session's file checkpoints"),
+        SlashCommand::new("review", "Read-only review (/review [path|rev-range])"),
         SlashCommand::new("graph", "Graph tools (/graph status|show|clear)"),
         SlashCommand::new("sync", "List sync-enabled graphs"),
         SlashCommand::new("init", "Bootstrap knowledge graph (first command only)"),
@@ -453,6 +488,15 @@ fn default_slash_commands() -> Vec<SlashCommand> {
             "Run a spec file (/spec run examples/specs/smoke.spec)",
         ),
         SlashCommand::new("speak", "Toggle spoken responses"),
+        SlashCommand::new("usage", "Model usage (/usage session|project|all)"),
+        SlashCommand::new("effort", "Reasoning effort (/effort low|medium|high|xhigh)"),
+        SlashCommand::new("compact", "Compact context without deleting history"),
+        SlashCommand::new("fork", "Copy context to a new session (/fork [name])"),
+        SlashCommand::new(
+            "export",
+            "Export all history (/export path --format markdown|json)",
+        ),
+        SlashCommand::new("copy", "Copy the last assistant response"),
         SlashCommand::new("copy-convo", "Copy the full conversation"),
         SlashCommand::new("copy-last", "Copy the last assistant response"),
     ]
@@ -537,6 +581,20 @@ mod tests {
     }
 
     #[test]
+    fn goal_updates_and_completions_are_available() {
+        let mut state = create_test_state();
+        state.apply_backend_event(BackendEvent::GoalUpdate {
+            lines: Some(vec!["Objective".into(), "Goal Paused".into()]),
+        });
+        assert_eq!(state.goal_panel.as_ref().unwrap()[1], "Goal Paused");
+        for name in ["goal", "coordinate"] {
+            assert!(state.slash_commands.iter().any(|c| c.name == name));
+        }
+        state.apply_backend_event(BackendEvent::GoalUpdate { lines: None });
+        assert!(state.goal_panel.is_none());
+    }
+
+    #[test]
     fn job_follow_up_shows_notice_and_marks_busy() {
         let mut state = create_test_state();
         state.busy = false;
@@ -553,6 +611,32 @@ mod tests {
     }
 
     #[test]
+    fn preferences_and_phase4_completions_are_available() {
+        let mut state = create_test_state();
+        state.apply_backend_event(BackendEvent::Preferences {
+            effort: Some(spec_ai_core::config::Effort::High),
+            osc52: spec_ai_core::config::Osc52Mode::Never,
+        });
+        assert_eq!(state.effort, Some(spec_ai_core::config::Effort::High));
+        assert_eq!(state.osc52, spec_ai_core::config::Osc52Mode::Never);
+        for name in [
+            "usage",
+            "effort",
+            "compact",
+            "fork",
+            "export",
+            "copy",
+            "copy-last",
+            "copy-convo",
+        ] {
+            assert!(
+                state.slash_commands.iter().any(|c| c.name == name),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn initialized_discards_activities_and_streaming_placeholder() {
         let mut state = create_test_state();
         state.apply_backend_event(BackendEvent::ActivityStarted {
@@ -564,6 +648,7 @@ mod tests {
             agent: None,
             active_model: None,
             yolo_mode_active: false,
+            plan_mode_active: false,
             messages: vec![make_test_message(MessageRole::Assistant, "Persisted")],
             reasoning: vec![],
             token_usage: None,
@@ -818,6 +903,7 @@ mod tests {
             agent: Some("test-agent".to_string()),
             active_model: Some("openai/gpt-5".to_string()),
             yolo_mode_active: true,
+            plan_mode_active: false,
             messages: vec![],
             reasoning: vec![],
             token_usage: None,
@@ -836,6 +922,7 @@ mod tests {
             agent: None,
             active_model: None,
             yolo_mode_active: false,
+            plan_mode_active: false,
             messages: vec![],
             reasoning: vec![],
             token_usage: None,
@@ -853,6 +940,7 @@ mod tests {
             agent: None,
             active_model: None,
             yolo_mode_active: false,
+            plan_mode_active: false,
             messages: vec![],
             reasoning: custom_reasoning.clone(),
             token_usage: None,

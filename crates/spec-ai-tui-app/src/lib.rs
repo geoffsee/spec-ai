@@ -78,10 +78,21 @@ pub async fn run_tui_with_overrides(
     engine: Option<EngineType>,
     approval_override: Option<ApprovalMode>,
 ) -> Result<()> {
+    run_tui_with_options(config_path, engine, approval_override, None).await
+}
+
+/// Run the TUI, optionally resuming a saved session by ID.
+pub async fn run_tui_with_options(
+    config_path: Option<PathBuf>,
+    engine: Option<EngineType>,
+    approval_override: Option<ApprovalMode>,
+    resume: Option<String>,
+) -> Result<()> {
     let _span = tracing::info_span!("tui.turn").entered();
     spec_ai_core::tools::builtin::set_frontend_owns_terminal(true);
-    let backend = spawn_backend(config_path, engine, approval_override)?;
+    let backend = spawn_backend(config_path, engine, approval_override, resume)?;
     let request_tx = backend.request_tx.clone();
+    let exit_summary = backend.exit_summary.clone();
     let app = SpecAiTuiApp::new(backend);
     let mut runner = AppRunner::new(app)?;
     let result = runner.run().await;
@@ -89,6 +100,10 @@ pub async fn run_tui_with_overrides(
     let (done, wait) = tokio::sync::oneshot::channel();
     if request_tx.send(BackendRequest::Shutdown { done }).is_ok() {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(15), wait).await;
+    }
+    // The runner has restored the terminal, so this stays visible after exit.
+    if let Some(summary) = exit_summary.lock().unwrap().take() {
+        eprintln!("{summary}");
     }
     result?;
     Ok(())

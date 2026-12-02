@@ -172,10 +172,13 @@ mod tests {
                 embeddings_model: None,
                 api_key_source: None,
                 temperature: 0.5,
+                default_effort: None,
+                effort_routes: Default::default(),
             },
             ui: UiConfig {
                 prompt: "> ".to_string(),
                 theme: "default".to_string(),
+                osc52: Default::default(),
             },
             logging: LoggingConfig {
                 level: "info".to_string(),
@@ -189,6 +192,8 @@ mod tests {
             auth: AuthConfig::default(),
             safety: SafetyConfig::default(),
             approval: Default::default(),
+            goals: Default::default(),
+            a2a: Default::default(),
             agents: HashMap::new(),
             default_agent: None,
         }

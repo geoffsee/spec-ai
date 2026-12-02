@@ -193,6 +193,10 @@ impl Tool for WebScraperTool {
         "web_scraper"
     }
 
+    fn is_read_only(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Scrapes web pages and extracts their content, including text, title, and optionally links. \
          Useful for extracting information from specific URLs."

@@ -9,6 +9,7 @@ Users can configure policy and approval controls for tool execution, persist
 agent state, and enable capabilities such as a knowledge graph, multi-agent
 coordination, and an HTTP API.
 
+
 ## Getting Started
 
 You will need the Rust toolchain specified in [`rust-toolchain.toml`](rust-toolchain.toml).
@@ -63,6 +64,257 @@ cargo run -p spec-ai --features bundled -- --config ./my-config.toml run my-task
 
 See [`spec-ai.config.toml`](spec-ai.config.toml) for provider options,
 credentials, agent profiles, and other settings.
+
+## Usage, effort and conversation tools
+
+- `/usage [session|project|all]` groups persisted model calls by provider/model.
+  Missing provider counts are estimated as UTF-8 bytes / 4 (rounded up).
+  `all` includes the current project once and reads other catalog projects
+  read-only; locked, unavailable, and pre-usage databases are reported as skipped.
+- `/effort low|medium|high|xhigh` persists a session setting; bare `/effort`
+  shows it. OpenAI reasoning models receive `reasoning_effort`; other providers
+  use an optional `[model].effort_routes` model map or report “no effect”.
+  `[model].default_effort` sets the initial default. Effort appears in both frontends.
+- `/compact [instructions]` summarizes the complete active context, preserving
+  instruction provenance and goal state. It never deletes history or splits
+  tool call/result pairs; failed summaries leave context unchanged.
+- `/fork [name]` copies conversation context into a new session and switches
+  to it. Jobs, checkpoints, and autonomous execution state are not copied.
+- `/export <path> [--format markdown|json] [--force]` atomically exports all
+  stored messages, marked compaction summaries, tool calls/results, metadata,
+  and usage totals. It refuses overwrite without `--force`. Reasoning,
+  credential fields, known credential patterns, and secret environment values
+  are excluded; review exports before sharing because arbitrary secrets in
+  unlabelled prose cannot be reliably identified.
+- `/copy` (alias `/copy-last`) copies the last assistant response without a
+  model call; `/copy-convo` copies conversation. Native clipboard is tried
+  first, then OSC52 according to `[ui].osc52 = "auto" | "always" | "never"`.
+  OSC52 is limited to 100 KiB and requires terminal support; use `/export`
+  for larger content.
+
+These context commands remain available in read-only plan mode. Export is an
+explicit user action, not a model tool.
+
+## MCP servers
+
+MCP supports stdio and Streamable HTTP. Each server needs exactly one of
+`command` or `url`; `timeout_secs` defaults to 30 (range 1–3600).
+
+```toml
+[mcp]
+enabled = true
+trust_project_servers = false
+
+[mcp.servers.local]
+command = "example-mcp-server"
+args = []
+
+[mcp.servers.remote]
+url = "https://mcp.example.com/mcp"
+headers = { "X-Api-Key" = "env:MCP_API_KEY" }
+bearer_token_env = "MCP_TOKEN"
+timeout_secs = 30
+```
+
+Header and stdio environment values may use `env:NAME`; references are resolved
+at connection time. Use environment references for secrets. HTTP redirects are
+disabled and URLs must not include credentials, query strings or fragments.
+Transport errors redact remote details; child stderr is not forwarded.
+Raw rmcp wire diagnostics are suppressed even with trace logging. Known
+credential plaintext echoed in results is scrubbed before display/persistence.
+
+Project `.agents/mcp.json` accepts the same server fields under `mcpServers`.
+Project servers require `/mcp trust <name>` and a restart unless explicitly
+enabled by `trust_project_servers`. Application entries override project names.
+Approval fingerprints include URLs and header names, not header values.
+`/mcp untrust <name>` revokes approval; restart to disconnect.
+
+- `/mcp` shows configured servers and trust state.
+- `/mcp tools [server]`, `/mcp prompts [server]`, `/mcp resources [server]`
+  discover all pages, including resource templates.
+- `/mcp prompt <server> <name> [k=v...]` fetches untrusted prompt messages.
+- `/mcp read <server> <uri>` reads a resource.
+
+Tools use `mcp__<server>__<tool>` names (sanitized, capped at 64 bytes with a hash
+when necessary) and never replace built-ins. Connected servers also register
+`mcp_list_resources`, `mcp_read_resource`, `mcp_list_prompts` and `mcp_get_prompt`.
+All MCP operations, **including resource reads**, are denied in plan mode:
+remote implementations are arbitrary code, not guaranteed read-only.
+
+Each request has a timeout. Dropping a call sends a cancellation notification;
+remote cancellation is best-effort and does not undo side effects. The next call
+after a broken connection makes one reconnect attempt after a short backoff and
+rediscovers tools; failed calls are never replayed. Exit closes connections.
+
+Text, images, embedded resources and structured results are persisted with
+backward-compatible tool rows. Blocks are limited to 5 MB, results to 20 MB/100
+blocks, with omission notes. Binary blocks over 64 KiB move into the project's
+content-addressed `blobs/` directory. The TUI shows MIME/size/URI placeholders;
+OpenAI and Anthropic receive supported image attachments; other adapters show
+an explicit unsupported-image fallback. Anthropic attachment streaming is
+buffered through its tool-capable generation path.
+
+## Standing goals and coordination
+
+`/goal <objective> [--budget N]` starts one persistent goal per session.
+It plans a checklist, runs bounded turns, and verifies recorded tool results
+before marking the objective complete. Claims alone do not count as evidence;
+failed verification returns to work with notes.
+
+- `/goal status` shows the checklist, elapsed active time, usage, and notes.
+  The TUI also shows a live goal panel; the legacy REPL prints progress lines.
+- `/goal pause` stops new work and cancels owned jobs. Ordinary user messages
+  pause the goal with reason `user intervention`. Interrupted side effects
+  are recorded as uncertain and surfaced on resume, not silently replayed.
+- `/goal resume [--budget <new-total>]` explicitly continues a paused goal.
+  A higher budget raises the total without resetting prior usage. An exhausted
+  goal needs a higher total before it can resume.
+- `/goal clear` leaves goal mode but keeps its audit history. A new goal stops
+  and replaces the previous controller. Session resume restores working goals
+  as Paused and never automatically launches them.
+
+The goal-wide ledger reserves tokens before dispatch, clamps output limits,
+and pauses with `budget exhausted` when no allowance remains. Provider-reported
+usage and estimated usage are distinguished. Reservations and estimates are
+conservative execution controls, **not exact provider billing limits**; prompt
+growth, missing usage counts, and interrupted calls can make actual costs differ.
+
+`/coordinate <objective> [--budget N] [--concurrency N]` asks for a JSON task
+DAG using configured agents. Cycles and unknown agents are rejected. Ready
+tasks run as jobs in scoped workspaces with bounded concurrency and one shared
+budget. Results are merged serially through FileService: each file's baseline
+hash must still match, so overlapping or intervening edits block the merge
+and pause the goal rather than overwrite user work. Inspect and resolve the
+conflict before resuming. Failed dependencies block downstream tasks and pause
+coordination; completed tasks are not dispatched again. Tool approvals still
+go to the user. `/switch` retains its ordinary single-agent behavior.
+
+In `/plan` mode, `/goal` is restricted to read-only tools and `/coordinate`
+is refused. Configure defaults with `[goals]`:
+
+```toml
+[goals]
+default_budget_tokens = 200000
+max_turns = 20
+coordinate_concurrency = 2
+turn_reserve_tokens = 16000
+task_timeout_secs = 600
+```
+
+## A2A Interoperability
+
+spec-ai implements the [Agent2Agent protocol 1.0.0](https://a2a-protocol.org/v1.0.0/specification/) JSON-RPC binding in the isolated `spec-ai-a2a` crate. Only JSON-RPC is advertised; push notifications and the extended agent card are not, and their methods return `PushNotificationNotSupportedError` (-32003) and `ExtendedAgentCardNotConfiguredError` (-32007).
+
+Serve the configured agent (off unless enabled):
+
+```toml
+[a2a.server]
+enabled = true
+host = "127.0.0.1"          # loopback only
+port = 8790
+tokens = { alice = "env:SPEC_AI_A2A_ALICE_TOKEN" }   # principal -> credential reference
+```
+
+```bash
+SPEC_AI_A2A_ALICE_TOKEN=... spec-ai a2a serve
+```
+
+- The card is at `/.well-known/agent-card.json`; JSON-RPC is `POST /a2a` with `A2A-Version: 1.0`.
+- Every RPC needs `Authorization: Bearer <token>`: a configured token, or a token signed with `[auth] token_secret` when `[auth] enabled = true`. Unauthenticated serving requires `allow_unauthenticated_loopback = true`.
+- Tasks belong to the principal that created them; other principals get `TaskNotFoundError`. A repeated `messageId` returns the original task.
+- Served tasks run under the agent profile (`agent`, default `default_agent`) in their own session, with ask-mode approvals denied (no one can approve remotely), the `[safety]` limits, a `task_timeout_secs` limit, and usage recorded with purpose `a2a`.
+- After a restart, unfinished served tasks become `TASK_STATE_FAILED` and are never replayed.
+
+Call remote agents:
+
+```toml
+[a2a.remotes.peer]
+url = "https://peer.example.com"     # HTTPS, or HTTP on loopback
+auth = "env:SPEC_AI_A2A_PEER_TOKEN"  # sent as Bearer, or in api_key_header
+```
+
+- `/a2a agents`, `/a2a card <name>`, `/a2a send <name> <text>`, `/a2a tasks [name]`, `/a2a cancel <name> <task-id>`.
+- Remote names may be assigned to `/coordinate` tasks. Only the task instruction is sent. Delegation needs a policy rule allowing action `a2a_delegate` on the remote name, plus approval unless approvals are `allow_all`; the token reservation comes from the goal ledger, and usage is estimated because remotes do not report it.
+- Plan mode refuses `/a2a send`, `/a2a cancel`, and remote delegation.
+- Saved remote tasks that were not finished are polled with `GetTask` and never resent.
+
+## Sessions and storage
+
+Sessions are saved per project, using the nearest ancestor with a `.git` entry,
+or the current directory if there is none. The default catalog is
+`~/.spec-ai/sessions.duckdb`; project databases, job files and blobs live under
+the sibling `projects/` directory. `[database].path` configures the catalog, not
+a shared conversation database. Different projects can run concurrently.
+Only one process can own a project's database at a time.
+
+On exit, the CLI and TUI print the session ID and a resume command:
+
+```sh
+spec-ai resume <session-id>
+spec-ai --config ./my-config.toml resume <session-id>
+spec-ai --mode legacy resume <session-id>
+```
+
+Resume finds the saved project from any directory and restores recent history.
+Interrupted background jobs are reported, never automatically restarted.
+Use `/session list` or `/resume` to list the current project's sessions,
+`/session new [id]` to start one, and `/resume <id>` or
+`/session switch <id>` to restore one. Sessions in other projects display the
+command needed to reopen them.
+
+Old single-file databases are not migrated. To remove unused old Spec-AI
+databases, inspect the dry run first, then confirm deletion:
+
+```sh
+spec-ai storage reset
+spec-ai storage reset --yes
+# Include an old custom database:
+spec-ai storage reset /absolute/path/old.db
+spec-ai storage reset --yes /absolute/path/old.db
+```
+
+Reset keeps open databases, non-Spec-AI files, and project-layout storage.
+Deleting an old database also removes its WAL and permanently loses its history.
+
+## File edits, undo, diff and review
+
+The built-in `file_read`, `file_write` and `file_edit` tools share safety rules:
+
+- Overwriting or editing an existing file requires a full `file_read` of it in
+  the same session, and the file must not have changed since that read.
+  Reads with `head`, `tail`, `offset` or `limit` do not count. Creating a new
+  file and appending do not need a prior read.
+- `file_edit` replaces an exact `old_string` with `new_string`. It fails when
+  the text is missing or matches a different number of times than
+  `expected_replacements` (default 1); `replace_all` replaces every match.
+- Writes stay inside the project root. Paths that leave it through `..` or a
+  symbolic link are rejected before any directory is created.
+- Replacements go through a temporary file in the same directory, are synced
+  to disk and renamed over the original, keeping its permissions. A failed
+  write leaves the original file untouched.
+
+Each agent turn that changes files records a checkpoint in the project
+database with the content before and after the turn:
+
+- `/diff` shows this session's checkpoints as unified diffs, followed by the
+  repository's staged, unstaged and untracked changes. It never stages
+  anything; outside a git repository only the checkpoints are shown.
+- `/undo` reverts the most recent checkpoint; run it again to step further
+  back. `/undo <n>` reverts a specific checkpoint, and `/undo list` (or
+  `/checkpoints`) lists them. Files created by a checkpoint are removed.
+  Undo first checks that every file still matches what the checkpoint wrote;
+  if you edited one since, nothing is restored and the changed files are
+  listed.
+- `/review` reviews the current changes, `/review <path>` a file or
+  directory, and `/review <rev-range>` (for example `HEAD~3..HEAD`) a range of
+  commits. The review is a separate agent run limited to read-only tools
+  (`file_read`, `file_extract`, `grep`, `rg`, `search`), so it cannot modify
+  the project. Its findings are shown as output and are not added to the
+  conversation.
+
+Undo only covers changes made through the built-in file tools. Side effects of
+`shell`, `bash`, MCP or plugin tools, and job artifacts applied to the
+project, are not recorded and cannot be undone.
 
 ## Contributing
 
@@ -151,3 +403,72 @@ bug reports, and feature proposals. Pull requests are welcome on
 The workspace package metadata declares this project as dual-licensed under
 [MIT](https://opensource.org/license/mit) or
 [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+
+## Project instructions, skills, MCP, and planning
+
+Place project guidance in `AGENTS.md` and/or `.agents/AGENTS.md`. Root guidance
+is included in the system prompt. Before a built-in file/search tool works in
+a subdirectory, the agent receives guidance from its ancestors, root first,
+then closer directories; `AGENTS.md` precedes `.agents/AGENTS.md` at each level.
+The first targeted call is deferred so the model can read new instructions
+before repeating it. Each file is delivered once per content version per turn,
+with its path and BLAKE3 provenance. Sibling directories do not apply; edits
+are picked up automatically. Files over 32 KiB are truncated with a notice.
+
+Project skills live in `.agents/skills/<skill>/SKILL.md`, alongside configured
+`skills.skills_dirs`. `skills.project_skills = false` disables project discovery.
+Skills normally have YAML frontmatter:
+
+```markdown
+---
+name: investigate
+description: |
+  Inspect code and propose a tested change.
+allowed-tools: file_read rg
+---
+# Investigate
+Read the relevant code before proposing changes.
+```
+
+Activation returns only the Markdown body. Legacy files without frontmatter
+still use their first heading and paragraph as metadata. Invalid YAML or missing
+`name`/`description` skips a skill with a warning; `/skills` lists skills and
+warnings. `allowed-tools` is metadata, not an authorization grant.
+
+Project MCP definitions use `<project>/.agents/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "example": {
+      "command": "example-mcp-server",
+      "args": [],
+      "env": {},
+      "disabled": false
+    }
+  }
+}
+```
+
+Application `[mcp.servers.*]` entries win name collisions. `disabled: true` is
+honored from either source. `/mcp` lists definitions, source, and trust state.
+Project servers are **not launched by default**. Review a definition and use
+`/mcp trust <name>` to persist project-scoped approval, then restart to load it.
+Approval is tied to the exact command, arguments, and environment; changing them
+requires renewed approval. `/mcp untrust <name>` revokes approval for future
+startup (restart to disconnect a running server). Setting
+`mcp.trust_project_servers = true` trusts all project definitions; keep it false
+for untrusted repositories. Malformed JSON is warned about and ignored.
+Only stdio/command servers are supported.
+
+`/plan [objective]` enables read-only planning; with an objective it immediately
+asks the agent for a plan. The prompt and TUI status bar display
+`PLAN MODE ACTIVE`. Only `/plan off` leaves the mode; ordinary messages,
+model/agent switches, and new sessions cannot disable it. A conservative
+allowlist plus per-tool read-only classification is enforced before approval
+and at registry/job execution boundaries. File writes/edits, shell commands,
+unknown tools, plugins, MCP calls, job submissions, and artifact application
+are denied even with `allow_all`/YOLO approval. Read-only file/search tools and
+graph query operations remain eligible under the usual policy/approval rules.
+Planning does not prevent conversation/telemetry persistence and does not
+terminate commands already executing when the mode was entered.

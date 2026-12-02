@@ -86,6 +86,8 @@ impl Tool for PluginToolAdapter {
             success: result.success,
             output: result.output.to_string(),
             error: result.error.map(|e| e.to_string()).into_option(),
+            content: Vec::new(),
+            structured_content: None,
         })
     }
 }
@@ -115,6 +117,8 @@ mod tests {
             success: plugin_result.success,
             output: plugin_result.output.to_string(),
             error: plugin_result.error.map(|e| e.to_string()).into_option(),
+            content: Vec::new(),
+            structured_content: None,
         };
         assert!(result.success);
         assert_eq!(result.output, "test output");
@@ -126,6 +130,8 @@ mod tests {
             success: plugin_result.success,
             output: plugin_result.output.to_string(),
             error: plugin_result.error.map(|e| e.to_string()).into_option(),
+            content: Vec::new(),
+            structured_content: None,
         };
         assert!(!result.success);
         assert_eq!(result.error, Some("test error".to_string()));

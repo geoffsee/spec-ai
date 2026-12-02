@@ -176,7 +176,7 @@ fn generate_instance_id() -> String {
 }
 
 /// Expand tilde in path to home directory.
-fn expand_tilde(path: &Path) -> Result<PathBuf> {
+pub fn expand_tilde(path: &Path) -> Result<PathBuf> {
     let path_str = path.to_string_lossy();
     if path_str == "~" {
         let base = BaseDirs::new().context("base directories not available")?;

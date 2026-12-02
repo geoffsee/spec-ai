@@ -5,7 +5,7 @@ use std::sync::Arc;
 use spec_ai_api::api::mesh::MeshClient;
 use spec_ai_api::api::server::{ApiConfig, ApiServer};
 use spec_ai_config::config::{AgentRegistry, AppConfig};
-use spec_ai_config::persistence::Persistence;
+use spec_ai_config::persistence::storage::open_project_for_dir;
 use spec_ai_core::embeddings::EmbeddingsClient;
 use spec_ai_core::tools::ToolRegistry;
 use tracing::Instrument;
@@ -124,8 +124,10 @@ async fn start_server_inner(
         AppConfig::load()?
     };
 
-    // Initialize persistence
-    let persistence = Persistence::new(&app_config.database.path)?;
+    // The project store must stay alive while the server runs: it holds the
+    // project database owner lock.
+    let (_project_store, persistence) =
+        open_project_for_dir(&app_config.database, &std::env::current_dir()?)?;
 
     // Initialize embeddings client if configured
     let embeddings = if let Some(embeddings_model) = &app_config.model.embeddings_model {
@@ -160,11 +162,26 @@ async fn start_server_inner(
         Some(Arc::new(persistence.clone())),
         embeddings,
         None,
-        app_config.skills.skills_dirs.clone(),
+        spec_ai_core::agent::skills::effective_skills_dirs(
+            &app_config.skills,
+            persistence.project_root(),
+        ),
     );
 
     // Load MCP tools if configured
-    tool_registry.load_mcp_servers(&app_config.mcp).await?;
+    let trusted = persistence
+        .project_storage_dir()
+        .map(|dir| spec_ai_core::tools::project_mcp::McpTrustStore::in_dir(dir).load())
+        .unwrap_or_default();
+    let mcp = spec_ai_core::tools::project_mcp::resolve(
+        &app_config.mcp,
+        persistence.project_root(),
+        &trusted,
+    );
+    if let Some(notice) = mcp.startup_notice() {
+        tracing::warn!("{notice}");
+    }
+    tool_registry.load_mcp_servers(&mcp.launch).await?;
 
     let tool_registry = Arc::new(tool_registry);
 
@@ -265,8 +282,10 @@ pub async fn start_mesh_member(
         AppConfig::load()?
     };
 
-    // Initialize persistence
-    let persistence = Persistence::new(&app_config.database.path)?;
+    // The project store must stay alive while the server runs: it holds the
+    // project database owner lock.
+    let (_project_store, persistence) =
+        open_project_for_dir(&app_config.database, &std::env::current_dir()?)?;
 
     // Initialize embeddings client if configured
     let embeddings = if let Some(embeddings_model) = &app_config.model.embeddings_model {
@@ -300,11 +319,26 @@ pub async fn start_mesh_member(
         Some(Arc::new(persistence.clone())),
         embeddings,
         None,
-        app_config.skills.skills_dirs.clone(),
+        spec_ai_core::agent::skills::effective_skills_dirs(
+            &app_config.skills,
+            persistence.project_root(),
+        ),
     );
 
     // Load MCP tools if configured
-    tool_registry.load_mcp_servers(&app_config.mcp).await?;
+    let trusted = persistence
+        .project_storage_dir()
+        .map(|dir| spec_ai_core::tools::project_mcp::McpTrustStore::in_dir(dir).load())
+        .unwrap_or_default();
+    let mcp = spec_ai_core::tools::project_mcp::resolve(
+        &app_config.mcp,
+        persistence.project_root(),
+        &trusted,
+    );
+    if let Some(notice) = mcp.startup_notice() {
+        tracing::warn!("{notice}");
+    }
+    tool_registry.load_mcp_servers(&mcp.launch).await?;
 
     let tool_registry = Arc::new(tool_registry);
 

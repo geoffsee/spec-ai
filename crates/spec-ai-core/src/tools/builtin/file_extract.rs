@@ -54,6 +54,10 @@ impl Tool for FileExtractTool {
         "file_extract"
     }
 
+    fn is_read_only(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Extracts text from text files and PDFs, and performs local OCR on images with Nemotron OCR v2"
     }

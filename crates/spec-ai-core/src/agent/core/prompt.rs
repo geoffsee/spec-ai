@@ -38,6 +38,7 @@ impl AgentCore {
             top_p,
             frequency_penalty: None,
             presence_penalty: None,
+            effort: self.effort,
         }
     }
 
@@ -56,6 +57,23 @@ impl AgentCore {
             prompt.push_str("\n\n");
         }
 
+        if let Some(section) = self
+            .instructions
+            .as_ref()
+            .and_then(|i| i.system_prompt_section())
+        {
+            prompt.push_str("System: ");
+            prompt.push_str(&section);
+            prompt.push_str("\n\n");
+        }
+
+        let plan_mode = self.tool_registry.plan_mode();
+        if plan_mode {
+            prompt.push_str("System: ");
+            prompt.push_str(crate::agent::plan::PLAN_MODE_PROMPT);
+            prompt.push_str("\n\n");
+        }
+
         // Tailor for speech playback when enabled
         if self.speak_responses {
             prompt.push_str("System: Speech mode is enabled; respond with concise, natural sentences suitable for text-to-speech. Avoid markdown/code fences and keep the reply brief.\n\n");
@@ -67,7 +85,10 @@ impl AgentCore {
         if !available_tools.is_empty() {
             prompt.push_str("Available tools:\n");
             for tool_name in &available_tools {
-                if !self.is_tool_allowed(tool_name).await {
+                if !self.is_tool_allowed(tool_name).await
+                    || (plan_mode
+                        && !crate::agent::plan::PLAN_MODE_TOOLS.contains(&tool_name.as_str()))
+                {
                     continue;
                 }
                 if let Some(tool) = self.tool_registry.get(tool_name) {

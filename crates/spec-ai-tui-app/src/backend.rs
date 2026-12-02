@@ -1,7 +1,7 @@
 use anyhow::Result;
 use spec_ai_core::agent::model::TokenUsage;
 use spec_ai_core::agent::{EngineType, ImageAttachment};
-use spec_ai_core::cli::{CliState, Command, formatting, parse_command};
+use spec_ai_core::cli::{CliState, Command, StartOptions, formatting, parse_command};
 use spec_ai_core::config::ApprovalMode;
 use spec_ai_core::spec::AgentSpec;
 use spec_ai_core::types::Message;
@@ -63,10 +63,15 @@ pub enum BackendEvent {
         output: Option<String>,
         error: Option<String>,
     },
+    Preferences {
+        effort: Option<spec_ai_core::config::Effort>,
+        osc52: spec_ai_core::config::Osc52Mode,
+    },
     Initialized {
         agent: Option<String>,
         active_model: Option<String>,
         yolo_mode_active: bool,
+        plan_mode_active: bool,
         messages: Vec<Message>,
         reasoning: Vec<String>,
         token_usage: Option<TokenUsage>,
@@ -101,6 +106,10 @@ pub enum BackendEvent {
         context: String,
         message: String,
     },
+    /// Lines for the goal panel; none once the session has no goal to show.
+    GoalUpdate {
+        lines: Option<Vec<String>>,
+    },
     Quit,
 }
 
@@ -108,18 +117,25 @@ pub enum BackendEvent {
 pub struct BackendHandle {
     pub request_tx: UnboundedSender<BackendRequest>,
     pub event_rx: UnboundedReceiver<BackendEvent>,
+    /// Set when the backend stops: how to resume the session it owned.
+    pub exit_summary: ExitSummary,
 }
+
+pub type ExitSummary = std::sync::Arc<std::sync::Mutex<Option<String>>>;
 
 /// Spawn the backend worker that owns CliState and performs all agent operations.
 pub fn spawn_backend(
     config_path: Option<PathBuf>,
     engine: Option<EngineType>,
     approval_override: Option<ApprovalMode>,
+    resume: Option<String>,
 ) -> Result<BackendHandle> {
     let (request_tx, mut request_rx) = unbounded_channel();
     let (event_tx, event_rx) = unbounded_channel();
+    let exit_summary = ExitSummary::default();
 
     let config_path = config_path.clone();
+    let summary_slot = exit_summary.clone();
     tokio::spawn(async move {
         if let Err(err) = run_backend_loop(
             &mut request_rx,
@@ -127,6 +143,8 @@ pub fn spawn_backend(
             config_path,
             engine,
             approval_override,
+            resume,
+            summary_slot,
         )
         .await
         {
@@ -140,6 +158,7 @@ pub fn spawn_backend(
     Ok(BackendHandle {
         request_tx,
         event_rx,
+        exit_summary,
     })
 }
 
@@ -149,16 +168,21 @@ async fn run_backend_loop(
     config_path: Option<PathBuf>,
     engine: Option<EngineType>,
     approval_override: Option<ApprovalMode>,
+    resume: Option<String>,
+    exit_summary: ExitSummary,
 ) -> Result<()> {
     // Force plain text output so we can render cleanly in our own UI.
     formatting::set_plain_text_mode(true);
 
     // UI04: backend startup (CLI state init, MCP load, history load).
     let init_started = std::time::Instant::now();
-    let mut cli_state = initialize_cli_state(config_path, engine)?;
+    let mut cli_state = initialize_cli_state(config_path, engine, resume)?;
+    let record_exit = |cli_state: &mut CliState| {
+        *exit_summary.lock().unwrap() = Some(cli_state.exit_summary());
+    };
     let mut speech_errors = cli_state.speech.subscribe();
     cli_state.set_approval_override(approval_override);
-    cli_state.agent.load_mcp(&cli_state.config.mcp).await?;
+    cli_state.load_mcp().await?;
     let _ = cli_state.agent.load_history(200);
     spec_ai_otel::instrument::record_histogram(
         "tui.backend.init",
@@ -174,11 +198,19 @@ async fn run_backend_loop(
         agent: agent_name,
         active_model,
         yolo_mode_active: approval_override == Some(ApprovalMode::AllowAll),
+        plan_mode_active: cli_state.plan_mode_active,
         messages: initial_messages,
         reasoning: cli_state.reasoning_messages.clone(),
         token_usage: cli_state.last_token_usage.clone(),
         status: cli_state.status_message.clone(),
     });
+    let _ = event_tx.send(BackendEvent::Preferences {
+        effort: cli_state.agent.effort(),
+        osc52: cli_state.config.ui.osc52,
+    });
+    if let Some(text) = cli_state.take_startup_notice() {
+        let _ = event_tx.send(BackendEvent::JobControlResult { text });
+    }
 
     let jobs = cli_state.jobs.clone();
     let mut notices = jobs.backend.subscribe();
@@ -190,6 +222,11 @@ async fn run_backend_loop(
 
     let mut follow_ups = JobFollowUps::default();
     let mut follow_up: Option<String> = None;
+    // Goal approvals use the same route, so they reach the UI while the
+    // backend is idle and the controller works in the background.
+    cli_state.goal_approval_sender = Some(approval_tx.clone());
+    let mut goal_ticks = tokio::time::interval(std::time::Duration::from_millis(250));
+    let mut goal_panel = GoalPanel::default();
 
     loop {
         let request = if let Some(input) = follow_up.take() {
@@ -220,6 +257,11 @@ async fn run_backend_loop(
                     let _ = event_tx.send(BackendEvent::JobControlResult { text: format!("[Speech] {message}") });
                     continue;
                 }
+                _ = goal_ticks.tick() => {
+                    let session = cli_state.agent.session_id().to_string();
+                    goal_panel.refresh(&cli_state.goals.control(&cli_state.persistence, &session), event_tx);
+                    continue;
+                }
                 _ = event_tx.closed() => break,
             };
             if matches!(request, BackendRequest::Submit { .. }) {
@@ -231,7 +273,17 @@ async fn run_backend_loop(
             BackendRequest::Submit { input, images } => (input, images),
             BackendRequest::JobControl { input } => {
                 let session = cli_state.agent.session_id().to_string();
-                send_job_control(&jobs, &session, &input, event_tx).await;
+                let command = parse_command(&input);
+                if matches!(command, Command::Goal(_)) {
+                    let text = cli_state.handle_goal_command(&command).await;
+                    let _ = event_tx.send(BackendEvent::JobControlResult { text });
+                    goal_panel.refresh(
+                        &cli_state.goals.control(&cli_state.persistence, &session),
+                        event_tx,
+                    );
+                } else {
+                    send_job_control(&jobs, &session, &input, event_tx).await;
+                }
                 continue;
             },
             BackendRequest::SpeechToggle { mode } => (
@@ -247,6 +299,7 @@ async fn run_backend_loop(
             ),
             BackendRequest::Shutdown { done } => {
                 let _ = cli_state.shutdown_jobs().await;
+                record_exit(&mut cli_state);
                 let _ = done.send(());
                 return Ok(());
             },
@@ -266,6 +319,14 @@ async fn run_backend_loop(
             cli_state.agent.set_event_sender(Some(run_tx));
             let mut first_delta_ms = None;
             let mut chunk_count = 0;
+            let mut pending_shutdown = None;
+            // An ordinary message pauses autonomous goal work before the turn.
+            if matches!(command, Command::Message(_))
+                && let Some(text) = cli_state.goals.intervene().await
+            {
+                let _ = event_tx.send(BackendEvent::JobControlResult { text });
+            }
+            let goal_control = cli_state.goals.control(&cli_state.persistence, &session);
             let result = {
                 let execution = execute_interactive_command(&mut cli_state, &command, &images);
                 tokio::pin!(execution);
@@ -289,13 +350,21 @@ async fn run_backend_loop(
                         Ok(notice) = notices.recv() => {
                             let _ = event_tx.send(BackendEvent::JobUpdate { notice });
                         }
+                        _ = goal_ticks.tick() => goal_panel.refresh(&goal_control, event_tx),
                         Some(request) = request_rx.recv() => match request {
                             BackendRequest::JobControl { input } => {
-                                send_job_control(&jobs, &session, &input, event_tx).await;
+                                match parse_command(&input) {
+                                    Command::Goal(control) => {
+                                        let text = goal_control_while_busy(&goal_control, &control).await;
+                                        let _ = event_tx.send(BackendEvent::JobControlResult { text });
+                                        goal_panel.refresh(&goal_control, event_tx);
+                                    }
+                                    _ => send_job_control(&jobs, &session, &input, event_tx).await,
+                                }
                             }
                             BackendRequest::Submit { .. } => {
                                 let _ = event_tx.send(BackendEvent::JobControlResult {
-                                    text: "A request is already running; only job commands are accepted until it finishes.".into(),
+                                    text: "A request is already running; only job and goal control commands are accepted until it finishes.".into(),
                                 });
                             }
                             BackendRequest::SpeechToggle { mode } => {
@@ -320,14 +389,19 @@ async fn run_backend_loop(
                             BackendRequest::Shutdown { done } => {
                                 speech.shutdown().await;
                                 let _ = jobs.backend.shutdown(std::time::Duration::from_secs(10)).await;
-                                let _ = done.send(());
-                                return Ok(());
+                                pending_shutdown = Some(done);
+                                break Err(anyhow::anyhow!("shutting down"));
                             }
                         },
                         _ = event_tx.closed() => return Ok(()),
                     }
                 }
             };
+            if let Some(done) = pending_shutdown {
+                record_exit(&mut cli_state);
+                let _ = done.send(());
+                return Ok(());
+            }
             cli_state.config.audio.speak_responses =
                 speech_flag.load(std::sync::atomic::Ordering::Relaxed);
             cli_state
@@ -379,6 +453,11 @@ async fn run_backend_loop(
             cli_state
                 .agent
                 .set_approval_sender(Some(approval_tx.clone()));
+            let session = cli_state.agent.session_id().to_string();
+            goal_panel.refresh(
+                &cli_state.goals.control(&cli_state.persistence, &session),
+                event_tx,
+            );
             match result {
                 Ok(output) => {
                     if output.as_deref() == Some("__QUIT__") {
@@ -394,30 +473,27 @@ async fn run_backend_loop(
                         .collect();
                     cli_state.status_message = "Status: awaiting input".into();
                     let (agent, active_model) = active_agent_and_model(&cli_state);
-                    if matches!(
-                        command,
-                        Command::SessionNew(_) | Command::SessionSwitch(_) | Command::ConfigReload
-                    ) {
+                    if rebuilds_session(&command) {
                         let _ = event_tx.send(BackendEvent::Initialized {
                             agent: agent.clone(),
                             active_model: active_model.clone(),
                             yolo_mode_active: approval_override == Some(ApprovalMode::AllowAll),
+                            plan_mode_active: cli_state.plan_mode_active,
                             messages: cli_state.agent.conversation_history().to_vec(),
                             reasoning: cli_state.reasoning_messages.clone(),
                             token_usage: cli_state.last_token_usage.clone(),
                             status: cli_state.status_message.clone(),
                         });
                     }
+                    let _ = event_tx.send(BackendEvent::Preferences {
+                        effort: cli_state.agent.effort(),
+                        osc52: cli_state.config.ui.osc52,
+                    });
                     let _ = event_tx.send(BackendEvent::CommandResult {
                         agent,
                         active_model,
                         response: output,
-                        new_messages: if matches!(
-                            command,
-                            Command::SessionNew(_)
-                                | Command::SessionSwitch(_)
-                                | Command::ConfigReload
-                        ) {
+                        new_messages: if rebuilds_session(&command) {
                             Vec::new()
                         } else {
                             new_messages
@@ -448,6 +524,7 @@ async fn run_backend_loop(
     }
 
     cli_state.speech.shutdown().await;
+    record_exit(&mut cli_state);
     Ok(())
 }
 
@@ -514,12 +591,53 @@ async fn send_job_control(
     let _ = event_tx.send(BackendEvent::JobControlResult { text });
 }
 
-/// Whether a line is a job control command that may run alongside a turn.
+/// Whether a line is a job or goal control command that may run alongside a
+/// turn. Starting or resuming a goal is not: it waits like any other request.
 pub fn is_job_command(input: &str) -> bool {
+    use spec_ai_core::cli::GoalCommand;
     matches!(
         parse_command(input),
-        Command::Jobs | Command::Job(_) | Command::JobOutput(_) | Command::CancelJob(_)
+        Command::Jobs
+            | Command::Job(_)
+            | Command::JobOutput(_)
+            | Command::CancelJob(_)
+            | Command::Goal(GoalCommand::Status | GoalCommand::Pause | GoalCommand::Clear)
     )
+}
+
+/// Goal controls served while a user turn holds the session.
+async fn goal_control_while_busy(
+    control: &spec_ai_core::goals::GoalControl,
+    command: &spec_ai_core::cli::GoalCommand,
+) -> String {
+    use spec_ai_core::cli::GoalCommand;
+    let result = match command {
+        GoalCommand::Status => control.status(),
+        GoalCommand::Pause => control.pause("paused by the user").await,
+        GoalCommand::Clear => control.clear().await,
+        _ => Ok("A request is running; that goal command is accepted once it finishes. /goal pause and /goal status work now.".to_string()),
+    };
+    result.unwrap_or_else(|error| format!("Goal: {error:#}"))
+}
+
+/// Sends goal panel lines to the UI when they change.
+#[derive(Default)]
+struct GoalPanel {
+    last: Option<Vec<String>>,
+}
+
+impl GoalPanel {
+    fn refresh(
+        &mut self,
+        control: &spec_ai_core::goals::GoalControl,
+        event_tx: &UnboundedSender<BackendEvent>,
+    ) {
+        let lines = control.panel();
+        if lines != self.last {
+            self.last = lines.clone();
+            let _ = event_tx.send(BackendEvent::GoalUpdate { lines });
+        }
+    }
 }
 
 async fn execute_interactive_command(
@@ -532,6 +650,7 @@ async fn execute_interactive_command(
         .set_speak_responses(cli_state.config.audio.speak_responses);
     match command {
         Command::Message(text) => {
+            cli_state.title_session_from(text);
             cli_state
                 .agent
                 .run_step_with_attachments(text, images)
@@ -610,34 +729,40 @@ fn forward_run_event(
     }
 }
 
+/// Commands after which the UI reloads the whole conversation.
+fn rebuilds_session(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Fork(_)
+            | Command::Compact(_)
+            | Command::SessionNew(_)
+            | Command::SessionSwitch(_)
+            | Command::Resume(Some(_))
+            | Command::ConfigReload
+            | Command::Plan(_)
+            | Command::PlanOff
+    )
+}
+
 fn initialize_cli_state(
     config_path: Option<PathBuf>,
     engine: Option<EngineType>,
+    resume: Option<String>,
 ) -> Result<CliState> {
+    // The resume hint repeats only a config the user chose explicitly.
+    let explicit = config_path.clone();
     // Prefer explicit path, then env override, then crate-local config.
     let chosen = config_path
         .or_else(|| std::env::var("SPEC_AI_TUI_CONFIG").ok().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("spec-ai.config.toml"));
 
-    match CliState::initialize_with_path_and_engine(Some(chosen), engine) {
-        Ok(state) => Ok(state),
-        Err(e) => {
-            let error_chain = format!("{:#}", e);
-            if error_chain.contains("Could not set lock")
-                || error_chain.contains("Conflicting lock")
-            {
-                anyhow::bail!(
-                    "Another instance of spec-ai is already running.\n\n\
-                     Only one instance can access the database at a time.\n\
-                     Please close the other instance or wait for it to finish.\n\n\
-                     To run multiple instances, configure a different database path\n\
-                     in your config file: [database] path = \"~/.spec-ai/other.db\""
-                );
-            }
-            // Return full error chain for other errors
-            anyhow::bail!("{:#}", e)
-        },
-    }
+    let options = StartOptions {
+        resume,
+        project_dir: None,
+        config_path: explicit,
+    };
+    CliState::initialize_with_options(Some(chosen), engine, options)
+        .map_err(|e| anyhow::anyhow!("{}", spec_ai_core::cli::describe_startup_error(&e)))
 }
 
 fn active_agent_and_model(cli_state: &CliState) -> (Option<String>, Option<String>) {
@@ -681,74 +806,6 @@ fn default_model_for_provider(provider: &str) -> Option<&'static str> {
     }
 }
 
-fn status_message_for_command(command: &Command) -> String {
-    match command {
-        Command::Empty => "Status: awaiting input".to_string(),
-        Command::Help => "Status: showing help".to_string(),
-        Command::Quit => "Status: exiting".to_string(),
-        Command::ConfigReload => "Status: reloading configuration".to_string(),
-        Command::ConfigShow => "Status: displaying configuration".to_string(),
-        Command::PolicyReload => "Status: reloading policies".to_string(),
-        Command::SwitchAgent(name) => format!("Status: switching to agent '{}'", name),
-        Command::ListAgents => "Status: listing agents".to_string(),
-        Command::MemoryShow(Some(limit)) => {
-            format!("Status: showing last {} messages", limit)
-        },
-        Command::MemoryShow(None) => "Status: showing recent messages".to_string(),
-        Command::SessionNew(Some(id)) => format!("Status: starting session '{}'", id),
-        Command::SessionNew(None) => "Status: starting new session".to_string(),
-        Command::SessionList => "Status: listing sessions".to_string(),
-        Command::SessionSwitch(id) => format!("Status: switching to session '{}'", id),
-        Command::GraphEnable => "Status: showing graph enable instructions".to_string(),
-        Command::GraphDisable => "Status: showing graph disable instructions".to_string(),
-        Command::GraphStatus => "Status: showing graph status".to_string(),
-        Command::GraphShow(Some(limit)) => {
-            format!("Status: inspecting graph (limit {})", limit)
-        },
-        Command::GraphShow(None) => "Status: inspecting graph".to_string(),
-        Command::GraphClear => "Status: clearing session graph".to_string(),
-        Command::SyncList => "Status: listing sync-enabled graphs".to_string(),
-        Command::Init(_) => "Status: bootstrapping repository graph".to_string(),
-        Command::ListenStart(duration) => {
-            let mut status = "Status: starting background transcription".to_string();
-            if let Some(d) = duration {
-                status.push_str(&format!(" for {} seconds", d));
-            }
-            status
-        },
-        Command::ListenStop => "Status: stopping transcription".to_string(),
-        Command::ListenStatus => "Status: checking transcription status".to_string(),
-        Command::Listen(scenario, duration) => {
-            let mut status = "Status: starting audio transcription".to_string();
-            if let Some(s) = scenario {
-                status.push_str(&format!(" (scenario: {})", s));
-            }
-            if let Some(d) = duration {
-                status.push_str(&format!(" for {} seconds", d));
-            }
-            status
-        },
-        Command::RunSpec(path) => format!("Status: executing spec '{}'", path.display()),
-        Command::PasteStart => {
-            "Status: entering paste mode (end with /end on its own line)".to_string()
-        },
-        Command::Provider(Some(provider)) => {
-            format!("Status: switching model provider to '{}'", provider)
-        },
-        Command::Provider(None) => "Status: current model provider".to_string(),
-        Command::Model(Some(model)) => format!("Status: switching model to '{}'", model),
-        Command::Model(None) => "Status: current model".to_string(),
-        Command::SpeechToggle(Some(true)) => "Status: enabling speech playback".to_string(),
-        Command::SpeechToggle(Some(false)) => "Status: disabling speech playback".to_string(),
-        Command::SpeechToggle(None) => "Status: toggling speech playback".to_string(),
-        Command::Message(_) => "Status: running agent step".to_string(),
-        Command::Refresh(_) => "Status: refreshing internal knowledge graph".to_string(),
-        Command::Jobs | Command::Job(_) | Command::JobOutput(_) | Command::CancelJob(_) => {
-            "Status: inspecting jobs".to_string()
-        },
-    }
-}
-
 fn status_message_for_cli_state(cli_state: &CliState, command: &Command) -> String {
     match command {
         Command::Provider(None) => {
@@ -762,13 +819,14 @@ fn status_message_for_cli_state(cli_state: &CliState, command: &Command) -> Stri
                 .unwrap_or_else(|| cli_state.config.model.provider.clone());
             format!("Status: current model '{}'", model)
         },
-        _ => status_message_for_command(command),
+        _ => spec_ai_core::cli::command_status(command),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spec_ai_core::cli::command_status as status_message_for_command;
     use std::path::PathBuf;
 
     #[tokio::test]
@@ -851,6 +909,7 @@ mod tests {
                     );
                 },
                 BackendEvent::CommandResult { .. } => break,
+                BackendEvent::Preferences { .. } => {},
                 event => panic!("unexpected command event: {event:?}"),
             }
         }
@@ -893,7 +952,7 @@ denied_tools = {denied_tools}
             ),
         )
         .unwrap();
-        let mut handle = spawn_backend(Some(config_path), None, approval_override).unwrap();
+        let mut handle = spawn_backend(Some(config_path), None, approval_override, None).unwrap();
         match next_backend_event(&mut handle).await {
             BackendEvent::Initialized {
                 yolo_mode_active, ..
@@ -1246,6 +1305,7 @@ denied_tools = {denied_tools}
             agent: Some("test".to_string()),
             active_model: Some("mock/mock-model".to_string()),
             yolo_mode_active: false,
+            plan_mode_active: false,
             messages: vec![],
             reasoning: vec!["reasoning".to_string()],
             token_usage: None,
@@ -1256,6 +1316,7 @@ denied_tools = {denied_tools}
                 agent,
                 active_model,
                 yolo_mode_active,
+                plan_mode_active: _,
                 messages,
                 reasoning,
                 token_usage: _,
@@ -1314,6 +1375,26 @@ fn command_kind_label(command: &Command) -> String {
         Command::SwitchAgent(_) => "switch_agent".to_string(),
         Command::Model(_) => "model".to_string(),
         Command::Provider(_) => "provider".to_string(),
+        Command::Undo(_) => "undo".to_string(),
+        Command::Checkpoints => "checkpoints".to_string(),
+        Command::Diff => "diff".to_string(),
+        Command::Review(_) => "review".to_string(),
+        Command::Plan(_) | Command::PlanOff => "plan".into(),
+        Command::Mcp
+        | Command::McpInspect { .. }
+        | Command::McpTrust(_)
+        | Command::McpUntrust(_) => "mcp".into(),
+        Command::Skills => "skills".into(),
+        Command::Usage(_) => "usage".into(),
+        Command::Effort(_) => "effort".into(),
+        Command::Compact(_) => "compact".into(),
+        Command::Fork(_) => "fork".into(),
+        Command::Export { .. } => "export".into(),
+        Command::CopyLast | Command::CopyConversation => "copy".into(),
+        Command::Error(_) => "invalid".into(),
+        Command::Goal(_) => "goal".into(),
+        Command::Coordinate { .. } => "coordinate".into(),
+        Command::A2a(_) => "a2a".into(),
         _ => "other".to_string(),
     }
 }

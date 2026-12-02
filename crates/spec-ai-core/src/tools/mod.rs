@@ -1,20 +1,24 @@
 pub mod builtin;
+pub mod content;
 pub mod mcp;
 pub mod plugin_adapter;
+pub mod project_mcp;
+pub use content::ToolContent;
 
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tracing::{Instrument, debug};
 
 use self::builtin::{
-    ActivateSkillTool, AudioTranscriptionTool, BashTool, EchoTool, FileExtractTool, FileReadTool,
-    FileWriteTool, GenerateCodeTool, GraphTool, GrepTool, MathTool, PromptUserTool, RgTool,
-    SearchTool, ShellTool,
+    ActivateSkillTool, AudioTranscriptionTool, BashTool, EchoTool, FileEditTool, FileExtractTool,
+    FileReadTool, FileWriteTool, GenerateCodeTool, GraphTool, GrepTool, MathTool, PromptUserTool,
+    RgTool, SearchTool, ShellTool,
 };
 
 #[cfg(feature = "api")]
@@ -43,6 +47,10 @@ pub struct ToolResult {
     pub output: String,
     /// Error message if execution failed
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub content: Vec<ToolContent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_content: Option<Value>,
 }
 
 /// Which process stream a live output line came from.
@@ -60,12 +68,18 @@ pub type ToolOutputSink = Arc<dyn Fn(ToolOutputStream, &str) + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct ToolExecutionContext {
     pub safety: Option<RunSafetyBudget>,
+    pub persistence: Option<Persistence>,
+    pub effort: Option<crate::config::Effort>,
     pub delegation_depth: usize,
     /// Stable model/tool invocation identity, never taken from tool arguments.
     pub invocation_key: Option<String>,
     pub run_id: Option<String>,
     /// Live output sink; tools that do not stream ignore it.
     pub output_sink: Option<ToolOutputSink>,
+    /// Session whose file reads count for freshness checks and checkpoints.
+    pub session_id: Option<String>,
+    /// Directory file writes must stay inside, overriding the project root.
+    pub file_root: Option<PathBuf>,
 }
 
 impl ToolResult {
@@ -75,6 +89,8 @@ impl ToolResult {
             success: true,
             output: output.into(),
             error: None,
+            content: Vec::new(),
+            structured_content: None,
         }
     }
 
@@ -84,6 +100,8 @@ impl ToolResult {
             success: false,
             output: String::new(),
             error: Some(error.into()),
+            content: Vec::new(),
+            structured_content: None,
         }
     }
 }
@@ -99,6 +117,12 @@ pub trait Tool: Send + Sync {
 
     /// JSON Schema describing the tool's parameters
     fn parameters(&self) -> Value;
+
+    /// Whether this call only reads, so it may run in plan mode. Only
+    /// built-in tools that are known not to change anything return true.
+    fn is_read_only(&self, _args: &Value) -> bool {
+        false
+    }
 
     /// Execute the tool with the given arguments
     async fn execute(&self, args: Value) -> Result<ToolResult>;
@@ -116,6 +140,10 @@ pub trait Tool: Send + Sync {
 /// Registry for managing and executing tools
 pub struct ToolRegistry {
     tools: Mutex<HashMap<String, Arc<dyn Tool>>>,
+    /// Read-only planning mode; every execution path goes through
+    /// `execute_with_context`, which enforces it.
+    plan_mode: Arc<AtomicBool>,
+    mcp: Mutex<Option<Arc<mcp::McpManager>>>,
 }
 
 impl ToolRegistry {
@@ -123,7 +151,26 @@ impl ToolRegistry {
     pub fn new() -> Self {
         Self {
             tools: Mutex::new(HashMap::new()),
+            plan_mode: Arc::new(AtomicBool::new(false)),
+            mcp: Mutex::new(None),
         }
+    }
+
+    /// Turn read-only planning mode on or off for every user of this registry.
+    pub fn set_plan_mode(&self, enabled: bool) {
+        self.plan_mode.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn plan_mode(&self) -> bool {
+        self.plan_mode.load(Ordering::SeqCst)
+    }
+
+    /// `Err(reason)` when plan mode is on and this call is not read-only.
+    pub fn check_plan_mode(&self, name: &str, args: &Value) -> std::result::Result<(), String> {
+        if !self.plan_mode() {
+            return Ok(());
+        }
+        crate::agent::plan::check(name, self.get(name).as_deref(), args)
     }
 
     /// Create a registry populated with all built-in tools.
@@ -145,9 +192,13 @@ impl ToolRegistry {
         // Register all built-in tools
         registry.register(Arc::new(EchoTool::new()));
         registry.register(Arc::new(MathTool::new()));
-        registry.register(Arc::new(FileReadTool::new()));
+        let files = Arc::new(crate::files::FileService::from_persistence(
+            persistence.as_deref(),
+        ));
+        registry.register(Arc::new(FileReadTool::with_service(files.clone())));
         registry.register(Arc::new(FileExtractTool::new()));
-        registry.register(Arc::new(FileWriteTool::new()));
+        registry.register(Arc::new(FileWriteTool::with_service(files.clone())));
+        registry.register(Arc::new(FileEditTool::with_service(files)));
         registry.register(Arc::new(PromptUserTool::new()));
         registry.register(Arc::new(SearchTool::new()));
         registry.register(Arc::new(GrepTool::new()));
@@ -184,6 +235,21 @@ impl ToolRegistry {
         }
 
         registry
+    }
+
+    /// A registry holding only the named tools of this one.
+    pub fn restricted_to(&self, names: &[&str]) -> Self {
+        let restricted = Self {
+            tools: Mutex::new(HashMap::new()),
+            plan_mode: self.plan_mode.clone(),
+            mcp: Mutex::new(self.mcp.lock().unwrap().clone()),
+        };
+        for name in names {
+            if let Some(tool) = self.get(name) {
+                restricted.register(tool);
+            }
+        }
+        restricted
     }
 
     /// Register a tool in the registry
@@ -225,6 +291,11 @@ impl ToolRegistry {
         args: Value,
         context: ToolExecutionContext,
     ) -> Result<ToolResult> {
+        if let Err(reason) = self.check_plan_mode(name, &args) {
+            return Ok(ToolResult::failure(format!(
+                "Tool '{name}' was denied: {reason}"
+            )));
+        }
         let tool = self
             .get(name)
             .ok_or_else(|| anyhow::anyhow!("Tool not found: {}", name))?;
@@ -232,9 +303,17 @@ impl ToolRegistry {
         debug!("Executing tool '{}'", name);
         let start = Instant::now();
         let span = tracing::info_span!("tool.execute", tool_name = %name);
-        let result = async { tool.execute_with_context(args, context).await }
+        let blobs = context
+            .persistence
+            .as_ref()
+            .and_then(|p| p.project_storage_dir())
+            .map(|d| d.join("blobs"));
+        let mut result = async { tool.execute_with_context(args, context).await }
             .instrument(span)
             .await;
+        if let (Ok(result), Some(root)) = (&mut result, blobs) {
+            result.store_blobs(&root)?;
+        }
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         let success = matches!(&result, Ok(res) if res.success);
         spec_ai_otel::instrument::record_histogram(
@@ -365,13 +444,11 @@ impl ToolRegistry {
         // T03: MCP server connect success/failure counts.
         let mut manager = crate::tools::mcp::McpManager::new();
         for (name, server_config) in &config.servers {
-            let connect_result = manager
-                .connect_stdio(
-                    &server_config.command,
-                    &server_config.args,
-                    &server_config.env,
-                )
-                .await;
+            if server_config.disabled {
+                tracing::info!("MCP server '{}' is disabled; not launching it", name);
+                continue;
+            }
+            let connect_result = manager.connect(name, server_config).await;
             crate::agent::telemetry::record_mcp_connect(if connect_result.is_ok() {
                 spec_ai_otel::Outcome::Success
             } else {
@@ -384,10 +461,37 @@ impl ToolRegistry {
 
         for adapter in manager.list_tools().await {
             tracing::info!("Registering MCP tool: {}", adapter.name());
-            self.register(Arc::new(adapter));
+            if !self.has(adapter.name()) {
+                self.register(Arc::new(adapter));
+            } else {
+                tracing::warn!("MCP tool identity collision; skipping {}", adapter.name());
+            }
         }
 
+        let manager = Arc::new(manager);
+        if !manager.is_empty() {
+            for &(name, operation) in mcp::INSPECTION_TOOLS {
+                if !self.has(name) {
+                    self.register(Arc::new(mcp::McpInspectionTool {
+                        manager: manager.clone(),
+                        name,
+                        operation,
+                    }));
+                }
+            }
+            *self.mcp.lock().unwrap() = Some(manager);
+        }
         Ok(())
+    }
+
+    pub fn mcp_manager(&self) -> Option<Arc<mcp::McpManager>> {
+        self.mcp.lock().unwrap().clone()
+    }
+
+    pub async fn shutdown_mcp(&self) {
+        if let Some(manager) = self.mcp_manager() {
+            manager.shutdown().await;
+        }
     }
 
     /// Convert all tools in the registry to OpenAI ChatCompletionTool format.

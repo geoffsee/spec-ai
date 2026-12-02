@@ -145,7 +145,7 @@ impl AgentBuilder {
     }
 
     /// Build the agent, validating all required fields
-    pub fn build(self) -> Result<Box<dyn crate::agent::engine::AgentEngine>> {
+    pub fn build(mut self) -> Result<Box<dyn crate::agent::engine::AgentEngine>> {
         // A10: cold-start span for agent construction.
         let build_span = tracing::info_span!("agent.build");
         let _guard = build_span.enter();
@@ -163,18 +163,11 @@ impl AgentBuilder {
             };
         }
 
-        if let Some(config) = &self.config {
-            let cortex = profile.cortex.get_or_insert_with(Default::default);
-            if cortex.snapshot_dir.is_none() {
-                cortex.snapshot_dir = config.database.path.parent().map(|p| p.to_path_buf());
-            }
-        }
-
         // Precompute session and speech settings before moving fields
         let session_id = self
             .session_id
             .clone()
-            .unwrap_or_else(|| format!("session-{}", chrono::Utc::now().timestamp_millis()));
+            .unwrap_or_else(crate::persistence::sessions::new_session_id);
         let speak_preference = self.resolve_speech_preference();
         let agent_name = self.agent_name.clone();
 
@@ -182,12 +175,42 @@ impl AgentBuilder {
         let persistence = if let Some(persistence) = self.persistence {
             persistence
         } else if let Some(ref config) = self.config {
-            Persistence::new(&config.database.path).context("Failed to create persistence layer")?
+            let (store, persistence) = crate::persistence::storage::open_project_for_dir(
+                &config.database,
+                &std::env::current_dir()?,
+            )
+            .context("Failed to open project persistence")?;
+            let session = persistence.ensure_session(&session_id, agent_name.as_deref())?;
+            store.publish_session(&session)?;
+            persistence
         } else {
             return Err(anyhow!(
                 "Either persistence or config must be provided to build agent"
             ));
         };
+
+        let saved_effort = persistence
+            .get_session(&session_id)?
+            .and_then(|s| s.effort)
+            .as_deref()
+            .and_then(crate::config::Effort::parse);
+        let effort =
+            saved_effort.or_else(|| self.config.as_ref().and_then(|c| c.model.default_effort));
+        if let (Some(config), Some(effort)) = (&mut self.config, effort) {
+            if let Some(route) = config.model.effort_routes.get(&effort) {
+                config.model.model_name = Some(route.clone());
+            }
+        }
+
+        if let Some(config) = &self.config {
+            let cortex = profile.cortex.get_or_insert_with(Default::default);
+            if cortex.snapshot_dir.is_none() {
+                cortex.snapshot_dir = persistence
+                    .project_storage_dir()
+                    .or_else(|| config.database.path.parent())
+                    .map(|p| p.to_path_buf());
+            }
+        }
 
         // Get or create embeddings client
         let embeddings_client = if let Some(client) = self.embeddings_client {
@@ -229,7 +252,10 @@ impl AgentBuilder {
         } else {
             let persistence_arc = Arc::new(persistence.clone());
             let skills_dirs = if let Some(ref config) = self.config {
-                config.skills.skills_dirs.clone()
+                crate::agent::skills::effective_skills_dirs(
+                    &config.skills,
+                    persistence.project_root(),
+                )
             } else {
                 Vec::new()
             };
@@ -308,6 +334,8 @@ impl AgentBuilder {
                         embeddings_model: None,
                         api_key_source: None,
                         temperature: profile.fast_model_temperature,
+                        default_effort: None,
+                        effort_routes: Default::default(),
                     };
                     match create_provider(&fast_config) {
                         Ok(provider) => Some(provider),
@@ -328,9 +356,17 @@ impl AgentBuilder {
 
         let available_skills = if let Some(ref config) = self.config {
             if config.skills.enabled {
-                let scanner =
-                    crate::agent::skills::SkillScanner::new(config.skills.skills_dirs.clone());
-                scanner.scan()
+                let scanner = crate::agent::skills::SkillScanner::new(
+                    crate::agent::skills::effective_skills_dirs(
+                        &config.skills,
+                        persistence.project_root(),
+                    ),
+                );
+                let scan = scanner.scan_with_warnings();
+                for warning in &scan.warnings {
+                    warn!("Skipping skill: {warning}");
+                }
+                scan.skills
             } else {
                 Vec::new()
             }
@@ -352,6 +388,7 @@ impl AgentBuilder {
             available_skills,
         )?;
 
+        engine.set_effort(effort);
         if let Some(ref config) = self.config {
             engine.set_safety_config(config.safety.clone());
             engine.set_approval_config(config.approval.clone());
@@ -653,10 +690,13 @@ mod tests {
                 embeddings_model: None,
                 api_key_source: None,
                 temperature: 0.7,
+                default_effort: None,
+                effort_routes: Default::default(),
             },
             ui: UiConfig {
                 prompt: "> ".to_string(),
                 theme: "default".to_string(),
+                osc52: Default::default(),
             },
             logging: LoggingConfig {
                 level: "info".to_string(),
@@ -668,6 +708,8 @@ mod tests {
             auth: AuthConfig::default(),
             safety: SafetyConfig::default(),
             approval: Default::default(),
+            goals: Default::default(),
+            a2a: Default::default(),
             skills: Default::default(),
             mcp: Default::default(),
             agents: HashMap::new(),
@@ -780,8 +822,7 @@ mod tests {
             .build()
             .unwrap();
 
-        // Should auto-generate session ID with timestamp
-        assert!(agent.session_id().starts_with("session-"));
+        assert!(uuid::Uuid::parse_str(agent.session_id()).is_ok());
     }
 
     #[test]

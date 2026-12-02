@@ -3,14 +3,16 @@
 //! This module declares the argument parser and dispatches to specialized
 //! submodules for spec execution, one-shot mode, the API server, and the REPL.
 
+mod a2a;
 mod args;
 mod one_shot;
 mod repl;
 #[cfg(feature = "api")]
 mod server;
 mod specs;
+mod storage;
 
-pub use args::{Cli, CliEngine, Commands, OneShotOutputFormat, TuiMode};
+pub use args::{Cli, CliEngine, Commands, OneShotOutputFormat, StorageCommands, TuiMode};
 
 use anyhow::Result;
 use clap::Parser;
@@ -28,7 +30,9 @@ pub async fn run() -> Result<()> {
     let cli = Cli::parse();
     let _telemetry_shutdown = crate::telemetry::ShutdownOnDrop;
     let instance_id = uuid::Uuid::new_v4().to_string();
-    let tui = cli.instruction.is_none() && cli.command.is_none() && cli.mode == TuiMode::New;
+    let tui = cli.instruction.is_none()
+        && matches!(cli.command, None | Some(Commands::Resume { .. }))
+        && cli.mode == TuiMode::New;
     let telemetry_result = if tui {
         crate::telemetry::init_for_tui(Some(instance_id), cli.config.as_deref())
     } else {
@@ -73,6 +77,7 @@ pub async fn run() -> Result<()> {
     }
 
     match cli.command {
+        Some(Commands::A2a { .. }) => a2a::serve(cli.config).await,
         Some(Commands::Run { specs }) => {
             let exit_code = run_specs_command(cli.config, specs, engine, approval_override).await?;
             crate::telemetry::flush_before_exit(exit_code);
@@ -94,14 +99,37 @@ pub async fn run() -> Result<()> {
             crate::experiments::handle_experiment_command(command).await?;
             Ok(())
         },
-        None => match cli.mode {
-            TuiMode::New => {
-                spec_ai_tui_app::run_tui_with_overrides(cli.config, engine, approval_override)
-                    .await?;
-                Ok(())
-            },
-            TuiMode::Legacy => run_repl_with_config(cli.config, engine, approval_override).await,
+        Some(Commands::Storage { command }) => {
+            let exit_code = storage::run_storage_command(cli.config, command)?;
+            std::process::exit(exit_code);
         },
+        Some(Commands::Resume { session_id }) => {
+            spec_ai_core::persistence::sessions::validate_session_id(&session_id)?;
+            run_interactive(
+                cli.config,
+                cli.mode,
+                engine,
+                approval_override,
+                Some(session_id),
+            )
+            .await
+        },
+        None => run_interactive(cli.config, cli.mode, engine, approval_override, None).await,
+    }
+}
+
+async fn run_interactive(
+    config: Option<std::path::PathBuf>,
+    mode: TuiMode,
+    engine: Option<EngineType>,
+    approval_override: Option<ApprovalMode>,
+    resume: Option<String>,
+) -> Result<()> {
+    match mode {
+        TuiMode::New => {
+            spec_ai_tui_app::run_tui_with_options(config, engine, approval_override, resume).await
+        },
+        TuiMode::Legacy => run_repl_with_config(config, engine, approval_override, resume).await,
     }
 }
 
@@ -159,6 +187,35 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Commands::Server { port: 3010, .. })
+        ));
+    }
+
+    #[test]
+    fn parses_resume_and_storage_reset() {
+        let cli = Cli::try_parse_from(["spec-ai", "resume", "0190-abc"]).unwrap();
+        assert!(cli.instruction.is_none());
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Resume { ref session_id }) if session_id == "0190-abc"
+        ));
+        let cli = Cli::try_parse_from(["spec-ai", "--mode", "legacy", "resume", "s1"]).unwrap();
+        assert_eq!(cli.mode, TuiMode::Legacy);
+        let cli = Cli::try_parse_from(["spec-ai", "storage", "reset", "--yes", "old.db"]).unwrap();
+        match cli.command {
+            Some(Commands::Storage {
+                command: StorageCommands::Reset { yes, paths },
+            }) => {
+                assert!(yes);
+                assert_eq!(paths, vec![std::path::PathBuf::from("old.db")]);
+            },
+            other => panic!("unexpected {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["spec-ai", "storage", "reset"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Storage {
+                command: StorageCommands::Reset { yes: false, .. }
+            })
         ));
     }
 

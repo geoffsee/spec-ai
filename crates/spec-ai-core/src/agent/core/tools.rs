@@ -19,19 +19,12 @@ impl AgentCore {
     ) -> Result<ToolApproval> {
         if !self.tool_registry.has(tool_name) {
             let reason = format!("Tool '{}' is not registered", tool_name);
-            let approval = ToolApproval {
-                approved: false,
-                reason,
-                mode: ApprovalMode::Deny,
-            };
-            self.emit_event(RunEvent::ApprovalRequested {
-                run_id: run_id.to_string(),
-                tool_name: tool_name.to_string(),
-                arguments: args.clone(),
-                mode: approval.mode.as_str().to_string(),
-            });
-            self.emit_approval_decision(run_id, tool_name, args, &approval);
-            return Ok(approval);
+            return Ok(self.deny_without_prompt(run_id, tool_name, args, reason));
+        }
+
+        // Checked before policy and approval so plan mode never prompts.
+        if let Err(reason) = self.tool_registry.check_plan_mode(tool_name, args) {
+            return Ok(self.deny_without_prompt(run_id, tool_name, args, reason));
         }
 
         if !self.is_tool_allowed(tool_name).await {
@@ -39,19 +32,7 @@ impl AgentCore {
                 "Tool '{}' is disabled by agent allowed_tools/denied_tools or policy",
                 tool_name
             );
-            let approval = ToolApproval {
-                approved: false,
-                reason,
-                mode: ApprovalMode::Deny,
-            };
-            self.emit_event(RunEvent::ApprovalRequested {
-                run_id: run_id.to_string(),
-                tool_name: tool_name.to_string(),
-                arguments: args.clone(),
-                mode: approval.mode.as_str().to_string(),
-            });
-            self.emit_approval_decision(run_id, tool_name, args, &approval);
-            return Ok(approval);
+            return Ok(self.deny_without_prompt(run_id, tool_name, args, reason));
         }
 
         let mode = self.approval_mode_for_tool(tool_name);
@@ -92,6 +73,28 @@ impl AgentCore {
         Ok(approval)
     }
 
+    fn deny_without_prompt(
+        &self,
+        run_id: &str,
+        tool_name: &str,
+        args: &Value,
+        reason: String,
+    ) -> ToolApproval {
+        let approval = ToolApproval {
+            approved: false,
+            reason,
+            mode: ApprovalMode::Deny,
+        };
+        self.emit_event(RunEvent::ApprovalRequested {
+            run_id: run_id.to_string(),
+            tool_name: tool_name.to_string(),
+            arguments: args.clone(),
+            mode: approval.mode.as_str().to_string(),
+        });
+        self.emit_approval_decision(run_id, tool_name, args, &approval);
+        approval
+    }
+
     fn emit_approval_decision(
         &self,
         run_id: &str,
@@ -112,7 +115,7 @@ impl AgentCore {
         });
     }
 
-    async fn auto_approve_tool_call(
+    pub(super) async fn auto_approve_tool_call(
         &self,
         tool_name: &str,
         args: &Value,
@@ -146,9 +149,20 @@ impl AgentCore {
             top_p: Some(1.0),
             frequency_penalty: None,
             presence_penalty: None,
+            effort: self.effort,
         };
 
-        let response = match self.provider.generate(&prompt, &config).await {
+        let response = match crate::agent::usage::generate(
+            &self.persistence,
+            &self.session_id,
+            self.current_run_id.as_deref(),
+            self.provider.as_ref(),
+            crate::persistence::usage::UsagePurpose::AutoApproval,
+            &prompt,
+            &config,
+        )
+        .await
+        {
             Ok(response) => response,
             Err(err) => {
                 return Ok(ToolApproval {
@@ -384,6 +398,12 @@ impl AgentCore {
             return Ok(result);
         }
 
+        if let Some(result) = self.apply_directory_instructions(tool_name, args) {
+            self.log_tool_result(run_id, tool_name, args, &result)?;
+            self.emit_tool_result(run_id, tool_name, &result);
+            return Ok(result);
+        }
+
         if let Some(safety) = safety.as_ref() {
             if let Err(hit) = safety.record_tool_call(tool_name, args) {
                 return Err(anyhow::anyhow!(hit.message));
@@ -411,6 +431,8 @@ impl AgentCore {
                 args.clone(),
                 ToolExecutionContext {
                     safety,
+                    persistence: Some(self.persistence.clone()),
+                    effort: self.effort,
                     delegation_depth: 0,
                     run_id: Some(run_id.into()),
                     invocation_key: Some(format!(
@@ -421,6 +443,8 @@ impl AgentCore {
                             .to_string())
                     )),
                     output_sink,
+                    session_id: Some(self.session_id.clone()),
+                    file_root: None,
                 },
             )
             .await;
@@ -435,6 +459,32 @@ impl AgentCore {
         Ok(result)
     }
 
+    /// Load AGENTS.md instructions for the directory a tool targets that the
+    /// model has not seen in this run. A file change is held back until the
+    /// model has seen them and returns a failure carrying the instructions;
+    /// all targeted calls wait until the model has received the instructions.
+    fn apply_directory_instructions(&self, tool_name: &str, args: &Value) -> Option<ToolResult> {
+        let instructions = self.instructions.as_ref()?;
+        let (dir, files) = instructions.take_new_for_tool(tool_name, args)?;
+        let rendered = crate::instructions::render(&files, &instructions.scope_label(&dir));
+        instructions.queue(rendered.clone());
+        Some(ToolResult::failure(format!(
+            "Tool '{tool_name}' was not run: project instructions apply to {} and had not been loaded yet. Review these instructions, then repeat the call if it still complies.\n\n{rendered}",
+            instructions.scope_label(&dir)
+        )))
+    }
+
+    /// Nested instructions queued by tool calls, for the next model call.
+    pub(super) fn take_pending_instructions(&self) -> Option<String> {
+        self.instructions.as_ref()?.take_pending()
+    }
+
+    pub(super) fn begin_instruction_run(&self) {
+        if let Some(instructions) = &self.instructions {
+            instructions.begin_run();
+        }
+    }
+
     fn log_tool_result(
         &self,
         run_id: &str,
@@ -442,11 +492,7 @@ impl AgentCore {
         args: &Value,
         result: &ToolResult,
     ) -> Result<()> {
-        let result_json = serde_json::json!({
-            "output": result.output,
-            "success": result.success,
-            "error": result.error,
-        });
+        let result_json = serde_json::to_value(result)?;
 
         let error_str = result.error.as_deref();
         self.persistence

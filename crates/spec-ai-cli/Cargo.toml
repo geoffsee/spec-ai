@@ -26,6 +26,9 @@ axum-extra = ["api"]
 
 [dependencies]
 spec-ai-core = { workspace = true }
+spec-ai-a2a.workspace = true
+axum.workspace = true
+async-trait.workspace = true
 spec-ai-config = { workspace = true }
 spec-ai-policy = { workspace = true }
 spec-ai-api = { workspace = true, optional = true }
@@ -45,6 +48,9 @@ futures = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

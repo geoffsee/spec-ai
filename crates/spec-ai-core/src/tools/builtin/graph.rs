@@ -24,6 +24,24 @@ impl Tool for GraphTool {
         "graph"
     }
 
+    fn is_read_only(&self, args: &Value) -> bool {
+        matches!(
+            args["operation"].as_str(),
+            Some(
+                "get_node"
+                    | "get_edge"
+                    | "list_nodes"
+                    | "list_edges"
+                    | "find_path"
+                    | "traverse_neighbors"
+                    | "node_degree"
+                    | "list_hubs"
+                    | "sync_status"
+                    | "list_sync_configs"
+            )
+        )
+    }
+
     fn description(&self) -> &str {
         "Create, query, traverse, and synchronize knowledge graphs. Supports operations: \
          create_node, create_edge, delete_node, delete_edge, get_node, get_edge, \

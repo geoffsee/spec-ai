@@ -4,12 +4,13 @@
 //! Supports Claude 3 family models including Opus, Sonnet, and Haiku.
 
 use crate::agent::model::{
-    GenerationConfig, ModelProvider, ModelResponse, ModelStreamItem, ProviderKind,
+    GenerationConfig, ImageAttachment, ModelProvider, ModelResponse, ModelStreamItem, ProviderKind,
     ProviderMetadata, TokenUsage, ToolCall, parse_thinking_tokens,
 };
 use anyhow::{Result, anyhow};
 use async_stream::stream;
 use async_trait::async_trait;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 use std::pin::Pin;
@@ -21,7 +22,7 @@ const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Message {
     role: String,
-    content: String,
+    content: serde_json::Value,
 }
 
 /// Tool definition for Anthropic function calling
@@ -203,7 +204,7 @@ impl AnthropicProvider {
     ) -> AnthropicRequest {
         let messages = vec![Message {
             role: "user".to_string(),
-            content: prompt.to_string(),
+            content: serde_json::Value::String(prompt.to_string()),
         }];
 
         AnthropicRequest {
@@ -237,10 +238,39 @@ impl Default for AnthropicProvider {
 
 #[async_trait]
 impl ModelProvider for AnthropicProvider {
+    fn supports_images(&self) -> bool {
+        true
+    }
+    fn model_name(&self) -> Option<String> {
+        Some(self.model.clone())
+    }
     // A13: provider-level span.
     #[tracing::instrument(name = "gen_ai.anthropic.messages", skip_all, fields(gen_ai.system = "anthropic", gen_ai.operation.name = "chat"))]
     async fn generate(&self, prompt: &str, config: &GenerationConfig) -> Result<ModelResponse> {
-        let request = self.build_request(prompt, config, false);
+        self.generate_with_attachments(prompt, &[], config).await
+    }
+
+    async fn generate_with_attachments(
+        &self,
+        prompt: &str,
+        attachments: &[ImageAttachment],
+        config: &GenerationConfig,
+    ) -> Result<ModelResponse> {
+        let mut request = self.build_request(prompt, config, false);
+        if !attachments.is_empty() {
+            let mut blocks = vec![serde_json::json!({"type":"text","text":prompt})];
+            for image in attachments {
+                if matches!(
+                    image.mime.as_str(),
+                    "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                ) {
+                    blocks.push(serde_json::json!({"type":"image","source":{"type":"base64","media_type":image.mime,"data":STANDARD.encode(&image.data)}}));
+                } else {
+                    blocks.push(serde_json::json!({"type":"text","text":format!("[image {} {} bytes: not supported by this provider]",image.mime,image.data.len())}));
+                }
+            }
+            request.messages[0].content = serde_json::Value::Array(blocks);
+        }
 
         // Make the API call
         let response = self
@@ -310,6 +340,28 @@ impl ModelProvider for AnthropicProvider {
             },
             reasoning,
         })
+    }
+
+    async fn stream_with_attachments(
+        &self,
+        prompt: &str,
+        attachments: &[ImageAttachment],
+        config: &GenerationConfig,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ModelStreamItem>> + Send>>> {
+        if attachments.is_empty() {
+            return self.stream(prompt, config).await;
+        }
+        let response = self
+            .generate_with_attachments(prompt, attachments, config)
+            .await?;
+        let mut items = vec![Ok(ModelStreamItem::Content(response.content))];
+        if let Some(usage) = response.usage {
+            items.push(Ok(ModelStreamItem::Usage(usage)));
+        }
+        if let Some(reason) = response.finish_reason {
+            items.push(Ok(ModelStreamItem::FinishReason(reason)));
+        }
+        Ok(Box::pin(futures::stream::iter(items)))
     }
 
     // A13: streaming span (per-request, not per-chunk).

@@ -894,9 +894,10 @@ impl ToolkitBuilder {
             None => {
                 let mut exporter = build_otlp_log_exporter(&self.config)?;
                 SdkLogExporter::set_resource(&mut exporter, resource);
-                let processor = SimpleLogProcessor::new(DynLogExporter(Arc::new(exporter)));
                 SdkLoggerProvider::builder()
-                    .with_log_processor(processor)
+                    // The blocking HTTP client must export outside the caller's
+                    // Tokio context, including when logs are emitted at startup.
+                    .with_batch_exporter(DynLogExporter(Arc::new(exporter)))
                     .with_resource(resource.clone())
                     .build()
             },

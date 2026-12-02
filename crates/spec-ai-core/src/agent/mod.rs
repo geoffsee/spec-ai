@@ -5,6 +5,7 @@ pub mod factory;
 pub mod function_calling;
 pub mod model;
 pub mod output;
+pub mod plan;
 pub mod providers;
 pub mod safety;
 pub mod skills;
@@ -12,6 +13,7 @@ pub mod telemetry;
 pub mod transcription;
 pub mod transcription_factory;
 pub mod transcription_providers;
+pub mod usage;
 
 pub use builder::{AgentBuilder, create_agent_from_registry};
 pub use core::AgentCore;

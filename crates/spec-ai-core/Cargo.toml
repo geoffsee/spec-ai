@@ -18,7 +18,7 @@ vttrs = []
 web-scraping = ["spider"]
 integration-tests = []
 api = ["reqwest", "spec-ai-graph-sync"]
-bundled = ["spec-ai-config/bundled"]
+bundled = ["spec-ai-config/bundled", "spec-ai-a2a/bundled"]
 telemetry-zmq = ["spec-ai-otel/zmq"]
 
 [[example]]
@@ -27,6 +27,7 @@ required-features = ["telemetry-zmq"]
 
 [dependencies]
 anyhow = { workspace = true }
+arboard = "3.6"
 async-openai = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
@@ -40,12 +41,15 @@ hostname = { workspace = true }
 html-escape = { workspace = true }
 regex = { workspace = true }
 rand = { workspace = true }
-rmcp = { version = "1.7.0", features = ["client", "transport-child-process"] }
+rmcp = { version = "1.7.0", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
+reqwest-openai = { package = "reqwest", version = "0.13", default-features = false }
 reqwest = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = { workspace = true }
 spider = { workspace = true, optional = true }
 tempfile = { workspace = true }
+similar = { workspace = true }
 termimad = { workspace = true }
 terminal_size = { workspace = true }
 thiserror = { workspace = true }
@@ -58,6 +62,7 @@ uuid = { workspace = true }
 walkdir = { workspace = true }
 vtt-rs = { workspace = true }
 spec-ai-config = { workspace = true }
+spec-ai-a2a.workspace = true
 spec-ai-neocortex = { workspace = true }
 spec-ai-plugin = { workspace = true }
 spec-ai-policy = { workspace = true }
@@ -72,7 +77,8 @@ ort = { workspace = true }
 pdf-extract = { workspace = true }
 
 [dev-dependencies]
-reqwest-openai = { package = "reqwest", version = "0.13", default-features = false }
+axum = { workspace = true }
+rmcp = { version = "1.7.0", features = ["server", "transport-streamable-http-server"] }
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

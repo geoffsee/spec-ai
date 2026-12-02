@@ -521,6 +521,10 @@ impl Tool for WebSearchTool {
         "web_search"
     }
 
+    fn is_read_only(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Performs web searches and returns titles, URLs, and snippets (Brave Search if API key configured, otherwise DuckDuckGo)"
     }

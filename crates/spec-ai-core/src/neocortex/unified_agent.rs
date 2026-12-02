@@ -100,6 +100,14 @@ impl UnifiedCortexAgent {
         })
     }
 
+    pub fn set_plan_mode(&self, enabled: bool) {
+        self.tool_registry.set_plan_mode(enabled);
+    }
+
+    pub fn plan_mode(&self) -> bool {
+        self.tool_registry.plan_mode()
+    }
+
     /// Encode input string to neural drive vector
     async fn encode_input(
         input: &str,
@@ -263,6 +271,12 @@ impl UnifiedCortexAgentEngine {
 
 #[async_trait::async_trait]
 impl AgentEngine for UnifiedCortexAgentEngine {
+    fn set_plan_mode(&mut self, enabled: bool) {
+        self.inner.set_plan_mode(enabled);
+    }
+    fn plan_mode(&self) -> bool {
+        self.inner.plan_mode()
+    }
     async fn run_step(&mut self, input: &str) -> Result<AgentOutput> {
         self.inner.run_step(input).await
     }

@@ -1,4 +1,5 @@
-use crate::tools::{Tool, ToolResult};
+use crate::files::{FileScope, FileService};
+use crate::tools::{Tool, ToolExecutionContext, ToolResult};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose};
@@ -8,6 +9,7 @@ use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 const DEFAULT_MAX_BYTES: usize = 1_048_576; // 1 MiB
 
@@ -57,12 +59,19 @@ struct FileReadOutput {
 /// Tool for safely reading files from disk
 pub struct FileReadTool {
     max_bytes: usize,
+    files: Arc<FileService>,
 }
 
 impl FileReadTool {
     pub fn new() -> Self {
+        Self::with_service(Arc::new(FileService::default()))
+    }
+
+    /// Full reads are recorded in `files` so later edits can check freshness.
+    pub fn with_service(files: Arc<FileService>) -> Self {
         Self {
             max_bytes: DEFAULT_MAX_BYTES,
+            files,
         }
     }
 
@@ -115,8 +124,12 @@ impl Tool for FileReadTool {
         "file_read"
     }
 
+    fn is_read_only(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
-        "Reads files from disk with optional metadata and size limits"
+        "Reads files from disk with optional metadata and size limits. A full read (no head/tail/offset/limit) is required before file_write can overwrite or file_edit can change an existing file."
     }
 
     fn parameters(&self) -> Value {
@@ -169,6 +182,15 @@ impl Tool for FileReadTool {
     }
 
     async fn execute(&self, args: Value) -> Result<ToolResult> {
+        self.execute_with_context(args, ToolExecutionContext::default())
+            .await
+    }
+
+    async fn execute_with_context(
+        &self,
+        args: Value,
+        context: ToolExecutionContext,
+    ) -> Result<ToolResult> {
         let args: FileReadArgs =
             serde_json::from_value(args).context("Failed to parse file_read arguments")?;
 
@@ -259,6 +281,8 @@ impl Tool for FileReadTool {
             let bytes = fs::read(&path)
                 .with_context(|| format!("Failed to read file {}", path.display()))?;
             let actual_bytes = bytes.len();
+            self.files
+                .record_full_read(&FileScope::from_context(&context), &path, &bytes);
 
             match args.format {
                 FileReadFormat::Text => {

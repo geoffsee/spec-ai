@@ -223,22 +223,13 @@ pub async fn run_specs_command(
     let mut cli = match CliState::initialize_with_path_and_engine(config_path, engine) {
         Ok(cli) => cli,
         Err(e) => {
-            let error_chain = format!("{:#}", e);
-            if error_chain.contains("Could not set lock")
-                || error_chain.contains("Conflicting lock")
-            {
+            if spec_ai_core::cli::is_storage_conflict(&e) {
                 spec_ai_otel::instrument::record_counter(
                     "cli.db_lock_conflict",
                     1,
                     &[spec_ai_otel::KeyValue::new("outcome", "error")],
                 );
-                eprintln!("Error: Another instance of spec-ai is already running.");
-                eprintln!();
-                eprintln!("Only one instance can access the database at a time.");
-                eprintln!("Please close the other instance or wait for it to finish.");
-                eprintln!();
-                eprintln!("To run multiple instances, configure a different database path");
-                eprintln!("in your config file: [database] path = \"~/.spec-ai/other.db\"");
+                eprintln!("Error: {}", spec_ai_core::cli::describe_startup_error(&e));
                 std::process::exit(1);
             }
             return Err(e);
@@ -248,7 +239,7 @@ pub async fn run_specs_command(
     cli.set_approval_override(approval_override);
 
     // Load MCP tools if configured
-    cli.agent.load_mcp(&cli.config.mcp).await?;
+    cli.load_mcp().await?;
 
     // Run each spec file
     let mut all_success = true;
@@ -280,5 +271,6 @@ pub async fn run_specs_command(
         all_success = false;
     }
 
+    eprintln!("{}", cli.exit_summary());
     Ok(if all_success { 0 } else { 1 })
 }

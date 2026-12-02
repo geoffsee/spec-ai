@@ -30,6 +30,10 @@ impl Tool for EchoTool {
         "echo"
     }
 
+    fn is_read_only(&self, _args: &Value) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Echoes back the provided message"
     }

@@ -34,6 +34,7 @@ use std::time::Instant;
 use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, info, warn};
 
+mod compact;
 pub mod cortex;
 mod execution;
 mod goals;
@@ -133,11 +134,17 @@ pub struct AgentCore {
     approval_sender: Option<mpsc::UnboundedSender<crate::agent::output::ToolApprovalRequest>>,
     /// Safety budget for the currently active streaming run, if any
     streaming_safety: Option<RunSafetyBudget>,
+    streaming_prompt: Option<String>,
+    effort: Option<crate::config::Effort>,
+    current_run_id: Option<String>,
+    usage_purpose: crate::persistence::usage::UsagePurpose,
     /// Available Agent Skills (https://agentskills.io)
     available_skills: Vec<crate::agent::skills::SkillMetadata>,
     job_services: Option<Arc<crate::jobs::ParentServices>>,
     job_runtime: Option<Arc<crate::jobs::JobRuntime>>,
     tool_sequence: std::sync::atomic::AtomicU64,
+    /// AGENTS.md instructions of the project this agent works in.
+    instructions: Option<Arc<crate::instructions::ProjectInstructions>>,
 }
 
 impl AgentCore {
@@ -193,6 +200,10 @@ impl AgentCore {
             None
         };
 
+        let instructions = persistence
+            .project_root()
+            .map(|root| Arc::new(crate::instructions::ProjectInstructions::new(root)));
+
         Self {
             cortex,
             profile,
@@ -213,11 +224,35 @@ impl AgentCore {
             event_sender: None,
             approval_sender: None,
             streaming_safety: None,
+            streaming_prompt: None,
+            effort: None,
+            current_run_id: None,
+            usage_purpose: crate::persistence::usage::UsagePurpose::Main,
             available_skills,
             job_services: None,
             job_runtime: None,
             tool_sequence: std::sync::atomic::AtomicU64::new(1),
+            instructions,
         }
+    }
+
+    /// Turn read-only planning mode on or off. Enforced for every tool call
+    /// made through this agent's registry, including background jobs.
+    pub fn set_plan_mode(&mut self, enabled: bool) {
+        self.tool_registry.set_plan_mode(enabled);
+    }
+
+    pub fn mcp_manager(&self) -> Option<Arc<crate::tools::mcp::McpManager>> {
+        self.tool_registry.mcp_manager()
+    }
+
+    pub fn plan_mode(&self) -> bool {
+        self.tool_registry.plan_mode()
+    }
+
+    /// AGENTS.md tracking for this agent's project, when it has one.
+    pub fn project_instructions(&self) -> Option<&crate::instructions::ProjectInstructions> {
+        self.instructions.as_deref()
     }
 
     /// Most recent cortex telemetry, separate from the unchanged LLM payload.
@@ -387,6 +422,8 @@ impl AgentCore {
             agent_name: self.agent_name.clone().unwrap_or_else(|| "default".into()),
             session_id: self.session_id.clone(),
             provider: self.provider.clone(),
+            persistence: self.persistence.clone(),
+            effort: std::sync::RwLock::new(self.effort),
             tools: self.tool_registry.clone(),
             policy: std::sync::RwLock::new(self.policy_engine.clone()),
             approval_override: std::sync::RwLock::new(self.approval_override),
@@ -397,6 +434,16 @@ impl AgentCore {
         self.job_services = Some(services);
         self.job_runtime = Some(runtime);
         Ok(())
+    }
+
+    /// The main model provider.
+    pub fn model_provider(&self) -> Arc<dyn ModelProvider> {
+        self.provider.clone()
+    }
+
+    /// Supervisor authority bound by `configure_jobs`, if any.
+    pub fn job_services(&self) -> Option<Arc<crate::jobs::ParentServices>> {
+        self.job_services.clone()
     }
 
     /// Current session identifier.
@@ -414,9 +461,68 @@ impl AgentCore {
         &self.conversation_history
     }
 
+    pub fn effort(&self) -> Option<crate::config::Effort> {
+        self.effort
+    }
+
+    pub fn set_effort(&mut self, effort: Option<crate::config::Effort>) {
+        self.effort = effort;
+        if let Some(services) = &self.job_services {
+            *services.effort.write().unwrap() = effort;
+        }
+    }
+
+    pub fn effort_control(&self) -> Option<String> {
+        self.provider.effort_control()
+    }
+
+    pub fn set_usage_purpose(&mut self, purpose: crate::persistence::usage::UsagePurpose) {
+        self.usage_purpose = purpose;
+    }
+
+    fn record_response(
+        &self,
+        provider: &dyn ModelProvider,
+        purpose: crate::persistence::usage::UsagePurpose,
+        prompt: &str,
+        response: &crate::agent::model::ModelResponse,
+    ) {
+        crate::agent::usage::response(
+            &self.persistence,
+            &self.session_id,
+            self.current_run_id.as_deref(),
+            provider,
+            purpose,
+            prompt,
+            response,
+        );
+    }
+
     /// Load conversation history from persistence.
     pub fn load_history(&mut self, limit: i64) -> Result<()> {
-        self.conversation_history = self.persistence.list_messages(&self.session_id, limit)?;
+        let (compaction, messages) = self.persistence.active_context(&self.session_id, limit)?;
+        self.conversation_history = messages;
+        if let Some(c) = compaction {
+            self.conversation_history.insert(
+                0,
+                Message {
+                    id: 0,
+                    session_id: self.session_id.clone(),
+                    role: MessageRole::System,
+                    content: format!("Context compaction summary:\n{}\nPreserved instruction provenance and goal state:\n{}", c.summary, c.provenance.as_deref().unwrap_or("{}")),
+                    created_at: Utc::now(),
+                },
+            );
+        }
+        if let Some(record) = self.persistence.get_session(&self.session_id)? {
+            self.set_effort(
+                record
+                    .effort
+                    .as_deref()
+                    .and_then(crate::config::Effort::parse)
+                    .or(self.effort),
+            );
+        }
         Ok(())
     }
 
@@ -490,10 +596,21 @@ impl AgentCore {
         let config = GenerationConfig {
             temperature: Some(0.3),
             max_tokens: Some(100),
+            effort: self.effort,
             ..Default::default()
         };
 
-        match provider.generate(&prompt, &config).await {
+        match crate::agent::usage::generate(
+            &self.persistence,
+            &self.session_id,
+            self.current_run_id.as_deref(),
+            provider.as_ref(),
+            crate::persistence::usage::UsagePurpose::Summarizer,
+            &prompt,
+            &config,
+        )
+        .await
+        {
             Ok(response) => {
                 if let Some(u) = &response.usage {
                     crate::agent::telemetry::record_llm_tokens(

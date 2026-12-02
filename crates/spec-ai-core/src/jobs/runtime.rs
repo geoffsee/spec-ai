@@ -148,6 +148,8 @@ pub struct ParentServices {
     pub agent_name: String,
     pub session_id: String,
     pub provider: Arc<dyn ModelProvider>,
+    pub persistence: Persistence,
+    pub effort: RwLock<Option<crate::config::Effort>>,
     pub tools: Arc<ToolRegistry>,
     pub policy: RwLock<Arc<PolicyEngine>>,
     pub approval_override: RwLock<Option<ApprovalMode>>,
@@ -175,6 +177,7 @@ pub struct JobRuntime {
     grants: Mutex<HashMap<GrantKey, Arc<Grant>>>,
     submissions: tokio::sync::Mutex<()>,
     reported_failures: Mutex<HashSet<JobId>>,
+    authorities: Mutex<HashMap<String, Weak<ToolRegistry>>>,
 }
 
 impl JobRuntime {
@@ -203,12 +206,17 @@ impl JobRuntime {
             grants: Mutex::new(HashMap::new()),
             submissions: tokio::sync::Mutex::new(()),
             reported_failures: Mutex::new(HashSet::new()),
+            authorities: Mutex::new(HashMap::new()),
         });
         *slot.lock().unwrap() = Arc::downgrade(&runtime);
         Ok(runtime)
     }
 
     pub fn bind(self: &Arc<Self>, services: Arc<ParentServices>) -> Result<()> {
+        self.authorities
+            .lock()
+            .unwrap()
+            .insert(services.session_id.clone(), Arc::downgrade(&services.tools));
         self.backend.load_session(&services.session_id)?;
         self.mark_existing_failures_reported(&services.session_id);
         for name in super::JOB_TOOLS {
@@ -276,6 +284,9 @@ impl JobRuntime {
         human_only: bool,
         budget: Option<&ChildBudget>,
     ) -> Result<bool> {
+        if services.tools.check_plan_mode(name, args).is_err() {
+            return Ok(false);
+        }
         let mode = if human_only {
             ApprovalMode::Ask
         } else {
@@ -348,6 +359,8 @@ impl JobRuntime {
                         temperature: Some(0.0),
                         ..Default::default()
                     },
+                    Some(&run_id),
+                    crate::persistence::usage::UsagePurpose::AutoApproval,
                 )
                 .await?;
                 response.tool_calls.as_ref().is_none_or(Vec::is_empty)
@@ -379,10 +392,22 @@ impl JobRuntime {
         budget: &ChildBudget,
         prompt: &str,
         config: GenerationConfig,
+        run_id: Option<&str>,
+        purpose: crate::persistence::usage::UsagePurpose,
     ) -> Result<ModelResponse> {
-        let config = budget_config(config, &services.config);
+        let mut config = budget_config(config, &services.config);
+        config.effort = *services.effort.read().unwrap();
         let estimate = budget.model_call(prompt, &config)?;
-        let response = services.provider.generate(prompt, &config).await?;
+        let response = crate::agent::usage::generate(
+            &services.persistence,
+            &services.session_id,
+            run_id,
+            services.provider.as_ref(),
+            purpose,
+            prompt,
+            &config,
+        )
+        .await?;
         budget.reconcile_tokens(estimate, response.usage.as_ref())?;
         Ok(response)
     }
@@ -402,6 +427,10 @@ impl JobRuntime {
             JobPayload::Agent(_) => "spawn_agent",
             JobPayload::Process(_) => "start_process",
         };
+        services
+            .tools
+            .check_plan_mode(tool, &Value::Null)
+            .map_err(|reason| anyhow!(reason))?;
         ensure!(
             Self::allowed(&services, &services.profile, tool),
             "job submission exceeds parent tool authority"
@@ -578,6 +607,10 @@ impl JobRuntime {
             context.delegation_depth == 0,
             "children cannot spawn/delegate"
         );
+        services
+            .tools
+            .check_plan_mode("submit_job_graph", &Value::Null)
+            .map_err(|reason| anyhow!(reason))?;
         spec_ai_supervisor::graph::topological_order(&graph, 128)?;
         let identity = context
             .invocation_key
@@ -734,7 +767,15 @@ impl JobRuntime {
                     .set_activity(&record.id, Some("model".into()), None);
                 let prompt = request["prompt"].as_str().context("missing prompt")?;
                 let config: GenerationConfig = serde_json::from_value(request["config"].clone())?;
-                let response = Self::model(&grant.services, &grant.budget, prompt, config).await?;
+                let response = Self::model(
+                    &grant.services,
+                    &grant.budget,
+                    prompt,
+                    config,
+                    record.owner.run_id.as_deref(),
+                    crate::persistence::usage::UsagePurpose::Delegated,
+                )
+                .await?;
                 Ok(serde_json::to_value(response)?)
             },
             Some("tool") => {
@@ -829,12 +870,17 @@ impl JobRuntime {
                             &grant.budget,
                             prompt,
                             GenerationConfig::default(),
+                            record.owner.run_id.as_deref(),
+                            crate::persistence::usage::UsagePurpose::Code,
                         )
                         .await?
                         .content,
                     )
                 } else {
-                    if matches!(name, "file_read" | "file_write" | "file_extract") {
+                    if matches!(
+                        name,
+                        "file_read" | "file_write" | "file_edit" | "file_extract"
+                    ) {
                         let path = args["path"].as_str().context("file tool requires path")?;
                         args["path"] = Value::String(
                             scoped_path(&paths.workspace, path)?
@@ -850,6 +896,8 @@ impl JobRuntime {
                             args.clone(),
                             ToolExecutionContext {
                                 delegation_depth: 1,
+                                session_id: Some(format!("job:{}", record.id)),
+                                file_root: Some(paths.workspace.clone()),
                                 ..Default::default()
                             },
                         )
@@ -889,6 +937,7 @@ fn supported_tool(name: &str) -> bool {
             | "calculator"
             | "file_read"
             | "file_write"
+            | "file_edit"
             | "file_extract"
             | "shell"
             | "bash"
@@ -942,6 +991,9 @@ impl LaunchPreparer for DeferredPorts {
     ) -> std::result::Result<LaunchPlan, String> {
         let result: Result<LaunchPlan> = async {
             let runtime = self.runtime()?;
+            let authority = runtime.authorities.lock().unwrap().get(&record.owner.session_id).and_then(Weak::upgrade).context("job authority has ended")?;
+            let tool = match payload { JobPayload::Process(_) => "start_process", JobPayload::Agent(_) => "spawn_agent" };
+            authority.check_plan_mode(tool, &Value::Null).map_err(|reason| anyhow!(reason))?;
             match payload {
                 JobPayload::Process(task) => ProcessPreparer { working_root: runtime.working_root.clone() }.plan(task).map_err(|e| anyhow!(e)),
                 JobPayload::Agent(task) => {

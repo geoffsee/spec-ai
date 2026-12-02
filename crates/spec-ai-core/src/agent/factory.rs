@@ -208,6 +208,8 @@ mod tests {
             embeddings_model: None,
             api_key_source: None,
             temperature: 0.8,
+            default_effort: None,
+            effort_routes: Default::default(),
         };
 
         let provider = create_provider(&config).unwrap();
@@ -223,6 +225,8 @@ mod tests {
             embeddings_model: None,
             api_key_source: None,
             temperature: 0.7,
+            default_effort: None,
+            effort_routes: Default::default(),
         };
 
         let result = create_provider(&config);

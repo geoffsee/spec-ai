@@ -68,6 +68,9 @@ async fn reply(client: &WorkerClient, body: Value) -> Result<Value> {
 struct ProxyProvider(Arc<WorkerClient>);
 #[async_trait]
 impl ModelProvider for ProxyProvider {
+    fn records_usage(&self) -> bool {
+        true
+    }
     async fn generate(&self, prompt: &str, config: &GenerationConfig) -> Result<ModelResponse> {
         Ok(serde_json::from_value(
             reply(

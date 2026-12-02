@@ -187,23 +187,14 @@ async fn run_one_shot_inner(
     let mut cli_state = match CliState::initialize_with_path_and_engine(config_path, engine) {
         Ok(cli) => cli,
         Err(e) => {
-            let error_chain = format!("{:#}", e);
-            if error_chain.contains("Could not set lock")
-                || error_chain.contains("Conflicting lock")
-            {
-                // CLI07: contended DuckDB lock across instances.
+            if spec_ai_core::cli::is_storage_conflict(&e) {
+                // CLI07: contended storage lock across instances.
                 spec_ai_otel::instrument::record_counter(
                     "cli.db_lock_conflict",
                     1,
                     &[spec_ai_otel::KeyValue::new("outcome", "error")],
                 );
-                eprintln!("Error: Another instance of spec-ai is already running.");
-                eprintln!();
-                eprintln!("Only one instance can access the database at a time.");
-                eprintln!("Please close the other instance or wait for it to finish.");
-                eprintln!();
-                eprintln!("To run multiple instances, configure a different database path");
-                eprintln!("in your config file: [database] path = \"~/.spec-ai/other.db\"");
+                eprintln!("Error: {}", spec_ai_core::cli::describe_startup_error(&e));
                 return Ok(1);
             }
             return Err(e);
@@ -221,7 +212,7 @@ async fn run_one_shot_inner(
     // Load MCP tools if configured
     // CLI14: one-shot MCP load can abort the run on failure.
     let mcp_started = std::time::Instant::now();
-    let mcp_result = cli_state.agent.load_mcp(&cli_state.config.mcp).await;
+    let mcp_result = cli_state.load_mcp().await;
     spec_ai_otel::instrument::record_counter(
         "cli.mcp.load",
         1,
@@ -291,6 +282,7 @@ async fn run_one_shot_inner(
         });
     }
 
+    eprintln!("{}", cli_state.exit_summary());
     cli_state.agent.set_event_sender(None);
     drop(error_sender);
     printer.await??;

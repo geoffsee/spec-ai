@@ -57,6 +57,11 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// A2A 1.0 JSON-RPC interoperability
+    A2a {
+        #[command(subcommand)]
+        command: A2aCommands,
+    },
     /// Run one or more spec files
     Run {
         /// Spec files or directories to run. If not provided, uses examples/spec/smoke.spec
@@ -79,6 +84,39 @@ pub enum Commands {
     Experiment {
         #[command(subcommand)]
         command: ExperimentCommands,
+    },
+    /// Resume a saved session from any directory
+    Resume {
+        /// Session ID printed when the session ended (see /session list)
+        #[arg(value_name = "SESSION_ID")]
+        session_id: String,
+    },
+    /// Manage spec-ai storage
+    Storage {
+        #[command(subcommand)]
+        command: StorageCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum A2aCommands {
+    /// Serve the configured local agent (disabled unless enabled in config)
+    Serve,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum StorageCommands {
+    /// Delete unused databases from the old single-file storage layout.
+    ///
+    /// Without --yes this only lists what would be deleted. Files open in
+    /// another process and files that are not old spec-ai databases are kept.
+    Reset {
+        /// Delete the listed databases instead of only showing them
+        #[arg(long)]
+        yes: bool,
+        /// Additional old database files to consider
+        #[arg(value_name = "DB_PATH")]
+        paths: Vec<PathBuf>,
     },
 }
 

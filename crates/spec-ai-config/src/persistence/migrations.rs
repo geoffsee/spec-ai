@@ -63,6 +63,36 @@ const MIGRATIONS: &[Migration] = &[
         filename: "0011_create_supervised_jobs.sql",
         sql: include_str!("migrations/0011_create_supervised_jobs.sql"),
     },
+    Migration {
+        version: 12,
+        filename: "0012_create_sessions.sql",
+        sql: include_str!("migrations/0012_create_sessions.sql"),
+    },
+    Migration {
+        version: 13,
+        filename: "0013_create_file_checkpoints.sql",
+        sql: include_str!("migrations/0013_create_file_checkpoints.sql"),
+    },
+    Migration {
+        version: 14,
+        filename: "0014_create_model_usage.sql",
+        sql: include_str!("migrations/0014_create_model_usage.sql"),
+    },
+    Migration {
+        version: 15,
+        filename: "0015_add_session_effort_and_compactions.sql",
+        sql: include_str!("migrations/0015_add_session_effort_and_compactions.sql"),
+    },
+    Migration {
+        version: 16,
+        filename: "0016_create_goals.sql",
+        sql: include_str!("migrations/0016_create_goals.sql"),
+    },
+    Migration {
+        version: 17,
+        filename: "0017_create_a2a_tasks.sql",
+        sql: include_str!("migrations/0017_create_a2a_tasks.sql"),
+    },
 ];
 
 pub fn run(conn: &Connection) -> Result<()> {

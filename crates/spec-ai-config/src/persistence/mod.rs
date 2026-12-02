@@ -5,11 +5,19 @@
 //! The implementation uses a trait-based repository pattern with a DuckDB backend,
 //! allowing the storage backend to be swapped in the future.
 
+pub mod a2a;
+pub mod checkpoints;
+pub mod compactions;
+pub mod export;
+pub mod goals;
 pub mod jobs;
 pub mod migrations;
 pub mod models;
 pub mod repositories;
+pub mod sessions;
+pub mod storage;
 pub mod storage_adaptors;
+pub mod usage;
 
 pub use models::{
     ChangelogEntry, GraphEdge, GraphNode, GraphPath, GraphQuery, GraphQueryResult,
@@ -34,6 +42,20 @@ use chrono::{DateTime, Utc};
 #[derive(Clone)]
 pub struct Persistence {
     backend: std::sync::Arc<DuckDBStorageBackend>,
+    project_owner: Option<std::sync::Arc<std::fs::File>>,
+    project_storage_dir: Option<std::path::PathBuf>,
+    project_root: Option<std::path::PathBuf>,
+    /// Goal that owns the model calls recorded through this handle. Clones made
+    /// for a goal controller carry the tag; the interactive handle does not.
+    goal_tag: Option<String>,
+}
+
+impl std::fmt::Debug for Persistence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Persistence")
+            .field("instance_id", &self.instance_id())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Persistence {
@@ -42,6 +64,10 @@ impl Persistence {
         let backend = DuckDBStorageBackend::new(db_path)?;
         Ok(Self {
             backend: std::sync::Arc::new(backend),
+            project_owner: None,
+            project_storage_dir: None,
+            project_root: None,
+            goal_tag: None,
         })
     }
 
@@ -54,7 +80,46 @@ impl Persistence {
         let backend = DuckDBStorageBackend::with_instance_id(db_path, instance_id)?;
         Ok(Self {
             backend: std::sync::Arc::new(backend),
+            project_owner: None,
+            project_storage_dir: None,
+            project_root: None,
+            goal_tag: None,
         })
+    }
+
+    /// Keep project ownership until every persistence clone has been dropped.
+    pub(super) fn hold_project_owner(
+        &mut self,
+        owner: std::sync::Arc<std::fs::File>,
+        dir: std::path::PathBuf,
+        root: std::path::PathBuf,
+    ) {
+        self.project_owner = Some(owner);
+        self.project_storage_dir = Some(dir);
+        self.project_root = Some(root);
+    }
+
+    pub fn project_storage_dir(&self) -> Option<&std::path::Path> {
+        self.project_storage_dir.as_deref()
+    }
+
+    /// Canonical root of the project this database belongs to, when opened
+    /// through project storage.
+    pub fn project_root(&self) -> Option<&std::path::Path> {
+        self.project_root.as_deref()
+    }
+
+    /// A handle whose model usage is attributed to `goal_id`.
+    pub fn tagged_for_goal(&self, goal_id: impl Into<String>) -> Self {
+        Self {
+            goal_tag: Some(goal_id.into()),
+            ..self.clone()
+        }
+    }
+
+    /// Goal this handle attributes model usage to.
+    pub fn goal_tag(&self) -> Option<&str> {
+        self.goal_tag.as_deref()
     }
 
     /// Get the instance ID for this persistence instance.
@@ -100,6 +165,10 @@ impl Persistence {
         let backend = new_default()?;
         Ok(Self {
             backend: std::sync::Arc::new(backend),
+            project_owner: None,
+            project_storage_dir: None,
+            project_root: None,
+            goal_tag: None,
         })
     }
 
@@ -124,6 +193,9 @@ impl Persistence {
     ) -> anyhow::Result<i64> {
         let started = std::time::Instant::now();
         let result = self.insert_message_impl(session_id, role, content);
+        if result.is_ok() {
+            let _ = self.touch_session(session_id);
+        }
         spec_ai_otel::instrument::record_histogram(
             "db.messages",
             started.elapsed().as_secs_f64() * 1000.0,

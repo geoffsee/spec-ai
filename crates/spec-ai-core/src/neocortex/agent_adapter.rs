@@ -264,6 +264,14 @@ impl NeocortexAgent {
         })
     }
 
+    pub fn set_plan_mode(&self, enabled: bool) {
+        self.tool_registry.set_plan_mode(enabled);
+    }
+
+    pub fn plan_mode(&self) -> bool {
+        self.tool_registry.plan_mode()
+    }
+
     /// Get agent profile
     pub fn profile(&self) -> &AgentProfile {
         &self.profile

@@ -181,6 +181,9 @@ impl Default for OllamaProvider {
 
 #[async_trait]
 impl ModelProvider for OllamaProvider {
+    fn model_name(&self) -> Option<String> {
+        Some(self.model.clone())
+    }
     // A14: provider-level span.
     #[tracing::instrument(name = "gen_ai.ollama.generate", skip_all, fields(gen_ai.system = "ollama", gen_ai.operation.name = "chat"))]
     async fn generate(&self, prompt: &str, config: &GenerationConfig) -> Result<ModelResponse> {

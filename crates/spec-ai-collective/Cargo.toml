@@ -21,8 +21,5 @@ tracing.workspace = true
 spec-ai-otel = { workspace = true }
 uuid.workspace = true
 
-# Internal dependencies
-spec-ai-knowledge-graph = { workspace = true }
-
 [lints]
 workspace = true

@@ -20,7 +20,6 @@ duckdb = { workspace = true, default-features = false }
 spec-ai-knowledge-graph = { workspace = true }
 spec-ai-neocortex = { workspace = true }
 libduckdb-sys = { workspace = true }
-rand = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

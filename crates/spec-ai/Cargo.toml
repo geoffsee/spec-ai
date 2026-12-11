@@ -1,0 +1,51 @@
+[package]
+name = "spec-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["openai", "lmstudio", "web-scraping", "vttrs", "api", "cli"]
+bundled = ["spec-ai-config/bundled"]
+duck-sys = ["spec-ai-config/duck-sys"]
+openai = ["spec-ai-core/openai"]
+anthropic = ["spec-ai-core/anthropic"]
+ollama = ["spec-ai-core/ollama"]
+mlx = ["spec-ai-core/mlx"]
+lmstudio = ["spec-ai-core/lmstudio"]
+vttrs = ["spec-ai-core/vttrs"]
+web-scraping = ["spec-ai-core/web-scraping"]
+integration-tests = ["spec-ai-core/integration-tests"]
+api = ["dep:spec-ai-api", "spec-ai-core/api", "spec-ai-cli?/api"]
+cli = ["dep:spec-ai-cli"]
+axum-extra = ["api"]
+
+[[bin]]
+name = "spec-ai"
+path = "src/main.rs"
+
+[dependencies]
+spec-ai-core = { workspace = true }
+spec-ai-neocortex = { workspace = true }
+spec-ai-config = { workspace = true }
+spec-ai-policy = { workspace = true }
+spec-ai-supervisor = { workspace = true }
+spec-ai-api = { workspace = true, optional = true }
+spec-ai-cli = { workspace = true, optional = true }
+
+anyhow = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+futures = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

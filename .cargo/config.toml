@@ -1,0 +1,23 @@
+# Cargo build configuration
+[alias]
+lint = "clippy --locked --workspace --all-targets --all-features -- -D warnings"
+fmt-check = "fmt --all -- --check"
+test-all = "test --workspace --all-targets --all-features"
+test-ci = "nextest run --locked --workspace --all-targets --all-features --profile ci --no-capture --hide-progress-bar --no-input-handler --no-pager"
+test-doc = "test --locked --workspace --doc --all-features"
+doc-all = "doc --workspace --all-features --no-deps"
+
+[env]
+# Configure ort-sys to download ONNX Runtime instead of expecting system libraries
+# This is needed for the toak-rs → fastembed → ort dependency chain
+ORT_STRATEGY = "download"
+
+[net]
+git-fetch-with-cli = true
+retry = 10
+
+[target.aarch64-apple-darwin]
+rustflags = [
+    "-L", "native=/opt/homebrew/opt/duckdb/lib",
+    "-C", "link-arg=-Wl,-rpath,/opt/homebrew/opt/duckdb/lib",
+]

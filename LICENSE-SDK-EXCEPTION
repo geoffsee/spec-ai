@@ -1,0 +1,42 @@
+SPEC-AI SDK LINKING EXCEPTION
+(Additional Permission under GNU AGPLv3 Section 7)
+
+The client SDK wrapper code in `crates/spec-ai-sdk` and `sdk/jvm` is licensed
+under the Apache License, Version 2.0 (see `LICENSE-APACHE`).
+
+Because compiled `spec-ai-sdk` native artifacts (`libspec_ai_sdk` and the
+platform-classified `spec-ai-sdk` JVM native JARs) link against `spec-ai-core`
+and other workspace crates covered by the GNU Affero General Public License,
+Version 3 (`AGPL-3.0-only`, see `LICENSE`), the copyright holder grants the
+following Additional Permission pursuant to Section 7 of the GNU Affero General
+Public License, Version 3:
+
+1. Host Application Linking Permission
+   You may link, load, combine, or embed unmodified or AGPLv3-compliant builds
+   of `spec-ai-sdk` / `io.github.geoffsee:spec-ai-sdk` into an independent
+   application ("Host Application") solely through the public interfaces
+   exposed by `crates/spec-ai-sdk` and `sdk/jvm`, and you may convey or operate
+   that Host Application (including over a computer network) under terms of
+   your choice, without the Host Application's own independent source code
+   becoming subject to the copyleft or network source-disclosure requirements
+   of the GNU Affero General Public License, Version 3.
+
+2. Preservation of AGPL-3.0 on Spec-AI Core and Server Components
+   This Additional Permission applies ONLY to the boundary between a Host
+   Application and the public `spec-ai-sdk` / `sdk/jvm` client SDK interfaces.
+   It does NOT relicense `spec-ai-core` or any other `AGPL-3.0-only` crate or
+   binary (`spec-ai`, `spec-ai-otel-relay`, `spec-ai-monitor`, etc.):
+   - Any modifications you make to `spec-ai-core` or any other `AGPL-3.0-only`
+     component remain subject to all terms of `AGPL-3.0-only`, including
+     Section 6 (Conveying Non-Source Forms) and Section 13 (Remote Network
+     Interaction) with respect to the Spec-AI components themselves.
+   - Direct linking to internal `AGPL-3.0-only` crates outside the public
+     `spec-ai-sdk` / `sdk/jvm` boundary, or offering `spec-ai` itself (or a
+     wrapper that merely re-exposes internal Spec-AI capabilities as a
+     competing agent/runtime service) without complying with `AGPL-3.0-only`,
+     is not covered by this exception.
+
+3. Downstream Removal
+   As provided by Section 7 of the GNU Affero General Public License, Version 3,
+   when you modify a covered Spec-AI work, you may remove this Additional
+   Permission from your modified version.

@@ -1,0 +1,38 @@
+services:
+  spec-ai:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: spec-ai:groq
+    working_dir: /workspace
+
+    entrypoint: ["tail", "-f", "/dev/null"]
+    env_file:
+      - .env.secrets
+    environment:
+      OPENAI_API_BASE: https://api.groq.com/openai/v1
+      SPEC_AI_TUI_CONFIG: /etc/spec-ai/config.toml
+      CONFIG_PATH: /etc/spec-ai/config.toml
+    volumes:
+      - spec-ai-data:/data
+      - spec-ai-workspace:/workspace
+      - spec-ai-home:/home/specai
+      - ./docker/spec-ai.groq.toml:/etc/spec-ai/config.toml:ro
+    stdin_open: true
+    tty: true
+
+  spec-ai-monitor:
+    build:
+      context: .
+      dockerfile: utilities/container/Dockerfile.monitor
+    environment:
+      HOST: 0.0.0.0
+      PORT: 41537
+      OTEL_RELAY_ENDPOINT: tcp://spec-ai:47111
+    ports:
+      - "127.0.0.1:41537:41537"
+
+volumes:
+  spec-ai-data:
+  spec-ai-workspace:
+  spec-ai-home:

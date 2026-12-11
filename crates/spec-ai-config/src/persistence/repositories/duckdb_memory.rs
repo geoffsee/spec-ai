@@ -1,0 +1,104 @@
+//! DuckDB implementation of MemoryRepository.
+
+use crate::persistence::models::MemoryVector;
+use crate::persistence::repositories::memory::MemoryRepository;
+use crate::persistence::storage_adaptors::query::{FromRow, QueryExecutor, QueryExecutorExt};
+use anyhow::Result;
+use async_trait::async_trait;
+
+impl FromRow for MemoryVector {
+    fn from_row(row: &duckdb::Row) -> Result<Self> {
+        let embedding_text: String = row.get(3)?;
+        let created_at: String = row.get(4)?;
+        Ok(Self {
+            id: row.get(0)?,
+            session_id: row.get(1)?,
+            message_id: row.get(2)?,
+            embedding: serde_json::from_str(&embedding_text).unwrap_or_default(),
+            created_at: created_at.parse().unwrap_or_else(|_| chrono::Utc::now()),
+        })
+    }
+}
+
+pub struct DuckDBMemoryRepository {
+    executor: QueryExecutor,
+}
+
+impl DuckDBMemoryRepository {
+    pub fn new(executor: QueryExecutor) -> Self {
+        Self { executor }
+    }
+}
+
+#[async_trait]
+impl MemoryRepository for DuckDBMemoryRepository {
+    async fn insert_memory_vector(
+        &self,
+        session_id: &str,
+        message_id: Option<i64>,
+        embedding: &[f32],
+    ) -> Result<i64> {
+        let embedding_json = serde_json::to_string(embedding)?;
+        let id: i64 = self.executor.query_row(
+            "INSERT INTO memory_vectors (session_id, message_id, embedding) VALUES (?, ?, ?) RETURNING id",
+            duckdb::params![session_id, message_id, embedding_json],
+            |row| row.get(0).map_err(anyhow::Error::from),
+        )?;
+        Ok(id)
+    }
+
+    async fn recall_top_k(
+        &self,
+        session_id: &str,
+        query_embedding: &[f32],
+        k: usize,
+    ) -> Result<Vec<(MemoryVector, f32)>> {
+        let all_vectors: Vec<MemoryVector> = self.executor.query_all_row(
+            "SELECT id, session_id, message_id, embedding, CAST(created_at AS TEXT) as created_at
+             FROM memory_vectors WHERE session_id = ?",
+            duckdb::params![session_id],
+        )?;
+
+        let mut scored: Vec<(MemoryVector, f32)> = Vec::new();
+        for vector in all_vectors {
+            let score = cosine_similarity(query_embedding, &vector.embedding);
+            scored.push((vector, score));
+        }
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(k);
+        Ok(scored)
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<String>> {
+        self.executor.query_all(
+            "SELECT session_id FROM messages GROUP BY session_id ORDER BY MAX(created_at) DESC",
+            [],
+            |row| row.get(0).map_err(Into::into),
+        )
+    }
+}
+
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.is_empty() || b.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0f32;
+    let mut na = 0.0f32;
+    let mut nb = 0.0f32;
+    for i in 0..a.len() {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    if na == 0.0 || nb == 0.0 {
+        return 0.0;
+    }
+    dot / (na.sqrt() * nb.sqrt())
+}
+
+// Need to implement FromRow for (String, String) for list_sessions
+impl FromRow for (String, String) {
+    fn from_row(row: &duckdb::Row) -> Result<Self> {
+        Ok((row.get(0)?, row.get(1)?))
+    }
+}

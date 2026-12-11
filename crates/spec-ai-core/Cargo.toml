@@ -1,0 +1,89 @@
+[package]
+name = "spec-ai-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core functionality for spec-ai framework"
+
+[features]
+default = ["speech"]
+speech = ["dep:rodio", "dep:lfm-voice"]
+openai = ["reqwest"]
+anthropic = ["reqwest"]
+ollama = ["reqwest"]
+mlx = ["reqwest"]
+lmstudio = ["reqwest"]
+vttrs = []
+web-scraping = ["spider"]
+integration-tests = []
+api = ["reqwest", "spec-ai-graph-sync"]
+bundled = ["spec-ai-config/bundled", "spec-ai-a2a/bundled"]
+telemetry-zmq = ["spec-ai-otel/zmq"]
+
+[[example]]
+name = "cortex_telemetry"
+required-features = ["telemetry-zmq"]
+
+[dependencies]
+anyhow = { workspace = true }
+arboard = "3.6"
+async-openai = { workspace = true }
+async-stream = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+blake3 = { workspace = true }
+chrono = { workspace = true }
+crossterm = { workspace = true, features = ["event-stream"] }
+directories = { workspace = true }
+futures = { workspace = true }
+hostname = { workspace = true }
+html-escape = { workspace = true }
+regex = { workspace = true }
+rand = { workspace = true }
+rmcp = { version = "1.7.0", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
+reqwest-openai = { package = "reqwest", version = "0.13", default-features = false }
+reqwest = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+spider = { workspace = true, optional = true }
+tempfile = { workspace = true }
+similar = { workspace = true }
+termimad = { workspace = true }
+terminal_size = { workspace = true }
+thiserror = { workspace = true }
+fastrand = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+toml = { workspace = true }
+uuid = { workspace = true }
+walkdir = { workspace = true }
+vtt-rs = { workspace = true }
+spec-ai-config = { workspace = true }
+spec-ai-a2a.workspace = true
+spec-ai-neocortex = { workspace = true }
+spec-ai-plugin = { workspace = true }
+spec-ai-policy = { workspace = true }
+spec-ai-knowledge-graph = { workspace = true }
+spec-ai-graph-sync = { workspace = true, optional = true }
+spec-ai-otel = { workspace = true }
+spec-ai-supervisor = { workspace = true }
+
+image = { workspace = true }
+ndarray = { workspace = true }
+ort = { workspace = true }
+pdf-extract = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+rmcp = { version = "1.7.0", features = ["server", "transport-streamable-http-server"] }
+opentelemetry_sdk = { version = "0.33", features = ["testing"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+lfm-voice = { git = "https://github.com/geoffsee/lfm-voice-rs", default-features = false, features = ["metal"], optional = true }
+rodio = { version = "0.21", default-features = false, features = ["playback"], optional = true }
+
+[lints]
+workspace = true

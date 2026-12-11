@@ -1,0 +1,58 @@
+[package]
+name = "spec-ai-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["openai", "lmstudio", "web-scraping", "vttrs"]
+bundled = ["spec-ai-config/bundled"]
+duck-sys = ["spec-ai-config/duck-sys"]
+openai = ["spec-ai-core/openai"]
+anthropic = ["spec-ai-core/anthropic"]
+ollama = ["spec-ai-core/ollama"]
+mlx = ["spec-ai-core/mlx"]
+lmstudio = ["spec-ai-core/lmstudio"]
+vttrs = ["spec-ai-core/vttrs"]
+web-scraping = ["spec-ai-core/web-scraping"]
+integration-tests = ["spec-ai-core/integration-tests"]
+api = ["dep:spec-ai-api", "spec-ai-core/api"]
+axum-extra = ["api"]
+
+[dependencies]
+anon-telemetry = { workspace = true }
+spec-ai-core = { workspace = true }
+spec-ai-a2a.workspace = true
+axum.workspace = true
+async-trait.workspace = true
+spec-ai-config = { workspace = true }
+spec-ai-policy = { workspace = true }
+spec-ai-api = { workspace = true, optional = true }
+spec-ai-otel = { workspace = true, features = ["zmq"] }
+spec-ai-sidecar = { workspace = true }
+spec-ai-tui-app = { workspace = true }
+
+chrono = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+reqwest = { workspace = true }
+self_update = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+walkdir = { workspace = true }
+futures = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "spec-ai-sidecar"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+description = "Reusable sidecar process pattern for spec-ai: spawn, lifeline, readiness, and an optional ZeroMQ bus"
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = []
+zmq = ["dep:zmq"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+zmq = { version = "0.10", optional = true }
+
+[dev-dependencies]
+toml = { workspace = true }
+
+[lints]
+workspace = true

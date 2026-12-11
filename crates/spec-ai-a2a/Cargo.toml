@@ -1,0 +1,31 @@
+[package]
+name = "spec-ai-a2a"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Isolated A2A 1.0 JSON-RPC adapter for spec-ai"
+
+[features]
+default = []
+bundled = ["spec-ai-config/bundled"]
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+async-stream.workspace = true
+axum.workspace = true
+chrono.workspace = true
+eventsource-stream.workspace = true
+futures.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
+serde.workspace = true
+serde_json.workspace = true
+spec-ai-config.workspace = true
+tokio = { workspace = true, features = ["net"] }
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "macros", "rt-multi-thread", "process"] }
+
+[lints]
+workspace = true

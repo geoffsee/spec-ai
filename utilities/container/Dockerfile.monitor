@@ -1,0 +1,22 @@
+# Build the Rust + Topcoat live monitor (no Node/Bun runtime required).
+FROM rustlang/rust:nightly-bookworm-slim AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates libzmq3-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY . .
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    cargo build --release --locked -p spec-ai-monitor && \
+    cp /build/target/release/spec-ai-monitor /opt/spec-ai-monitor
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates libzmq5 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 monitor
+COPY --from=builder /opt/spec-ai-monitor /usr/local/bin/spec-ai-monitor
+ENV HOST=0.0.0.0 PORT=41537 OTEL_RELAY_ENDPOINT=tcp://spec-ai:47111
+USER monitor
+EXPOSE 41537
+ENTRYPOINT ["spec-ai-monitor"]

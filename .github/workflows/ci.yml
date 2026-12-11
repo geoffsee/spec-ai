@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - ci
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+# Container jobs default to /bin/sh; ensure bash is used everywhere.
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_HOME: /github/home/.cargo
+  CARGO_TERM_COLOR: always
+  # Prevent GCC from reading ./specs directories as a compiler spec file.
+  GCC_EXEC_PREFIX: /usr/lib/gcc/
+  # Suppress compliance telemetry during CI runs.
+  SPEC_AI_NO_TELEMETRY: "1"
+
+jobs:
+  ci:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/geoffsee/spec-ai-ci:latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Cache cargo registry, toolchain, and target
+        uses: actions/cache@v6
+        with:
+          path: |
+            /github/home/.cargo/bin/
+            /github/home/.cargo/registry/index/
+            /github/home/.cargo/registry/cache/
+            /github/home/.cargo/git/db/
+            /github/home/.cache/ort.pyke.io/
+            /usr/local/rustup/toolchains/
+            /usr/local/rustup/update-hashes/
+            target/
+          key: ci-linux-x86_64-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ci-linux-x86_64-
+
+      - name: Prepare build environment helper
+        run: |
+          cat > /tmp/ci-env.sh <<'EOF'
+          unset ORT_LIB_LOCATION
+          export ORT_STRATEGY=download
+          strip_onnx() {
+            awk -v v="${1:-}" 'BEGIN {
+              n = split(v, a, ":")
+              for (i = 1; i <= n; i++) {
+                if (a[i] != "" && a[i] !~ /^\/opt\/onnxruntime/) {
+                  out = (out == "" ? a[i] : out ":" a[i])
+                }
+              }
+              printf "%s", out
+            }'
+          }
+          cleaned_lib_path="$(strip_onnx "${LIBRARY_PATH:-}")"
+          if [ -n "$cleaned_lib_path" ]; then
+            export LIBRARY_PATH="$cleaned_lib_path"
+          else
+            unset LIBRARY_PATH
+          fi
+          cleaned_ld_path="$(strip_onnx "${LD_LIBRARY_PATH:-}")"
+          if [ -n "$cleaned_ld_path" ]; then
+            export LD_LIBRARY_PATH="$cleaned_ld_path"
+          else
+            unset LD_LIBRARY_PATH
+          fi
+          EOF
+
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy -D warnings
+        run: |
+          set -euo pipefail
+          source /tmp/ci-env.sh
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Run tests
+        run: |
+          set -euo pipefail
+          source /tmp/ci-env.sh
+          if command -v cargo-nextest >/dev/null 2>&1; then
+            cargo test-ci
+            cargo test-doc
+          else
+            cargo test --locked --workspace --all-features
+          fi

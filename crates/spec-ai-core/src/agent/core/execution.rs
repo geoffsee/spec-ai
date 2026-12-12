@@ -400,6 +400,7 @@ impl AgentCore {
         mut state: ModelLoopState,
     ) -> Result<ModelLoopOutcome> {
         let mut transcript = pruning::ToolLoopTranscript::new(base_prompt);
+        let mut file_read_ledger = pruning::FileReadLedger::default();
         let mut final_response;
         let mut finish_reason;
         let mut reasoning = None;
@@ -649,6 +650,7 @@ impl AgentCore {
                         run_id,
                         sdk_tool_calls,
                         &mut transcript,
+                        &mut file_read_ledger,
                         safety,
                         &mut state,
                     )
@@ -712,12 +714,61 @@ impl AgentCore {
         run_id: &str,
         tool_calls: Vec<ToolCall>,
         transcript: &mut pruning::ToolLoopTranscript,
+        file_read_ledger: &mut pruning::FileReadLedger,
         safety: &RunSafetyBudget,
         state: &mut ModelLoopState,
     ) -> Option<SafetyLimitHit> {
         for tool_call in tool_calls {
             let tool_name = &tool_call.function_name;
             let tool_args = &tool_call.arguments;
+            let resolved_args = self.resolve_tool_args_for_working_dir(tool_name, tool_args);
+
+            if tool_name == "file_read"
+                && let Some(prior_call_id) = file_read_ledger.lookup_unchanged(
+                    resolved_args.as_ref(),
+                    transcript,
+                    self.safety_config.recent_tool_results_to_keep,
+                    self.safety_config.stale_tool_result_max_chars,
+                )
+            {
+                self.emit_event(RunEvent::ToolCall {
+                    run_id: run_id.to_string(),
+                    tool_name: tool_name.clone(),
+                    arguments: resolved_args.as_ref().clone(),
+                });
+                if let Err(hit) = safety.record_tool_call(tool_name, resolved_args.as_ref()) {
+                    return Some(hit);
+                }
+                let result = ToolResult::success(pruning::FileReadLedger::format_unchanged_hint(
+                    &prior_call_id,
+                ));
+                if let Err(err) =
+                    self.log_tool_result(run_id, tool_name, resolved_args.as_ref(), &result)
+                {
+                    warn!("Failed to log deduplicated file_read result: {}", err);
+                }
+                self.emit_tool_result(run_id, tool_name, &result);
+                debug!(
+                    run_id = %run_id,
+                    tool_call_id = %tool_call.id,
+                    prior_call_id = %prior_call_id,
+                    "Short-circuited redundant file_read on unchanged file"
+                );
+                let (hit, _) = self.handle_tool_success(
+                    &tool_call.id,
+                    tool_name,
+                    tool_args,
+                    &result,
+                    transcript,
+                    safety,
+                    state,
+                    true,
+                );
+                if let Some(hit) = hit {
+                    return Some(hit);
+                }
+                continue;
+            }
 
             let request = tracing::info_span!("agent.tool.request", %run_id, tool_call_id = %tool_call.id, tool_name = %tool_name, result = tracing::field::Empty);
             let tool_timer = Instant::now();
@@ -743,7 +794,7 @@ impl AgentCore {
             self.log_timing("run_step.tool_execution.sdk", tool_timer);
             match exec_result {
                 Ok(result) => {
-                    if let Some(hit) = self.handle_tool_success(
+                    let (hit, exchange_idx) = self.handle_tool_success(
                         &tool_call.id,
                         tool_name,
                         tool_args,
@@ -751,11 +802,22 @@ impl AgentCore {
                         transcript,
                         safety,
                         state,
-                    ) {
+                        false,
+                    );
+                    if tool_name == "file_read"
+                        && result.success
+                        && let Some(idx) = exchange_idx
+                    {
+                        file_read_ledger.record_read(resolved_args.as_ref(), &tool_call.id, idx);
+                    } else {
+                        file_read_ledger.invalidate_for_tool(tool_name, resolved_args.as_ref());
+                    }
+                    if let Some(hit) = hit {
                         return Some(hit);
                     }
                 },
                 Err(e) => {
+                    file_read_ledger.invalidate_for_tool(tool_name, resolved_args.as_ref());
                     if let Some(hit) = safety.limit_hit() {
                         return Some(hit);
                     }
@@ -793,7 +855,8 @@ impl AgentCore {
         transcript: &mut pruning::ToolLoopTranscript,
         safety: &RunSafetyBudget,
         state: &mut ModelLoopState,
-    ) -> Option<SafetyLimitHit> {
+        deduplicated: bool,
+    ) -> (Option<SafetyLimitHit>, Option<usize>) {
         let invocation = ToolInvocation::from_result(tool_name, tool_args.clone(), result);
         let tool_output = invocation.output.clone().unwrap_or_default();
         let was_success = invocation.success;
@@ -805,7 +868,7 @@ impl AgentCore {
             error_message.starts_with(&format!("Tool '{tool_name}' was denied:"));
         state.tool_invocations.push(invocation);
         if let Err(hit) = safety.record_tool_output(&result.output) {
-            return Some(hit);
+            return (Some(hit), None);
         }
 
         if let Some(goal) = state.goal_context.as_mut() {
@@ -842,7 +905,24 @@ impl AgentCore {
                     ));
                 }
             }
-            transcript.push_tool_success(tool_call_id, tool_name, tool_args, tool_output, suffix);
+            let exchange_idx = if deduplicated {
+                transcript.push_deduplicated_tool_success(
+                    tool_call_id,
+                    tool_name,
+                    tool_args,
+                    tool_output,
+                    suffix,
+                )
+            } else {
+                transcript.push_tool_success(
+                    tool_call_id,
+                    tool_name,
+                    tool_args,
+                    tool_output,
+                    suffix,
+                )
+            };
+            (None, Some(exchange_idx))
         } else {
             let continuation = if matches!(tool_name, "start_process" | "spawn_agent")
                 && !state.approval_denied
@@ -856,8 +936,8 @@ impl AgentCore {
                 formatted.push_str("\nThe required action was denied. Do not repeat or bypass it. Explain the blocker instead of claiming completion.");
             }
             transcript.push_tool_error(tool_call_id, tool_name, tool_args, formatted);
+            (None, None)
         }
-        None
     }
     fn attach_tool_images(
         &self,

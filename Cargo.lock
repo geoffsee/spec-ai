@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "anon-telemetry"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "dirs-next",
  "serde",
@@ -7454,7 +7454,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7473,7 +7473,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-a2a"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -7492,7 +7492,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-acp"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -7516,7 +7516,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-api"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -7552,7 +7552,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-cli"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anon-telemetry",
  "anyhow",
@@ -7584,7 +7584,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-collective"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7600,7 +7600,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-config"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7628,7 +7628,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -7686,7 +7686,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-graph-sync"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7701,7 +7701,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-knowledge-graph"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7713,7 +7713,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-monitor"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anon-telemetry",
  "chrono",
@@ -7732,7 +7732,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-neocortex"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7749,7 +7749,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-otel"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "hostname",
  "opentelemetry",
@@ -7767,7 +7767,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-otel-relay"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anon-telemetry",
  "clap",
@@ -7782,7 +7782,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-plugin"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "abi_stable",
  "anyhow",
@@ -7797,7 +7797,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-policy"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7811,7 +7811,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-sdk"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anon-telemetry",
  "spec-ai-core",
@@ -7823,7 +7823,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-sidecar"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -7834,7 +7834,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-supervisor"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -7851,7 +7851,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-tui"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "crossterm",
  "futures",
@@ -7862,7 +7862,7 @@ dependencies = [
 
 [[package]]
 name = "spec-ai-tui-app"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "arboard",

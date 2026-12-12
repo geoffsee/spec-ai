@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.1](https://github.com/geoffsee/spec-ai/compare/v1.2.0...v1.2.1) (2026-12-12)
+
+
+### Performance Improvements
+
+* **pruning:** batch tool-output pruning into cache-friendly checkpoints ([#32](https://github.com/geoffsee/spec-ai/issues/32)) ([dc1d205](https://github.com/geoffsee/spec-ai/commit/dc1d205e65c1a80f558ee5b60069e892ddadddca))
+
 ## [1.2.0](https://github.com/geoffsee/spec-ai/compare/v1.1.1...v1.2.0) (2026-12-12)
 
 

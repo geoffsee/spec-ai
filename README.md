@@ -10,6 +10,12 @@ agent state, and enable capabilities such as a knowledge graph, multi-agent
 coordination, and an HTTP API.
 
 
+## Quickstart
+```shell
+curl -fsSL https://install.spec-ai.cloud | bash -s
+```
+
+
 ## Getting Started
 
 You will need the Rust toolchain specified in [`rust-toolchain.toml`](rust-toolchain.toml).

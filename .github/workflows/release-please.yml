@@ -7,6 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: write
   contents: write
   pull-requests: write
   packages: write
@@ -20,7 +21,14 @@ jobs:
       release_id: ${{ steps.release.outputs.id }}
       sha: ${{ steps.release.outputs.sha }}
       tag_name: ${{ steps.release.outputs.tag_name }}
+      used_pat: ${{ steps.token-mode.outputs.used_pat }}
     steps:
+      - name: Detect release token mode
+        id: token-mode
+        env:
+          HAS_PAT: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
+        run: echo "used_pat=${HAS_PAT}" >> "$GITHUB_OUTPUT"
+
       - name: Run release-please
         id: release
         uses: googleapis/release-please-action@v4
@@ -91,6 +99,22 @@ jobs:
           fi
           COMMIT_OID=$(printf '%s' "$RESPONSE" | jq -er '.data.createCommitOnBranch.commit.oid')
           echo "Synced Cargo.lock via signed GraphQL commit ${COMMIT_OID}."
+
+      - name: Trigger CI on release PR
+        if: steps.release.outputs.pr && steps.token-mode.outputs.used_pat != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_JSON: ${{ steps.release.outputs.pr }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          PR_NUMBER=$(printf '%s' "$PR_JSON" | jq -r '.number // empty')
+          if [ -z "$PR_NUMBER" ]; then
+            echo "No release PR opened; skipping CI dispatch."
+            exit 0
+          fi
+          HEAD_REF=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefName -q .headRefName)
+          gh workflow run ci.yml --repo "$REPO" --ref "$HEAD_REF"
 
   run-release:
     name: Build & Publish Release

@@ -30,7 +30,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: sdk-publish-${{ inputs.tag || inputs.commit_sha || github.ref }}
   cancel-in-progress: true
 
 # Container jobs default to sh. The build and version scripts use bash.
@@ -312,5 +312,23 @@ jobs:
         env:
           GITHUB_ACTOR: ${{ github.actor }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           SDK_VERSION: ${{ steps.version.outputs.sdk_version }}
-        run: gradle publish --no-daemon "-PsdkVersion=$SDK_VERSION"
+        run: |
+          set -euo pipefail
+          if [[ "$SDK_VERSION" != *-SNAPSHOT ]]; then
+            BASE_URL="https://maven.pkg.github.com/${GITHUB_REPOSITORY}/io/github/geoffsee/spec-ai-sdk/${SDK_VERSION}/spec-ai-sdk-${SDK_VERSION}"
+            EXPECTED_SUFFIXES=(".pom" ".module" ".jar" "-sources.jar" "-linux-x86_64.jar" "-linux-aarch64.jar" "-macos-aarch64.jar")
+            PRESENT=0
+            for suffix in "${EXPECTED_SUFFIXES[@]}"; do
+              STATUS=$(curl -sS -o /dev/null -w "%{http_code}" -I -u "${GITHUB_ACTOR}:${GITHUB_TOKEN}" "${BASE_URL}${suffix}")
+              if [ "$STATUS" = "200" ]; then
+                PRESENT=$((PRESENT + 1))
+              fi
+            done
+            if [ "$PRESENT" -eq "${#EXPECTED_SUFFIXES[@]}" ]; then
+              echo "All ${PRESENT} Maven artifacts for spec-ai-sdk:${SDK_VERSION} are already published; skipping duplicate upload."
+              exit 0
+            fi
+          fi
+          gradle publish --no-daemon "-PsdkVersion=$SDK_VERSION"

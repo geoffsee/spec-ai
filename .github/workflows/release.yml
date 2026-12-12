@@ -51,7 +51,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ inputs.tag || inputs.commit_sha || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -312,14 +312,7 @@ jobs:
       - build-linux-x86_64
       - build-linux-aarch64
       - build-macos-aarch64
-      - publish-sdk
-    if: >-
-      always() &&
-      github.repository_owner == 'geoffsee' &&
-      needs.build-linux-x86_64.result == 'success' &&
-      needs.build-linux-aarch64.result == 'success' &&
-      needs.build-macos-aarch64.result == 'success' &&
-      (needs.publish-sdk.result == 'success' || needs.publish-sdk.result == 'skipped')
+    if: github.repository_owner == 'geoffsee'
     permissions:
       contents: write
       packages: write
@@ -367,6 +360,13 @@ jobs:
               | jq -rs --arg tag "$TAG_NAME" '[.[][] | select(.tag_name == $tag) | .id][0] // empty')
           fi
           if [ -z "$RELEASE_ID" ]; then
+            if [ -n "${COMMIT_SHA:-}" ]; then
+              EXISTING_TAG_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG_NAME}" --jq '.sha' 2>/dev/null || true)
+              if [ -n "$EXISTING_TAG_SHA" ] && [ "$EXISTING_TAG_SHA" != "$COMMIT_SHA" ]; then
+                echo "Error: existing tag ${TAG_NAME} points to ${EXISTING_TAG_SHA}, conflicting with commit_sha ${COMMIT_SHA}." >&2
+                exit 1
+              fi
+            fi
             CREATE_PAYLOAD=$(jq -n \
               --arg tag "$TAG_NAME" \
               --arg name "$TAG_NAME" \
@@ -377,10 +377,30 @@ jobs:
               | gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" --input - --jq '.id')
             echo "Created draft release ${RELEASE_ID} for ${TAG_NAME}."
           else
-            IS_DRAFT=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '.draft')
+            DRAFT_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}")
+            IS_DRAFT=$(printf '%s' "$DRAFT_JSON" | jq -r '.draft')
+            DRAFT_TAG=$(printf '%s' "$DRAFT_JSON" | jq -r '.tag_name')
+            DRAFT_TARGET=$(printf '%s' "$DRAFT_JSON" | jq -r '.target_commitish')
             if [ "$IS_DRAFT" != "true" ]; then
               echo "Error: release ${TAG_NAME} (id=${RELEASE_ID}) is already published; immutable releases require uploading assets while still in draft." >&2
               exit 1
+            fi
+            if [ "$DRAFT_TAG" != "$TAG_NAME" ]; then
+              echo "Error: draft release ${RELEASE_ID} has tag_name '${DRAFT_TAG}', expected '${TAG_NAME}'." >&2
+              exit 1
+            fi
+            if [ -n "${COMMIT_SHA:-}" ]; then
+              EXISTING_TAG_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG_NAME}" --jq '.sha' 2>/dev/null || true)
+              if [ -n "$EXISTING_TAG_SHA" ]; then
+                if [ "$EXISTING_TAG_SHA" != "$COMMIT_SHA" ]; then
+                  echo "Error: existing tag ${TAG_NAME} points to ${EXISTING_TAG_SHA}, conflicting with commit_sha ${COMMIT_SHA}." >&2
+                  exit 1
+                fi
+              elif [ "$DRAFT_TARGET" != "$COMMIT_SHA" ]; then
+                echo "Aligning draft release ${RELEASE_ID} target_commitish from '${DRAFT_TARGET}' to '${COMMIT_SHA}'..."
+                gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+                  -f target_commitish="$COMMIT_SHA" >/dev/null
+              fi
             fi
             echo "Using draft release ${RELEASE_ID} for ${TAG_NAME}."
           fi

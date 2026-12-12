@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.3.0](https://github.com/geoffsee/spec-ai/compare/v1.2.0...v1.3.0) (2026-12-12)
+
+
+### Features
+
+* **safety:** support uncached-token and cache-discounted budgets ([#29](https://github.com/geoffsee/spec-ai/issues/29)) ([8b621e1](https://github.com/geoffsee/spec-ai/commit/8b621e19e0be4a9160142f32c804870c5b6b4e99))
+
+
+### Performance Improvements
+
+* **anthropic:** attach explicit cache_control ephemeral breakpoints ([#30](https://github.com/geoffsee/spec-ai/issues/30)) ([81f047b](https://github.com/geoffsee/spec-ai/commit/81f047ba7606f3704afc3782e36ee2cdb3642e67))
+* **pruning:** batch tool-output pruning into cache-friendly checkpoints ([#32](https://github.com/geoffsee/spec-ai/issues/32)) ([dc1d205](https://github.com/geoffsee/spec-ai/commit/dc1d205e65c1a80f558ee5b60069e892ddadddca))
+* **pruning:** prune stale and superseded file_write and file_edit arguments ([#28](https://github.com/geoffsee/spec-ai/issues/28)) ([c79e56e](https://github.com/geoffsee/spec-ai/commit/c79e56e342ee7474aee95392d808ae902e292b16))
+* **tools:** detect redundant consecutive file_read calls on unchanged files ([#31](https://github.com/geoffsee/spec-ai/issues/31)) ([ff78815](https://github.com/geoffsee/spec-ai/commit/ff788155702366a4f9fd6cb20b6d00e23707ab1e))
+
 ## [1.2.0](https://github.com/geoffsee/spec-ai/compare/v1.1.1...v1.2.0) (2026-12-12)
 
 

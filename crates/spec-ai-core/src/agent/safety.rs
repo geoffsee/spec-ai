@@ -90,6 +90,8 @@ pub struct SafetyStats {
     #[serde(default)]
     pub output_tokens: u64,
     pub total_tokens: u64,
+    #[serde(skip)]
+    discountable_cached_tokens: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit_hit: Option<SafetyLimitHit>,
 }
@@ -107,7 +109,10 @@ impl SafetyStats {
         } else {
             1.0
         };
-        let effective_cached = self.cached_tokens.min(self.total_tokens);
+        let effective_cached = self
+            .discountable_cached_tokens
+            .min(self.input_tokens)
+            .min(self.total_tokens);
         let weighted_cached = ((effective_cached as f64) * weight).round() as u64;
         let discount = effective_cached.saturating_sub(weighted_cached);
         self.total_tokens.saturating_sub(discount)
@@ -256,12 +261,17 @@ impl RunSafetyBudget {
         let input_tokens = usage.prompt_tokens as u64;
         let cached_tokens = usage.cached_tokens as u64;
         let output_tokens = usage.completion_tokens as u64;
+        let discountable_cached = cached_tokens.min(input_tokens);
         let uncached_tokens = input_tokens
             .saturating_sub(cached_tokens)
             .saturating_add(output_tokens);
 
         state.stats.input_tokens = state.stats.input_tokens.saturating_add(input_tokens);
         state.stats.cached_tokens = state.stats.cached_tokens.saturating_add(cached_tokens);
+        state.stats.discountable_cached_tokens = state
+            .stats
+            .discountable_cached_tokens
+            .saturating_add(discountable_cached);
         state.stats.uncached_tokens = state.stats.uncached_tokens.saturating_add(uncached_tokens);
         state.stats.output_tokens = state.stats.output_tokens.saturating_add(output_tokens);
         state.stats.total_tokens = state
@@ -437,8 +447,41 @@ impl RunSafetyBudget {
         Ok(ChildBudget {
             parent: self.clone(),
             allowance,
-            usage: Mutex::new(Default::default()),
+            state: Mutex::new(ChildBudgetState::default()),
         })
+    }
+
+    fn record_child_token_breakdown(&self, usage: &TokenUsage) -> Result<(), SafetyLimitHit> {
+        let mut state = self.inner.lock().expect("safety budget poisoned");
+        if !state.config.enabled {
+            return Ok(());
+        }
+
+        let input_tokens = usage.prompt_tokens as u64;
+        let cached_tokens = usage.cached_tokens as u64;
+        let output_tokens = usage.completion_tokens as u64;
+        let uncached_tokens = input_tokens
+            .saturating_sub(cached_tokens)
+            .saturating_add(output_tokens);
+
+        state.stats.input_tokens = state.stats.input_tokens.saturating_add(input_tokens);
+        state.stats.cached_tokens = state.stats.cached_tokens.saturating_add(cached_tokens);
+        state.stats.uncached_tokens = state.stats.uncached_tokens.saturating_add(uncached_tokens);
+        state.stats.output_tokens = state.stats.output_tokens.saturating_add(output_tokens);
+
+        if let Some(configured_uncached) = state.config.max_uncached_tokens_per_run {
+            let observed_uncached = state.stats.uncached_tokens;
+            if observed_uncached > configured_uncached {
+                return Err(Self::set_hit(
+                    &mut state,
+                    "max_uncached_tokens_per_run",
+                    configured_uncached,
+                    observed_uncached,
+                ));
+            }
+        }
+
+        Ok(())
     }
 
     fn set_hit(
@@ -474,23 +517,30 @@ impl RunSafetyBudget {
     }
 }
 
+#[derive(Debug, Default)]
+struct ChildBudgetState {
+    usage: spec_ai_supervisor::JobUsage,
+    discountable_cached_tokens: u64,
+}
+
 /// Parent reservation and conservative, single-charge accounting for one worker.
 #[derive(Debug)]
 pub struct ChildBudget {
     parent: RunSafetyBudget,
     pub allowance: spec_ai_supervisor::BudgetAllowance,
-    usage: Mutex<spec_ai_supervisor::JobUsage>,
+    state: Mutex<ChildBudgetState>,
 }
 
 impl ChildBudget {
     pub fn usage(&self) -> spec_ai_supervisor::JobUsage {
-        *self.usage.lock().expect("child budget poisoned")
+        self.state.lock().expect("child budget poisoned").usage
     }
 
     /// Reserves a dispatched call's worst-case token count before contacting a
     /// provider. Missing usage or a failed/ambiguous call retains this charge.
     pub fn model_call(&self, prompt: &str, config: &GenerationConfig) -> anyhow::Result<u64> {
-        let mut u = self.usage.lock().expect("child budget poisoned");
+        let mut s = self.state.lock().expect("child budget poisoned");
+        let u = &mut s.usage;
         let estimate = prompt.len() as u64 + u64::from(config.max_tokens.unwrap_or(2048));
         anyhow::ensure!(
             u.model_calls < self.allowance.model_calls,
@@ -515,22 +565,39 @@ impl ChildBudget {
         estimate: u64,
         actual: Option<&TokenUsage>,
     ) -> anyhow::Result<()> {
-        let mut u = self.usage.lock().expect("child budget poisoned");
+        let child_total = {
+            let mut s = self.state.lock().expect("child budget poisoned");
+            if let Some(actual) = actual {
+                s.usage.total_tokens = s
+                    .usage
+                    .total_tokens
+                    .saturating_sub(estimate)
+                    .saturating_add(actual.total_tokens as u64);
+                let discountable_cached =
+                    (actual.cached_tokens as u64).min(actual.prompt_tokens as u64);
+                s.discountable_cached_tokens = s
+                    .discountable_cached_tokens
+                    .saturating_add(discountable_cached);
+            }
+            s.usage.total_tokens
+        };
+
         if let Some(actual) = actual {
-            u.total_tokens = u
-                .total_tokens
-                .saturating_sub(estimate)
-                .saturating_add(actual.total_tokens as u64);
+            self.parent
+                .record_child_token_breakdown(actual)
+                .map_err(|hit| anyhow::anyhow!(hit.message))?;
         }
+
         anyhow::ensure!(
-            u.total_tokens <= self.allowance.total_tokens,
+            child_total <= self.allowance.total_tokens,
             "provider exceeded child token allowance"
         );
         Ok(())
     }
 
     pub fn tool_call(&self) -> anyhow::Result<()> {
-        let mut u = self.usage.lock().expect("child budget poisoned");
+        let mut s = self.state.lock().expect("child budget poisoned");
+        let u = &mut s.usage;
         anyhow::ensure!(
             u.tool_calls < self.allowance.tool_calls,
             "child tool-call allowance exhausted"
@@ -542,7 +609,10 @@ impl ChildBudget {
 
 impl Drop for ChildBudget {
     fn drop(&mut self) {
-        let usage = self.usage();
+        let (usage, discountable_cached_tokens) = {
+            let s = self.state.lock().expect("child budget poisoned");
+            (s.usage, s.discountable_cached_tokens)
+        };
         let mut s = self.parent.inner.lock().expect("safety budget poisoned");
         s.reserved.model_calls -= self.allowance.model_calls;
         s.reserved.tool_calls -= self.allowance.tool_calls;
@@ -554,6 +624,10 @@ impl Drop for ChildBudget {
             .saturating_add(usage.model_calls as usize);
         s.stats.tool_calls = s.stats.tool_calls.saturating_add(usage.tool_calls as usize);
         s.stats.total_tokens = s.stats.total_tokens.saturating_add(usage.total_tokens);
+        s.stats.discountable_cached_tokens = s
+            .stats
+            .discountable_cached_tokens
+            .saturating_add(discountable_cached_tokens);
         s.stats.prompt_bytes = s
             .stats
             .prompt_bytes
@@ -693,6 +767,7 @@ mod tests {
         let budget = RunSafetyBudget::new(SafetyConfig {
             max_total_tokens_per_run: 100_000,
             max_uncached_tokens_per_run: Some(10_000),
+            cached_token_budget_weight: Some(0.0),
             ..SafetyConfig::default()
         });
 
@@ -704,5 +779,86 @@ mod tests {
         assert_eq!(stats.input_tokens, 1_000);
         assert_eq!(stats.cached_tokens, 1_500);
         assert_eq!(stats.output_tokens, 500);
+        // Anomalous cached > input must never discount output_tokens.
+        assert_eq!(stats.effective_total_tokens(Some(0.0)), 500);
+
+        // Subsequent normal call must not inherit leftover excess cached tokens from the anomalous call.
+        budget.record_token_usage(&usage(1_000, 0, 500)).unwrap();
+        let stats = budget.stats();
+        assert_eq!(stats.uncached_tokens, 2_000);
+        assert_eq!(stats.effective_total_tokens(Some(0.0)), 2_000);
+    }
+
+    #[test]
+    fn child_budget_forwards_token_breakdown_and_enforces_parent_uncached_limit_without_double_counting()
+     {
+        let parent = RunSafetyBudget::new(SafetyConfig {
+            max_total_tokens_per_run: 100_000,
+            max_uncached_tokens_per_run: Some(3_000),
+            cached_token_budget_weight: Some(0.0),
+            ..SafetyConfig::default()
+        });
+
+        // Parent consumes 1,000 uncached tokens (2,000 input with 1,500 cached + 500 output = 2,500 total).
+        parent
+            .record_token_usage(&usage(2_000, 1_500, 500))
+            .unwrap();
+
+        let allowance = spec_ai_supervisor::BudgetAllowance {
+            model_calls: 2,
+            tool_calls: 4,
+            total_tokens: 16_000,
+            prompt_bytes: 32_000,
+        };
+        let gen_cfg = GenerationConfig {
+            max_tokens: Some(1_000),
+            ..GenerationConfig::default()
+        };
+
+        // First child call adds 1,500 uncached (5,000 input with 4,000 cached + 500 output = 5,500 total).
+        // Combined uncached = 2,500 <= 3,000.
+        let child = parent.reserve_child(allowance).unwrap();
+        let est1 = child.model_call("hello", &gen_cfg).unwrap();
+        child
+            .reconcile_tokens(est1, Some(&usage(5_000, 4_000, 500)))
+            .unwrap();
+        drop(child);
+
+        let stats = parent.stats();
+        assert_eq!(stats.input_tokens, 7_000);
+        assert_eq!(stats.cached_tokens, 5_500);
+        assert_eq!(stats.output_tokens, 1_000);
+        assert_eq!(stats.uncached_tokens, 2_500);
+        // Raw total must be 2,500 (parent) + 5,500 (child) = 8,000 (not double-counted).
+        assert_eq!(stats.total_tokens, 8_000);
+        // With cached_token_budget_weight = 0.0, effective total equals uncached (2,500).
+        assert_eq!(stats.effective_total_tokens(Some(0.0)), 2_500);
+        assert!(parent.limit_hit().is_none());
+
+        // Second child call adds 1,000 uncached (1,500 input with 1,000 cached + 500 output = 2,000 total).
+        // Combined uncached = 3,500 > 3,000 -> fails with parent's max_uncached_tokens_per_run.
+        let child2 = parent.reserve_child(allowance).unwrap();
+        let est2 = child2.model_call("world", &gen_cfg).unwrap();
+        let err = child2
+            .reconcile_tokens(est2, Some(&usage(1_500, 1_000, 500)))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("max_uncached_tokens_per_run"),
+            "unexpected error: {err}"
+        );
+        drop(child2);
+
+        let hit = parent
+            .limit_hit()
+            .expect("parent should record max_uncached_tokens_per_run hit");
+        assert_eq!(hit.limit, "max_uncached_tokens_per_run");
+        assert_eq!(hit.configured, 3_000);
+        assert_eq!(hit.observed, 3_500);
+
+        let final_stats = parent.stats();
+        // Raw total must be 8,000 + 2,000 = 10,000 (still not double-counted).
+        assert_eq!(final_stats.total_tokens, 10_000);
+        assert_eq!(final_stats.uncached_tokens, 3_500);
+        assert_eq!(final_stats.effective_total_tokens(Some(0.0)), 3_500);
     }
 }

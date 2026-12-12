@@ -137,11 +137,15 @@ impl SessionEntry {
 
     fn install_turn_cancellation(&self) -> Arc<TurnCancellation> {
         let next = Arc::new(TurnCancellation::new());
-        let previous = self.active_turn.lock().replace(next.clone());
+        self.install_existing_turn_cancellation(next.clone());
+        next
+    }
+
+    fn install_existing_turn_cancellation(&self, next: Arc<TurnCancellation>) {
+        let previous = self.active_turn.lock().replace(next);
         if let Some(prev) = previous {
             prev.cancel();
         }
-        next
     }
 
     fn clear_turn_cancellation(&self, token: &Arc<TurnCancellation>) {
@@ -167,8 +171,13 @@ struct ServerState {
     projects: AsyncMutex<HashMap<PathBuf, Arc<SharedProject>>>,
     sessions: SyncMutex<HashMap<String, Arc<SessionEntry>>>,
     session_ops: SyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    queued_cancels: SyncMutex<HashMap<String, Vec<Arc<TurnCancellation>>>>,
+    list_snapshots: SyncMutex<HashMap<String, Vec<v1::SessionInfo>>>,
+    list_snapshot_order: SyncMutex<VecDeque<String>>,
     next_entry_epoch: AtomicU64,
 }
+
+const MAX_LIST_SNAPSHOTS: usize = 64;
 
 impl ServerState {
     fn new(options: AcpServerOptions) -> anyhow::Result<Self> {
@@ -179,8 +188,56 @@ impl ServerState {
             projects: AsyncMutex::new(HashMap::new()),
             sessions: SyncMutex::new(HashMap::new()),
             session_ops: SyncMutex::new(HashMap::new()),
+            queued_cancels: SyncMutex::new(HashMap::new()),
+            list_snapshots: SyncMutex::new(HashMap::new()),
+            list_snapshot_order: SyncMutex::new(VecDeque::new()),
             next_entry_epoch: AtomicU64::new(1),
         })
+    }
+
+    fn register_queued_cancel(&self, session_id: &str) -> Arc<TurnCancellation> {
+        let token = Arc::new(TurnCancellation::new());
+        self.queued_cancels
+            .lock()
+            .entry(session_id.to_string())
+            .or_default()
+            .push(token.clone());
+        token
+    }
+
+    fn take_queued_cancel(&self, session_id: &str, token: &Arc<TurnCancellation>) {
+        let mut map = self.queued_cancels.lock();
+        if let Some(vec) = map.get_mut(session_id) {
+            vec.retain(|item| !Arc::ptr_eq(item, token));
+            if vec.is_empty() {
+                map.remove(session_id);
+            }
+        }
+    }
+
+    fn cancel_session_turns(&self, session_id: &str) {
+        if let Some(entry) = self.sessions.lock().get(session_id).cloned() {
+            entry.cancel_active_turn();
+        }
+        if let Some(queued) = self.queued_cancels.lock().get(session_id).cloned() {
+            for token in queued {
+                token.cancel();
+            }
+        }
+    }
+
+    fn store_list_snapshot(&self, items: Vec<v1::SessionInfo>) -> String {
+        let id = uuid::Uuid::now_v7().to_string();
+        let mut snaps = self.list_snapshots.lock();
+        let mut order = self.list_snapshot_order.lock();
+        while order.len() >= MAX_LIST_SNAPSHOTS {
+            if let Some(evicted) = order.pop_front() {
+                snaps.remove(&evicted);
+            }
+        }
+        snaps.insert(id.clone(), items);
+        order.push_back(id.clone());
+        id
     }
 
     fn next_epoch(&self) -> u64 {
@@ -246,8 +303,9 @@ impl ServerState {
         let (store, persistence) = open_project(&self.layout, &root)
             .map_err(|err| Error::internal_error().data(format!("{err:#}")))?;
         let store = Arc::new(store);
-        let jobs = JobRuntime::new(persistence.clone(), store.jobs_root())
-            .map_err(|err| Error::internal_error().data(format!("{err:#}")))?;
+        let jobs =
+            JobRuntime::with_working_root(persistence.clone(), root.clone(), store.jobs_root())
+                .map_err(|err| Error::internal_error().data(format!("{err:#}")))?;
         let shared = Arc::new(SharedProject {
             root: root.clone(),
             store,
@@ -396,7 +454,7 @@ impl ServerState {
             .select_agent_profile(&project.persistence, cwd)
             .map_err(|err| Error::internal_error().data(format!("{err:#}")))?;
 
-        let existing_record = project
+        let _existing_record = project
             .persistence
             .ensure_session(session_id, Some(&agent_name))
             .map_err(|err| Error::internal_error().data(format!("{err:#}")))?;
@@ -450,15 +508,26 @@ impl ServerState {
             })?;
         }
 
-        if is_new_session || existing_record.cwd.is_none() {
-            let cwd_str = cwd.to_string_lossy();
-            let _ = project
-                .persistence
-                .set_session_cwd(session_id, Some(cwd_str.as_ref()));
-        }
-        if let Ok(Some(record)) = project.persistence.get_session(session_id) {
-            let _ = project.store.publish_session(&record);
-        }
+        let cwd_str = cwd.to_string_lossy();
+        project
+            .persistence
+            .set_session_cwd(session_id, Some(cwd_str.as_ref()))
+            .map_err(|err| {
+                rollback_on_err(
+                    Error::internal_error().data(format!("saving session cwd: {err:#}")),
+                )
+            })?;
+        let record = project
+            .persistence
+            .get_session(session_id)
+            .map_err(|err| rollback_on_err(Error::internal_error().data(format!("{err:#}"))))?
+            .ok_or_else(|| {
+                rollback_on_err(Error::internal_error().data("session record missing after setup"))
+            })?;
+        project
+            .store
+            .publish_session(&record)
+            .map_err(|err| rollback_on_err(Error::internal_error().data(format!("{err:#}"))))?;
 
         Ok(engine)
     }
@@ -716,12 +785,36 @@ impl ServerState {
         &self,
         request: v1::ListSessionsRequest,
     ) -> Result<v1::ListSessionsResponse, Error> {
-        let offset: usize = match &request.cursor {
-            Some(cursor) => cursor
+        if let Some(cursor) = &request.cursor {
+            let Some((snap_id, offset_str)) = cursor.split_once(':') else {
+                return Err(Error::invalid_params().data("invalid pagination cursor"));
+            };
+            let offset = offset_str
                 .parse::<usize>()
-                .map_err(|_| Error::invalid_params().data("invalid pagination cursor"))?,
-            None => 0,
-        };
+                .map_err(|_| Error::invalid_params().data("invalid pagination cursor"))?;
+            let snapshot = self
+                .list_snapshots
+                .lock()
+                .get(snap_id)
+                .cloned()
+                .ok_or_else(|| {
+                    Error::invalid_params().data("unknown or expired pagination cursor")
+                })?;
+            let total = snapshot.len();
+            let page: Vec<v1::SessionInfo> = snapshot
+                .into_iter()
+                .skip(offset)
+                .take(LIST_SESSIONS_PAGE_SIZE)
+                .collect();
+            let next_end = offset.saturating_add(page.len());
+            let next_cursor = if next_end < total {
+                Some(format!("{snap_id}:{next_end}"))
+            } else {
+                self.list_snapshots.lock().remove(snap_id);
+                None
+            };
+            return Ok(v1::ListSessionsResponse::new(page).next_cursor(next_cursor));
+        }
 
         // Sync any open projects to the catalog first so catalog queries are fresh.
         {
@@ -753,12 +846,17 @@ impl ServerState {
 
         let total = all_items.len();
         let page: Vec<v1::SessionInfo> = all_items
-            .into_iter()
-            .skip(offset)
+            .iter()
             .take(LIST_SESSIONS_PAGE_SIZE)
+            .cloned()
             .collect();
-        let next_end = offset.saturating_add(page.len());
-        let next_cursor = (next_end < total).then(|| next_end.to_string());
+        let next_end = page.len();
+        let next_cursor = if next_end < total {
+            let snap_id = self.store_list_snapshot(all_items);
+            Some(format!("{snap_id}:{next_end}"))
+        } else {
+            None
+        };
 
         Ok(v1::ListSessionsResponse::new(page).next_cursor(next_cursor))
     }
@@ -863,7 +961,8 @@ impl ServerState {
         // Fast path: if the session is already registered, install the cancellation token
         // synchronously inside the dispatch loop so an immediate `session/cancel` cannot race.
         // If a pipelined `session/load` or `session/resume` for this session_id is still
-        // initializing in the background, await its per-session op gate in the spawned task.
+        // initializing in the background, register a queued cancellation token immediately
+        // and await its per-session op gate in the spawned task.
         let ready = self
             .sessions
             .lock()
@@ -874,7 +973,9 @@ impl ServerState {
                 (entry, token)
             });
         let pending_gate = if ready.is_none() {
-            Some(self.acquire_session_op_gate(session_id_str))
+            let gate = self.acquire_session_op_gate(session_id_str);
+            let queued_cancel = self.register_queued_cancel(session_id_str);
+            Some((gate, queued_cancel))
         } else {
             None
         };
@@ -916,7 +1017,7 @@ fn build_session_info(
 async fn run_spawned_prompt_turn(
     state: Arc<ServerState>,
     ready: Option<(Arc<SessionEntry>, Arc<TurnCancellation>)>,
-    pending_gate: Option<Arc<AsyncMutex<()>>>,
+    pending_gate: Option<(Arc<AsyncMutex<()>>, Arc<TurnCancellation>)>,
     session_id_wire: v1::SessionId,
     converted: ConvertedPrompt,
     responder: Responder<v1::PromptResponse>,
@@ -925,20 +1026,25 @@ async fn run_spawned_prompt_turn(
     let (entry, turn_cancel) = match ready {
         Some(pair) => pair,
         None => {
-            let resolved = if let Some(gate) = pending_gate {
-                let guard = gate.lock().await;
-                let sid = session_id_wire.0.as_ref();
-                let found = state.sessions.lock().get(sid).cloned().map(|e| {
-                    let tok = e.install_turn_cancellation();
-                    (e, tok)
-                });
+            let Some((gate, queued_cancel)) = pending_gate else {
+                return responder
+                    .respond_with_error(v1::Error::session_not_found(session_id_wire).into());
+            };
+            let guard = gate.lock().await;
+            let sid = session_id_wire.0.as_ref();
+            state.take_queued_cancel(sid, &queued_cancel);
+            if queued_cancel.is_cancelled() {
                 drop(guard);
                 state.cleanup_session_op_gate(sid, gate);
-                found
-            } else {
-                None
-            };
-            let Some(pair) = resolved else {
+                return responder.respond(v1::PromptResponse::new(v1::StopReason::Cancelled));
+            }
+            let found = state.sessions.lock().get(sid).cloned().map(|e| {
+                e.install_existing_turn_cancellation(queued_cancel.clone());
+                (e, queued_cancel)
+            });
+            drop(guard);
+            state.cleanup_session_op_gate(sid, gate);
+            let Some(pair) = found else {
                 return responder
                     .respond_with_error(v1::Error::session_not_found(session_id_wire).into());
             };
@@ -1119,6 +1225,8 @@ async fn try_execute_streaming_step(
 
     let message_id = v1::MessageId::new(entry.next_id("msg"));
     let mut accumulated = String::new();
+    let mut streamed_text = String::new();
+    let mut buffering_think_prefix = false;
     let mut token_usage = None;
     let mut finish_reason = None;
 
@@ -1135,20 +1243,20 @@ async fn try_execute_streaming_step(
         };
 
         match item_result {
-            Ok(ModelStreamItem::Content(chunk)) => {
-                if !chunk.is_empty() {
-                    accumulated.push_str(&chunk);
-                    let content_chunk =
-                        v1::ContentChunk::new(v1::ContentBlock::Text(v1::TextContent::new(chunk)))
-                            .message_id(message_id.clone());
-                    if let Err(err) = cx.send_notification(v1::SessionNotification::new(
-                        session_id_wire.clone(),
-                        v1::SessionUpdate::AgentMessageChunk(content_chunk),
-                    )) {
-                        return StreamingAttempt::Finished(Err(err));
-                    }
+            Ok(ModelStreamItem::Content(chunk)) if !chunk.is_empty() => {
+                if let Err(err) = emit_incremental_stream_chunk(
+                    cx,
+                    session_id_wire,
+                    &message_id,
+                    &mut accumulated,
+                    &mut streamed_text,
+                    &mut buffering_think_prefix,
+                    chunk,
+                ) {
+                    return StreamingAttempt::Finished(Err(err));
                 }
             },
+            Ok(ModelStreamItem::Content(_)) => {},
             Ok(ModelStreamItem::Usage(usage)) => {
                 token_usage = Some(usage);
             },
@@ -1192,9 +1300,21 @@ async fn try_execute_streaming_step(
         )
         .await
     {
-        Ok(Some(output)) => StreamingAttempt::Finished(Ok(TurnExecution::Completed(
-            map_stop_reason(output.finish_reason.as_deref()),
-        ))),
+        Ok(Some(output)) => {
+            if let Err(err) = reconcile_final_output_notifications(
+                entry,
+                session_id_wire,
+                cx,
+                &message_id,
+                &streamed_text,
+                &output,
+            ) {
+                return StreamingAttempt::Finished(Err(err));
+            }
+            StreamingAttempt::Finished(Ok(TurnExecution::Completed(map_stop_reason(
+                output.finish_reason.as_deref(),
+            ))))
+        },
         Ok(None) => StreamingAttempt::Finished(Ok(TurnExecution::Cancelled)),
         Err(err) => {
             if is_cancelled() {
@@ -1216,12 +1336,86 @@ struct TrackedToolCall {
     raw_input: serde_json::Value,
 }
 
+fn emit_incremental_stream_chunk(
+    cx: &ConnectionTo<Client>,
+    session_id_wire: &v1::SessionId,
+    message_id: &v1::MessageId,
+    accumulated: &mut String,
+    streamed_text: &mut String,
+    buffering_think_prefix: &mut bool,
+    chunk: String,
+) -> Result<(), Error> {
+    accumulated.push_str(&chunk);
+    if streamed_text.is_empty() && accumulated.trim_start().starts_with('<') {
+        *buffering_think_prefix = true;
+    }
+    if *buffering_think_prefix {
+        return Ok(());
+    }
+    streamed_text.push_str(&chunk);
+    let content_chunk = v1::ContentChunk::new(v1::ContentBlock::Text(v1::TextContent::new(chunk)))
+        .message_id(message_id.clone());
+    cx.send_notification(v1::SessionNotification::new(
+        session_id_wire.clone(),
+        v1::SessionUpdate::AgentMessageChunk(content_chunk),
+    ))
+}
+
+fn reconcile_final_output_notifications(
+    entry: &SessionEntry,
+    session_id_wire: &v1::SessionId,
+    cx: &ConnectionTo<Client>,
+    current_message_id: &v1::MessageId,
+    streamed_text: &str,
+    output: &AgentOutput,
+) -> Result<(), Error> {
+    if let Some(thought) = output.reasoning.as_deref()
+        && !thought.is_empty()
+    {
+        let thought_chunk = v1::ContentChunk::new(v1::ContentBlock::Text(v1::TextContent::new(
+            thought.to_string(),
+        )))
+        .message_id(v1::MessageId::new(entry.next_id("thought")));
+        cx.send_notification(v1::SessionNotification::new(
+            session_id_wire.clone(),
+            v1::SessionUpdate::AgentThoughtChunk(thought_chunk),
+        ))?;
+    }
+
+    let final_text = output.response.as_str();
+    if final_text.is_empty() || final_text == streamed_text {
+        return Ok(());
+    }
+
+    let (target_message_id, payload) = if streamed_text.is_empty() {
+        (current_message_id.clone(), final_text.to_string())
+    } else if let Some(suffix) = final_text.strip_prefix(streamed_text) {
+        (current_message_id.clone(), suffix.to_string())
+    } else {
+        // The authoritative final response replaced the streamed draft (e.g. a post-stream
+        // safety limit hit). Emit it under a fresh MessageId rather than appending it as a suffix.
+        (
+            v1::MessageId::new(entry.next_id("msg")),
+            final_text.to_string(),
+        )
+    };
+
+    let chunk = v1::ContentChunk::new(v1::ContentBlock::Text(v1::TextContent::new(payload)))
+        .message_id(target_message_id);
+    cx.send_notification(v1::SessionNotification::new(
+        session_id_wire.clone(),
+        v1::SessionUpdate::AgentMessageChunk(chunk),
+    ))
+}
+
 struct RunEventTracker<'a> {
     entry: &'a SessionEntry,
     session_id_wire: &'a v1::SessionId,
     cx: &'a ConnectionTo<Client>,
     current_message_id: v1::MessageId,
+    raw_accumulated_in_current_message: String,
     streamed_text_in_current_message: String,
+    buffering_think_prefix: bool,
     pending_tools: VecDeque<TrackedToolCall>,
 }
 
@@ -1236,7 +1430,9 @@ impl<'a> RunEventTracker<'a> {
             entry,
             session_id_wire,
             cx,
+            raw_accumulated_in_current_message: String::new(),
             streamed_text_in_current_message: String::new(),
+            buffering_think_prefix: false,
             pending_tools: VecDeque::new(),
         }
     }
@@ -1245,19 +1441,32 @@ impl<'a> RunEventTracker<'a> {
         match event {
             RunEvent::MessageStarted { .. } => {
                 self.current_message_id = v1::MessageId::new(self.entry.next_id("msg"));
+                self.raw_accumulated_in_current_message.clear();
                 self.streamed_text_in_current_message.clear();
+                self.buffering_think_prefix = false;
             },
             RunEvent::MessageDelta { content, .. } => {
                 if !content.is_empty() {
-                    self.streamed_text_in_current_message.push_str(&content);
-                    let chunk = v1::ContentChunk::new(v1::ContentBlock::Text(
-                        v1::TextContent::new(content),
-                    ))
-                    .message_id(self.current_message_id.clone());
-                    self.cx.send_notification(v1::SessionNotification::new(
-                        self.session_id_wire.clone(),
-                        v1::SessionUpdate::AgentMessageChunk(chunk),
-                    ))?;
+                    self.raw_accumulated_in_current_message.push_str(&content);
+                    if self.streamed_text_in_current_message.is_empty()
+                        && self
+                            .raw_accumulated_in_current_message
+                            .trim_start()
+                            .starts_with('<')
+                    {
+                        self.buffering_think_prefix = true;
+                    }
+                    if !self.buffering_think_prefix {
+                        self.streamed_text_in_current_message.push_str(&content);
+                        let chunk = v1::ContentChunk::new(v1::ContentBlock::Text(
+                            v1::TextContent::new(content),
+                        ))
+                        .message_id(self.current_message_id.clone());
+                        self.cx.send_notification(v1::SessionNotification::new(
+                            self.session_id_wire.clone(),
+                            v1::SessionUpdate::AgentMessageChunk(chunk),
+                        ))?;
+                    }
                 }
             },
             RunEvent::ToolCall {
@@ -1360,17 +1569,14 @@ impl<'a> RunEventTracker<'a> {
     }
 
     fn flush_final_output(&mut self, output: &AgentOutput) -> Result<(), Error> {
-        if self.streamed_text_in_current_message.is_empty() && !output.response.is_empty() {
-            let chunk = v1::ContentChunk::new(v1::ContentBlock::Text(v1::TextContent::new(
-                output.response.clone(),
-            )))
-            .message_id(self.current_message_id.clone());
-            self.cx.send_notification(v1::SessionNotification::new(
-                self.session_id_wire.clone(),
-                v1::SessionUpdate::AgentMessageChunk(chunk),
-            ))?;
-        }
-        Ok(())
+        reconcile_final_output_notifications(
+            self.entry,
+            self.session_id_wire,
+            self.cx,
+            &self.current_message_id,
+            &self.streamed_text_in_current_message,
+            output,
+        )
     }
 }
 
@@ -1714,9 +1920,7 @@ impl AcpServer {
                 async move |request: v1::CloseSessionRequest, responder, cx| {
                     let state = close_session_state.clone();
                     let sid = request.session_id.0.to_string();
-                    if let Some(entry) = state.sessions.lock().get(&sid).cloned() {
-                        entry.cancel_active_turn();
-                    }
+                    state.cancel_session_turns(&sid);
                     let gate = state.acquire_session_op_gate(&sid);
                     cx.spawn(async move {
                         let guard = gate.lock().await;
@@ -1731,9 +1935,7 @@ impl AcpServer {
             .on_receive_notification(
                 async move |notification: v1::CancelNotification, _cx| {
                     let session_id = notification.session_id.0.as_ref();
-                    if let Some(entry) = cancel_state.sessions.lock().get(session_id).cloned() {
-                        entry.cancel_active_turn();
-                    }
+                    cancel_state.cancel_session_turns(session_id);
                     Ok(())
                 },
                 agent_client_protocol::on_receive_notification!(),

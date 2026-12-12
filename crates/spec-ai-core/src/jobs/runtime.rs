@@ -34,6 +34,28 @@ pub fn is_reportable_failure(state: JobState) -> bool {
 }
 
 impl JobRuntime {
+    pub fn set_session_working_dir(&self, session_id: &str, cwd: Option<PathBuf>) {
+        let mut dirs = self.session_working_dirs.lock().unwrap();
+        match cwd {
+            Some(dir) => {
+                let resolved = dir.canonicalize().unwrap_or(dir);
+                dirs.insert(session_id.to_string(), resolved);
+            },
+            None => {
+                dirs.remove(session_id);
+            },
+        }
+    }
+
+    pub fn working_root_for(&self, session_id: &str) -> PathBuf {
+        self.session_working_dirs
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_else(|| self.working_root.clone())
+    }
+
     /// Failed jobs of `session` that the parent agent has not been told about.
     /// Each failure is returned once.
     pub fn take_unreported_failures(&self, session: &str) -> Vec<JobRecord> {
@@ -178,6 +200,7 @@ pub struct JobRuntime {
     submissions: tokio::sync::Mutex<()>,
     reported_failures: Mutex<HashSet<JobId>>,
     authorities: Mutex<HashMap<String, Weak<ToolRegistry>>>,
+    session_working_dirs: Mutex<HashMap<String, PathBuf>>,
 }
 
 impl JobRuntime {
@@ -186,6 +209,18 @@ impl JobRuntime {
             persistence,
             std::env::current_dir()?,
             BackendConfig::for_current_exe(root)?,
+        )
+    }
+
+    pub fn with_working_root(
+        persistence: Persistence,
+        working_root: PathBuf,
+        jobs_root: PathBuf,
+    ) -> Result<Arc<Self>> {
+        Self::with_backend_config(
+            persistence,
+            working_root,
+            BackendConfig::for_current_exe(jobs_root)?,
         )
     }
 
@@ -207,6 +242,7 @@ impl JobRuntime {
             submissions: tokio::sync::Mutex::new(()),
             reported_failures: Mutex::new(HashSet::new()),
             authorities: Mutex::new(HashMap::new()),
+            session_working_dirs: Mutex::new(HashMap::new()),
         });
         *slot.lock().unwrap() = Arc::downgrade(&runtime);
         Ok(runtime)
@@ -995,7 +1031,7 @@ impl LaunchPreparer for DeferredPorts {
             let tool = match payload { JobPayload::Process(_) => "start_process", JobPayload::Agent(_) => "spawn_agent" };
             authority.check_plan_mode(tool, &Value::Null).map_err(|reason| anyhow!(reason))?;
             match payload {
-                JobPayload::Process(task) => ProcessPreparer { working_root: runtime.working_root.clone() }.plan(task).map_err(|e| anyhow!(e)),
+                JobPayload::Process(task) => ProcessPreparer { working_root: runtime.working_root_for(&record.owner.session_id) }.plan(task).map_err(|e| anyhow!(e)),
                 JobPayload::Agent(task) => {
                     let grant = runtime.grant(record)?;
                     let manifest = workspace::stage_inputs(&runtime.working_root, &task.inputs, &paths.workspace, WorkspaceLimits::default(), grant.sensitive_approved)?;

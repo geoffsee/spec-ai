@@ -1224,23 +1224,47 @@ impl AgentCore {
         is_cancelled: &(dyn Fn() -> bool + Send + Sync),
         mut wait_cancel: std::pin::Pin<&mut (dyn std::future::Future<Output = ()> + Send)>,
     ) -> Result<Option<AgentOutput>> {
-        if is_cancelled() {
-            let _ = self.streaming_prompt.take();
-            let _ = self.streaming_safety.take();
-            return Ok(None);
-        }
-
         let run_id = self
             .current_run_id
             .clone()
             .unwrap_or_else(|| format!("run-{}", Utc::now().timestamp_micros()));
-        let streaming_prompt = self.streaming_prompt.take();
+        if let Some(prompt) = self.streaming_prompt.take() {
+            let purpose = if self.usage_purpose == crate::persistence::usage::UsagePurpose::Main {
+                crate::persistence::usage::UsagePurpose::Streaming
+            } else {
+                self.usage_purpose
+            };
+            crate::agent::usage::record(
+                &self.persistence,
+                &self.session_id,
+                Some(&run_id),
+                self.provider.as_ref(),
+                purpose,
+                &prompt,
+                content,
+                None,
+                token_usage.as_ref(),
+            );
+        }
+        if let Some(usage) = &token_usage {
+            crate::agent::telemetry::record_llm_tokens(
+                self.provider.kind().as_str(),
+                usage.prompt_tokens as u64,
+                usage.completion_tokens as u64,
+            );
+        }
+
+        if is_cancelled() {
+            let _ = self.streaming_safety.take();
+            return Ok(None);
+        }
+
         let finalize_timer = Instant::now();
         let safety = self
             .streaming_safety
             .take()
             .unwrap_or_else(|| self.start_safety_budget());
-        let mut accumulated_usage = token_usage.clone();
+        let mut accumulated_usage = token_usage;
         let mut effective_content = content.to_string();
         let mut effective_finish_reason = finish_reason;
 
@@ -1284,33 +1308,6 @@ impl AgentCore {
 
         if is_cancelled() {
             return Ok(None);
-        }
-
-        // Commit point: record usage, persist the assistant message, and update history together.
-        if let Some(prompt) = streaming_prompt {
-            let purpose = if self.usage_purpose == crate::persistence::usage::UsagePurpose::Main {
-                crate::persistence::usage::UsagePurpose::Streaming
-            } else {
-                self.usage_purpose
-            };
-            crate::agent::usage::record(
-                &self.persistence,
-                &self.session_id,
-                Some(&run_id),
-                self.provider.as_ref(),
-                purpose,
-                &prompt,
-                content,
-                None,
-                token_usage.as_ref(),
-            );
-        }
-        if let Some(usage) = &token_usage {
-            crate::agent::telemetry::record_llm_tokens(
-                self.provider.kind().as_str(),
-                usage.prompt_tokens as u64,
-                usage.completion_tokens as u64,
-            );
         }
 
         // Store the assistant message

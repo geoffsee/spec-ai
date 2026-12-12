@@ -129,15 +129,57 @@ fn spawn_cancelled_permission_response(
     })
 }
 
+/// Provider whose `generate`/`generate_with_deltas` fail if invoked, proving that a session
+/// with `allowed_tools = Some([])` uses `run_step_streaming` rather than the interactive loop.
+struct StreamOnlyStrictProvider;
+
+#[async_trait]
+impl ModelProvider for StreamOnlyStrictProvider {
+    async fn generate(
+        &self,
+        _prompt: &str,
+        _config: &GenerationConfig,
+    ) -> anyhow::Result<ModelResponse> {
+        anyhow::bail!("StreamOnlyStrictProvider must not take the interactive generate path")
+    }
+
+    async fn stream(
+        &self,
+        _prompt: &str,
+        _config: &GenerationConfig,
+    ) -> anyhow::Result<Pin<Box<dyn Stream<Item = anyhow::Result<ModelStreamItem>> + Send>>> {
+        let stream = stream! {
+            yield Ok(ModelStreamItem::Content("Simple ".to_string()));
+            yield Ok(ModelStreamItem::Content("stream ".to_string()));
+            yield Ok(ModelStreamItem::Content("path".to_string()));
+            yield Ok(ModelStreamItem::FinishReason("stop".to_string()));
+        };
+        Ok(Box::pin(stream))
+    }
+
+    fn metadata(&self) -> ProviderMetadata {
+        ProviderMetadata {
+            name: "StreamOnlyStrictProvider".to_string(),
+            supported_models: vec!["stream-only".to_string()],
+            supports_streaming: true,
+        }
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
 #[tokio::test]
 async fn initialize_new_session_and_streaming_prompt_round_trip() {
     let storage_dir = TempDir::new().unwrap();
     let project_dir = TempDir::new().unwrap();
     std::fs::create_dir_all(project_dir.path().join(".git")).unwrap();
 
+    let multiline_fixture = "Items:\n  - one\n  - two\n";
     let options = AcpServerOptions {
         config: test_app_config(storage_dir.path()),
-        provider_override: Some(Arc::new(MockProvider::new("Hello from SpecAI over ACP"))),
+        provider_override: Some(Arc::new(MockProvider::new(multiline_fixture))),
         ..Default::default()
     };
 
@@ -208,12 +250,12 @@ async fn initialize_new_session_and_streaming_prompt_round_trip() {
                     })
                     .collect();
 
-                // MockProvider::stream yields one chunk per word ("Hello ", "from ", ...).
+                // MockProvider::generate_with_deltas preserves exact multiline whitespace.
                 assert!(
                     chunks.len() >= 5,
-                    "expected word-by-word streamed chunks via run_step_streaming, got {chunks:?}"
+                    "expected multi-chunk streamed deltas, got {chunks:?}"
                 );
-                assert_eq!(chunks.concat().trim(), "Hello from SpecAI over ACP");
+                assert_eq!(chunks.concat(), multiline_fixture);
                 Ok(())
             })
             .await
@@ -223,6 +265,66 @@ async fn initialize_new_session_and_streaming_prompt_round_trip() {
     .expect("round-trip test timed out");
 
     server_task.abort();
+
+    // Also verify the dedicated simple-stream path (`allowed_tools = Some([])`) using a provider
+    // that errors if `generate` / `generate_with_deltas` is called.
+    let storage_dir2 = TempDir::new().unwrap();
+    let mut no_tools_cfg = test_app_config(storage_dir2.path());
+    no_tools_cfg.agents.insert(
+        "default".to_string(),
+        spec_ai_config::config::AgentProfile {
+            allowed_tools: Some(Vec::new()),
+            ..Default::default()
+        },
+    );
+    let stream_only_opts = AcpServerOptions {
+        config: no_tools_cfg,
+        provider_override: Some(Arc::new(StreamOnlyStrictProvider)),
+        ..Default::default()
+    };
+    let (transport2, server_task2) = spawn_duplex_server(stream_only_opts);
+    let stream_chunks = Arc::new(Mutex::new(String::new()));
+    let stream_chunks_sink = stream_chunks.clone();
+    let cwd2 = project_dir.path().canonicalize().unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        Client
+            .v1()
+            .on_receive_notification(
+                async move |n: v1::SessionNotification, _cx| {
+                    if let v1::SessionUpdate::AgentMessageChunk(c) = n.update
+                        && let v1::ContentBlock::Text(t) = c.content
+                    {
+                        stream_chunks_sink.lock().unwrap().push_str(&t.text);
+                    }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(transport2, |cx: ConnectionTo<Agent>| async move {
+                cx.send_request(v1::InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let s = cx
+                    .send_request(v1::NewSessionRequest::new(cwd2))
+                    .block_task()
+                    .await?;
+                let resp = cx
+                    .send_request(v1::PromptRequest::new(
+                        s.session_id,
+                        vec![v1::ContentBlock::Text(v1::TextContent::new("Stream only"))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(resp.stop_reason, v1::StopReason::EndTurn);
+                assert_eq!(*stream_chunks.lock().unwrap(), "Simple stream path");
+                Ok(())
+            })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    server_task2.abort();
 }
 
 #[tokio::test]
@@ -987,6 +1089,8 @@ async fn allow_always_remembers_tool_decision_and_cancel_interrupts_pending_perm
     let (transport, server_task) = spawn_duplex_server(options);
     let perm_calls = Arc::new(AtomicUsize::new(0));
     let perm_calls_handler = perm_calls.clone();
+    let completed_tools = Arc::new(AtomicUsize::new(0));
+    let completed_tools_sink = completed_tools.clone();
     let hold_permission = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hold_permission_handler = hold_permission.clone();
     let permission_arrived = Arc::new(Notify::new());
@@ -996,7 +1100,14 @@ async fn allow_always_remembers_tool_decision_and_cancel_interrupts_pending_perm
         Client
             .v1()
             .on_receive_notification(
-                async move |_notification: v1::SessionNotification, _cx| Ok(()),
+                async move |notification: v1::SessionNotification, _cx| {
+                    if let v1::SessionUpdate::ToolCallUpdate(upd) = notification.update
+                        && upd.fields.status == Some(v1::ToolCallStatus::Completed)
+                    {
+                        completed_tools_sink.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(())
+                },
                 agent_client_protocol::on_receive_notification!(),
             )
             .on_receive_request(
@@ -1033,8 +1144,10 @@ async fn allow_always_remembers_tool_decision_and_cancel_interrupts_pending_perm
                     .await?;
                 assert_eq!(r1.stop_reason, v1::StopReason::EndTurn);
                 assert_eq!(perm_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(completed_tools.load(Ordering::SeqCst), 1);
 
-                // Turn 2 in the same session reuses AllowAlways without prompting again.
+                // Turn 2 in the same session reuses AllowAlways without prompting again
+                // and must still execute `echo` to `ToolCallStatus::Completed`.
                 let r2 = cx
                     .send_request(v1::PromptRequest::new(
                         session1.session_id,
@@ -1044,6 +1157,7 @@ async fn allow_always_remembers_tool_decision_and_cancel_interrupts_pending_perm
                     .await?;
                 assert_eq!(r2.stop_reason, v1::StopReason::EndTurn);
                 assert_eq!(perm_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(completed_tools.load(Ordering::SeqCst), 2);
 
                 // A fresh session does not inherit session1's remembered permission;
                 // cancelling while the permission modal is open returns StopReason::Cancelled.
@@ -1270,7 +1384,54 @@ async fn close_releases_project_lock_and_failed_new_session_rolls_back() {
     }
     bad_task.abort();
 
-    // 2. Normal `session/new` followed by `session/close` releases `owner.lock` while connection stays open.
+    // 2. Post-insert setup failure (`builder.build()` rejects an unsupported model provider AFTER
+    //    `ensure_session` inserted the provisional row) must delete the provisional row and release `owner.lock`.
+    let mut bad_provider_cfg = app_cfg.clone();
+    bad_provider_cfg.model.provider = "unsupported_provider_xyz".to_string();
+    let post_insert_fail_opts = AcpServerOptions {
+        config: bad_provider_cfg,
+        provider_override: None,
+        ..Default::default()
+    };
+    let (post_transport, post_task) = spawn_duplex_server(post_insert_fail_opts);
+    let cwd_post = cwd.clone();
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        Client
+            .v1()
+            .connect_with(post_transport, |cx: ConnectionTo<Agent>| async move {
+                cx.send_request(v1::InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                assert!(
+                    cx.send_request(v1::NewSessionRequest::new(cwd_post.clone()))
+                        .block_task()
+                        .await
+                        .is_err()
+                );
+                let after_build_fail = cx
+                    .send_request(v1::ListSessionsRequest::new().cwd(cwd_post))
+                    .block_task()
+                    .await?;
+                assert!(
+                    after_build_fail.sessions.is_empty(),
+                    "post-insert builder failure must delete provisional session row: {:?}",
+                    after_build_fail.sessions
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    {
+        let (_store, _persistence) =
+            spec_ai_config::persistence::storage::open_project(&layout, &cwd)
+                .expect("failed post-insert session/new must release project lock");
+    }
+    post_task.abort();
+
+    // 3. Normal `session/new` followed by `session/close` releases `owner.lock` while connection stays open.
     let ok_options = AcpServerOptions {
         config: app_cfg,
         provider_override: Some(Arc::new(MockProvider::default())),

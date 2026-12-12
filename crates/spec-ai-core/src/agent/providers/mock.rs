@@ -77,8 +77,10 @@ impl ModelProvider for MockProvider {
         deltas: tokio::sync::mpsc::Sender<String>,
     ) -> Result<ModelResponse> {
         let response = self.generate(prompt, config).await?;
-        for word in response.content.split_whitespace() {
-            let _ = deltas.send(format!("{word} ")).await;
+        for chunk in response.content.split_inclusive(char::is_whitespace) {
+            if !chunk.is_empty() {
+                let _ = deltas.send(chunk.to_string()).await;
+            }
         }
         Ok(response)
     }

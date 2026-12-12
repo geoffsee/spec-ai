@@ -433,6 +433,7 @@ impl AgentCore {
             event_sender: std::sync::RwLock::new(self.event_sender.clone()),
         });
         runtime.bind(services.clone())?;
+        runtime.set_session_working_dir(&self.session_id, self.working_dir.clone());
         self.job_services = Some(services);
         self.job_runtime = Some(runtime);
         Ok(())
@@ -483,6 +484,9 @@ impl AgentCore {
     }
 
     pub fn set_working_dir(&mut self, cwd: Option<std::path::PathBuf>) {
+        if let Some(runtime) = &self.job_runtime {
+            runtime.set_session_working_dir(&self.session_id, cwd.clone());
+        }
         self.working_dir = cwd;
     }
 

@@ -383,46 +383,36 @@ impl AgentCore {
             return std::borrow::Cow::Borrowed(args);
         };
 
-        let rewrite_key = |key: &str, default_to_cwd: bool| -> Option<Value> {
-            match obj.get(key).and_then(Value::as_str) {
-                Some(raw) if !raw.trim().is_empty() => {
-                    let candidate = std::path::Path::new(raw);
-                    if candidate.is_absolute() {
-                        None
-                    } else {
-                        let mut cloned = obj.clone();
-                        cloned.insert(
-                            key.to_string(),
-                            Value::String(cwd.join(candidate).to_string_lossy().into_owned()),
-                        );
-                        Some(Value::Object(cloned))
-                    }
-                },
-                _ if default_to_cwd => {
-                    let mut cloned = obj.clone();
-                    cloned.insert(
-                        key.to_string(),
-                        Value::String(cwd.to_string_lossy().into_owned()),
-                    );
-                    Some(Value::Object(cloned))
-                },
-                _ => None,
-            }
+        let rewrite_key = |key: &str, default_to_cwd: bool, trim_str: bool| -> Option<Value> {
+            let new_val =
+                compute_rewritten_path_value(cwd, obj.get(key), default_to_cwd, trim_str)?;
+            let mut cloned = obj.clone();
+            cloned.insert(key.to_string(), Value::String(new_val));
+            Some(Value::Object(cloned))
         };
 
         let updated = match tool_name {
-            "file_read" | "file_write" | "file_edit" | "file_extract" => {
+            "file_read" | "file_write" | "file_edit" => {
                 if obj.contains_key("path") {
-                    rewrite_key("path", false)
+                    rewrite_key("path", false, false)
                 } else if obj.contains_key("file_path") {
-                    rewrite_key("file_path", false)
+                    rewrite_key("file_path", false, false)
                 } else {
                     None
                 }
             },
-            "grep" | "rg" => rewrite_key("path", true),
-            "search" => rewrite_key("root", true),
-            "shell" | "bash" => rewrite_key("working_dir", true),
+            "file_extract" => {
+                if obj.contains_key("path") {
+                    rewrite_key("path", false, true)
+                } else if obj.contains_key("file_path") {
+                    rewrite_key("file_path", false, true)
+                } else {
+                    None
+                }
+            },
+            "grep" | "rg" => rewrite_key("path", true, false),
+            "search" => rewrite_key("root", true, false),
+            "shell" | "bash" => rewrite_key("working_dir", true, false),
             _ => None,
         };
 
@@ -766,5 +756,29 @@ impl AgentCore {
                 None
             },
         }
+    }
+}
+
+fn compute_rewritten_path_value(
+    cwd: &std::path::Path,
+    existing: Option<&Value>,
+    default_to_cwd: bool,
+    trim_str: bool,
+) -> Option<String> {
+    match existing {
+        None | Some(Value::Null) => default_to_cwd.then(|| cwd.to_string_lossy().into_owned()),
+        Some(Value::String(raw)) => {
+            let normalized = if trim_str { raw.trim() } else { raw.as_str() };
+            if normalized.trim().is_empty() {
+                return default_to_cwd.then(|| cwd.to_string_lossy().into_owned());
+            }
+            let candidate = std::path::Path::new(normalized);
+            if candidate.is_absolute() {
+                return (trim_str && normalized != raw).then(|| normalized.to_string());
+            }
+            Some(cwd.join(candidate).to_string_lossy().into_owned())
+        },
+        // Leave non-string values untouched so the tool argument parser rejects them.
+        Some(_) => None,
     }
 }

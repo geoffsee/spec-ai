@@ -2079,3 +2079,284 @@ async fn plan_mode_rejects_direct_job_submissions() {
     assert!(err.to_string().contains("plan mode"), "{err:#}");
     assert!(runtime.backend.list(&agent.session_id).is_empty());
 }
+
+struct CapturingPruningProvider {
+    prompts: std::sync::Mutex<Vec<String>>,
+    sample_path: std::path::PathBuf,
+    large_echo_1: String,
+    large_echo_2: String,
+}
+
+#[async_trait]
+impl ModelProvider for CapturingPruningProvider {
+    async fn generate(&self, prompt: &str, _: &GenerationConfig) -> Result<ModelResponse> {
+        let step = {
+            let mut guard = self.prompts.lock().unwrap();
+            let idx = guard.len();
+            guard.push(prompt.to_string());
+            idx
+        };
+
+        let (tool_calls, finish_reason, content) = match step {
+            0 => (
+                Some(vec![ToolCall {
+                    id: "call-read-initial".into(),
+                    function_name: "file_read".into(),
+                    arguments: json!({"path": self.sample_path.to_string_lossy()}),
+                }]),
+                "tool_calls",
+                "",
+            ),
+            1 => (
+                Some(vec![ToolCall {
+                    id: "call-echo-old".into(),
+                    function_name: "echo".into(),
+                    arguments: json!({"message": self.large_echo_1}),
+                }]),
+                "tool_calls",
+                "",
+            ),
+            2 => (
+                Some(vec![ToolCall {
+                    id: "call-edit-sample".into(),
+                    function_name: "file_edit".into(),
+                    arguments: json!({
+                        "path": self.sample_path.to_string_lossy(),
+                        "old_string": "ORIGINAL_MARKER",
+                        "new_string": "UPDATED_MARKER"
+                    }),
+                }]),
+                "tool_calls",
+                "",
+            ),
+            3 => (
+                Some(vec![ToolCall {
+                    id: "call-echo-recent".into(),
+                    function_name: "echo".into(),
+                    arguments: json!({"message": self.large_echo_2}),
+                }]),
+                "tool_calls",
+                "",
+            ),
+            _ => (None, "stop", "All done."),
+        };
+
+        Ok(ModelResponse {
+            content: content.into(),
+            model: "capturing-pruning-test".into(),
+            usage: None,
+            reasoning: None,
+            finish_reason: Some(finish_reason.into()),
+            tool_calls,
+        })
+    }
+
+    async fn stream(
+        &self,
+        _: &str,
+        _: &GenerationConfig,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ModelStreamItem>> + Send>>> {
+        anyhow::bail!("not used")
+    }
+
+    fn metadata(&self) -> ProviderMetadata {
+        MultiStepProvider.metadata()
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
+#[tokio::test]
+async fn tool_loop_prunes_stale_and_superseded_file_read_outputs_in_live_loop() {
+    let (mut agent, dir) = create_test_agent("pruning-live-loop");
+    let root = dir.path().canonicalize().unwrap();
+    let db_path = root.join("pruning.duckdb");
+    let persistence = Persistence::new(&db_path).unwrap();
+    agent.persistence = persistence.clone();
+    agent.tool_registry = Arc::new(crate::tools::ToolRegistry::with_builtin_tools(
+        Some(Arc::new(persistence)),
+        None,
+        None,
+        Vec::new(),
+    ));
+    let sample_path = root.join("sample.txt");
+    let initial_content = format!("ORIGINAL_MARKER\n{}", "line_data ".repeat(120));
+    std::fs::write(&sample_path, &initial_content).unwrap();
+
+    let large_echo_1 = "OLD_ECHO_PAYLOAD_".repeat(40);
+    let large_echo_2 = "RECENT_ECHO_PAYLOAD_".repeat(40);
+    let provider = Arc::new(CapturingPruningProvider {
+        prompts: std::sync::Mutex::new(Vec::new()),
+        sample_path: sample_path.clone(),
+        large_echo_1: large_echo_1.clone(),
+        large_echo_2: large_echo_2.clone(),
+    });
+    agent.provider = provider.clone();
+    agent.set_working_dir(Some(root));
+    agent.set_approval_override(Some(ApprovalMode::AllowAll));
+    agent.set_safety_config(SafetyConfig {
+        max_model_calls_per_run: 10,
+        max_tool_calls_per_run: 10,
+        max_tool_loop_iterations: 10,
+        recent_tool_results_to_keep: 1,
+        stale_tool_result_max_chars: 200,
+        ..SafetyConfig::default()
+    });
+
+    let output = agent
+        .run_step("Inspect and edit sample.txt")
+        .await
+        .expect("run_step should succeed");
+    assert_eq!(output.response, "All done.");
+
+    let prompts = provider.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 5);
+
+    // Base prefix remains byte-stable across all iterations.
+    let base_prefix = &prompts[0];
+    for p in prompts.iter().skip(1) {
+        assert!(p.starts_with(base_prefix));
+    }
+
+    let final_prompt = prompts.last().unwrap();
+    // Every tool call ID is preserved intact.
+    for id in [
+        "call-read-initial",
+        "call-echo-old",
+        "call-edit-sample",
+        "call-echo-recent",
+    ] {
+        assert!(
+            final_prompt.contains(&format!("TOOL_CALL {id}:")),
+            "missing {id}"
+        );
+    }
+
+    // Superseded file_read content was stubbed after file_edit touched the same path.
+    assert!(!final_prompt.contains(&initial_content));
+    assert!(final_prompt.contains("[pruned superseded tool result: file_read"));
+    assert!(final_prompt.contains("superseded by later file_edit]"));
+
+    // Older large echo result outside the recent window was stubbed.
+    assert!(!final_prompt.contains(&format!("TOOL_RESULT from echo:\n{large_echo_1}")));
+    assert!(final_prompt.contains("[pruned tool result: echo ("));
+
+    // Most recent large echo result remains verbatim.
+    assert!(final_prompt.contains(&format!("TOOL_RESULT from echo:\n{large_echo_2}")));
+}
+
+#[tokio::test]
+async fn load_history_auto_compacts_large_resumed_session_and_bounds_next_prompt() {
+    let (mut agent, _dir) = create_test_agent("resume-auto-compact");
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+    struct PromptRecorder {
+        captured: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    #[async_trait]
+    impl ModelProvider for PromptRecorder {
+        async fn generate(&self, prompt: &str, _: &GenerationConfig) -> Result<ModelResponse> {
+            self.captured.lock().unwrap().push(prompt.to_string());
+            Ok(ModelResponse {
+                content: "Continued cleanly.".into(),
+                model: "recorder".into(),
+                usage: None,
+                reasoning: None,
+                finish_reason: Some("stop".into()),
+                tool_calls: None,
+            })
+        }
+        async fn stream(
+            &self,
+            _: &str,
+            _: &GenerationConfig,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<ModelStreamItem>> + Send>>> {
+            anyhow::bail!("not used")
+        }
+        fn metadata(&self) -> ProviderMetadata {
+            MultiStepProvider.metadata()
+        }
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+    }
+
+    agent.provider = Arc::new(PromptRecorder {
+        captured: captured.clone(),
+    });
+    agent.set_safety_config(SafetyConfig {
+        max_context_chars_on_resume: 4_000,
+        resume_recent_messages_to_keep: 4,
+        ..SafetyConfig::default()
+    });
+
+    // Populate a large persisted session history (~24,000 chars across 16 messages).
+    for i in 1..=16 {
+        let role = if i % 2 == 1 {
+            MessageRole::User
+        } else {
+            MessageRole::Assistant
+        };
+        let content = format!("Historical turn {i}: {}", "verbose_payload ".repeat(90));
+        agent
+            .persistence
+            .insert_message(&agent.session_id, role, &content)
+            .unwrap();
+    }
+
+    agent.load_history(1000).unwrap();
+
+    // Original messages are preserved in persistence without deletion.
+    assert_eq!(
+        agent
+            .persistence
+            .list_messages(&agent.session_id, 1000)
+            .unwrap()
+            .len(),
+        16
+    );
+    // Compaction record was persisted and active history is bounded.
+    assert!(
+        agent
+            .persistence
+            .latest_compaction(&agent.session_id)
+            .unwrap()
+            .is_some()
+    );
+    let loaded_chars: usize = agent
+        .conversation_history
+        .iter()
+        .map(|m| m.content.chars().count())
+        .sum();
+    assert!(
+        loaded_chars <= 4_000,
+        "loaded history should be bounded to <= 4000 chars, got {loaded_chars}"
+    );
+    assert!(
+        agent.conversation_history[0]
+            .content
+            .starts_with("Context compaction summary:")
+    );
+    assert!(
+        agent
+            .conversation_history
+            .last()
+            .unwrap()
+            .content
+            .contains("Historical turn 16:")
+    );
+
+    // Next turn after resume sends bounded prompt instead of 24k+ chars.
+    let out = agent.run_step("What should we do next?").await.unwrap();
+    assert_eq!(out.response, "Continued cleanly.");
+    let sent_prompt = captured.lock().unwrap().pop().unwrap();
+    assert!(sent_prompt.contains("Context compaction summary:"));
+    assert!(sent_prompt.contains("Historical turn 16:"));
+    assert!(
+        sent_prompt.len() < 10_000,
+        "prompt after resume should stay compact, got {} bytes",
+        sent_prompt.len()
+    );
+}

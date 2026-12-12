@@ -70,14 +70,24 @@ jobs:
           fi
           resp_file=$(mktemp)
           trap 'rm -f "$resp_file"' EXIT
-          status=$(curl -sS -o "$resp_file" -w "%{http_code}" \
+          ref_status=$(curl -sS -o "$resp_file" -w "%{http_code}" \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/commits/refs/tags/${tag}")
-          if [ "$status" = "404" ]; then
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}")
+          if [ "$ref_status" = "404" ]; then
             echo "Tag ${tag} does not exist yet (draft release); proceeding with commit_sha ${COMMIT_SHA}."
-          elif [ "$status" = "200" ]; then
+          elif [ "$ref_status" = "200" ]; then
+            commit_status=$(curl -sS -o "$resp_file" -w "%{http_code}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/commits/refs/tags/${tag}")
+            if [ "$commit_status" != "200" ]; then
+              echo "Error: failed to dereference tag ${tag} commit (HTTP ${commit_status}):" >&2
+              cat "$resp_file" >&2
+              exit 1
+            fi
             existing_sha=$(jq -er '.sha' "$resp_file")
             if [ "$existing_sha" != "$COMMIT_SHA" ]; then
               echo "Error: existing tag ${tag} points to ${existing_sha}, conflicting with commit_sha ${COMMIT_SHA}." >&2
@@ -85,7 +95,7 @@ jobs:
             fi
             echo "Tag ${tag} matches commit_sha ${COMMIT_SHA}."
           else
-            echo "Error: failed to inspect tag ${tag} (HTTP ${status}):" >&2
+            echo "Error: failed to inspect tag ${tag} (HTTP ${ref_status}):" >&2
             cat "$resp_file" >&2
             exit 1
           fi

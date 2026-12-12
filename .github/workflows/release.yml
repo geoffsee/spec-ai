@@ -395,13 +395,16 @@ jobs:
         run: |
           set -euo pipefail
           resolve_existing_tag_sha() {
-            local tmp_file ref_code commit_code
+            local tmp_file ref_code commit_code sha
             tmp_file=$(mktemp)
-            ref_code=$(curl -sS -o "$tmp_file" -w "%{http_code}" \
+            if ! ref_code=$(curl -sS -o "$tmp_file" -w "%{http_code}" \
               -H "Accept: application/vnd.github+json" \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG_NAME}")
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG_NAME}"); then
+              rm -f "$tmp_file"
+              return 1
+            fi
             if [ "$ref_code" = "404" ]; then
               rm -f "$tmp_file"
               return 0
@@ -411,19 +414,26 @@ jobs:
               rm -f "$tmp_file"
               return 1
             fi
-            commit_code=$(curl -sS -o "$tmp_file" -w "%{http_code}" \
+            if ! commit_code=$(curl -sS -o "$tmp_file" -w "%{http_code}" \
               -H "Accept: application/vnd.github+json" \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG_NAME}")
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG_NAME}"); then
+              rm -f "$tmp_file"
+              return 1
+            fi
             if [ "$commit_code" != "200" ]; then
               echo "Error: failed to dereference tag ${TAG_NAME} commit (HTTP ${commit_code}):" >&2
               cat "$tmp_file" >&2
               rm -f "$tmp_file"
               return 1
             fi
-            jq -er '.sha' "$tmp_file"
+            if ! sha=$(jq -er '.sha' "$tmp_file"); then
+              rm -f "$tmp_file"
+              return 1
+            fi
             rm -f "$tmp_file"
+            printf '%s\n' "$sha"
           }
 
           RELEASE_ID="${INPUT_RELEASE_ID:-}"

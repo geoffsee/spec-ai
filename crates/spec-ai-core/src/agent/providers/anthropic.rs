@@ -128,6 +128,49 @@ struct Usage {
     cache_read_input_tokens: Option<u32>,
 }
 
+impl Usage {
+    /// Convert Anthropic API usage into normalized [`TokenUsage`].
+    ///
+    /// Anthropic reports `input_tokens` excluding `cache_creation_input_tokens` and
+    /// `cache_read_input_tokens`, so both are added into `prompt_tokens` and `total_tokens`.
+    fn to_token_usage(&self) -> TokenUsage {
+        let cache_creation_input_tokens = self.cache_creation_input_tokens.unwrap_or(0);
+        let cache_read_input_tokens = self.cache_read_input_tokens.unwrap_or(0);
+        let total_input_tokens =
+            self.input_tokens + cache_creation_input_tokens + cache_read_input_tokens;
+
+        TokenUsage {
+            prompt_tokens: total_input_tokens,
+            completion_tokens: self.output_tokens,
+            total_tokens: total_input_tokens + self.output_tokens,
+            cached_tokens: cache_read_input_tokens,
+        }
+    }
+
+    /// Merge streaming `message_start` and `message_delta` usage into normalized [`TokenUsage`].
+    fn merge_streaming_usage(start_usage: Option<&Usage>, delta_usage: &Usage) -> TokenUsage {
+        let input_tokens = if delta_usage.input_tokens > 0 {
+            delta_usage.input_tokens
+        } else {
+            start_usage.map(|u| u.input_tokens).unwrap_or(0)
+        };
+        let cache_creation_input_tokens = delta_usage
+            .cache_creation_input_tokens
+            .or_else(|| start_usage.and_then(|u| u.cache_creation_input_tokens));
+        let cache_read_input_tokens = delta_usage
+            .cache_read_input_tokens
+            .or_else(|| start_usage.and_then(|u| u.cache_read_input_tokens));
+
+        Usage {
+            input_tokens,
+            output_tokens: delta_usage.output_tokens,
+            cache_creation_input_tokens,
+            cache_read_input_tokens,
+        }
+        .to_token_usage()
+    }
+}
+
 /// Streaming event from Anthropic
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
@@ -317,19 +360,9 @@ impl AnthropicProvider {
             } else if messages.len() == 1
                 && messages[0].role == "user"
                 && let Some(prompt) = messages[0].content.as_str()
-                && let Some((prefix, suffix)) = split_prompt_history_prefix(prompt)
+                && let Some(content_blocks) = build_history_content_blocks(prompt)
             {
-                messages[0].content = serde_json::json!([
-                    {
-                        "type": "text",
-                        "text": prefix,
-                        "cache_control": CacheControl::ephemeral(),
-                    },
-                    {
-                        "type": "text",
-                        "text": suffix,
-                    }
-                ]);
+                messages[0].content = content_blocks;
                 used_breakpoints += 1;
             }
         }
@@ -468,15 +501,52 @@ fn attach_cache_control_to_message(message: &mut Message) -> bool {
     }
 }
 
-/// Split a single formatted prompt at its final `\nuser: ` turn boundary so the stable
-/// historical prefix can be marked with `cache_control` separately from the newest user turn.
-fn split_prompt_history_prefix(prompt: &str) -> Option<(&str, &str)> {
-    let split_idx = prompt.rfind("\nuser: ")?;
-    let (prefix, suffix) = prompt.split_at(split_idx);
-    if prefix.trim().is_empty() || suffix.trim().is_empty() {
+/// Split a single formatted prompt at `\nuser: ` turn boundaries into stable text blocks
+/// so completed historical turns preserve identical block boundaries across subsequent requests.
+fn split_prompt_history_blocks(prompt: &str) -> Option<Vec<&str>> {
+    const BOUNDARY: &str = "\nuser: ";
+    let mut blocks = Vec::new();
+    let mut start = 0;
+
+    for (idx, _) in prompt.match_indices(BOUNDARY) {
+        if idx > start && !prompt[start..idx].trim().is_empty() {
+            blocks.push(&prompt[start..idx]);
+            start = idx;
+        }
+    }
+
+    if blocks.is_empty() || prompt[start..].trim().is_empty() {
         return None;
     }
-    Some((prefix, suffix))
+
+    blocks.push(&prompt[start..]);
+    Some(blocks)
+}
+
+/// Build Anthropic content blocks from a single formatted prompt, attaching
+/// `cache_control: {"type": "ephemeral"}` to the last completed historical turn block.
+fn build_history_content_blocks(prompt: &str) -> Option<serde_json::Value> {
+    let blocks = split_prompt_history_blocks(prompt)?;
+    let last_historical_idx = blocks.len() - 2;
+    let content_blocks: Vec<serde_json::Value> = blocks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, text)| {
+            if idx == last_historical_idx {
+                serde_json::json!({
+                    "type": "text",
+                    "text": text,
+                    "cache_control": CacheControl::ephemeral(),
+                })
+            } else {
+                serde_json::json!({
+                    "type": "text",
+                    "text": text,
+                })
+            }
+        })
+        .collect();
+    Some(serde_json::Value::Array(content_blocks))
 }
 
 impl Default for AnthropicProvider {
@@ -588,12 +658,7 @@ impl ModelProvider for AnthropicProvider {
             );
         }
 
-        let usage = TokenUsage {
-            prompt_tokens: api_response.usage.input_tokens,
-            completion_tokens: api_response.usage.output_tokens,
-            total_tokens: api_response.usage.input_tokens + api_response.usage.output_tokens,
-            cached_tokens: api_response.usage.cache_read_input_tokens.unwrap_or(0),
-        };
+        let usage = api_response.usage.to_token_usage();
 
         Ok(ModelResponse {
             content,
@@ -724,14 +789,6 @@ impl ModelProvider for AnthropicProvider {
                                         if let Some(reason) = delta.stop_reason {
                                             yield Ok(ModelStreamItem::FinishReason(reason));
                                         }
-                                        let prompt_tokens = if usage.input_tokens > 0 {
-                                            usage.input_tokens
-                                        } else {
-                                            start_usage
-                                                .as_ref()
-                                                .map(|u| u.input_tokens)
-                                                .unwrap_or(0)
-                                        };
                                         let cache_read_input_tokens = usage
                                             .cache_read_input_tokens
                                             .or_else(|| {
@@ -757,12 +814,12 @@ impl ModelProvider for AnthropicProvider {
                                                 "Anthropic streaming prompt cache usage"
                                             );
                                         }
-                                        yield Ok(ModelStreamItem::Usage(TokenUsage {
-                                            prompt_tokens,
-                                            completion_tokens: usage.output_tokens,
-                                            total_tokens: prompt_tokens + usage.output_tokens,
-                                            cached_tokens: cache_read_input_tokens.unwrap_or(0),
-                                        }));
+                                        yield Ok(ModelStreamItem::Usage(
+                                            Usage::merge_streaming_usage(
+                                                start_usage.as_ref(),
+                                                &usage,
+                                            ),
+                                        ));
                                     }
                                     StreamEvent::MessageStop => {
                                         // Yield any remaining buffered content
@@ -1007,24 +1064,67 @@ mod tests {
         let serialized = serde_json::to_value(&request).unwrap();
 
         let blocks = serialized["messages"][0]["content"].as_array().unwrap();
-        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks.len(), 3);
+        assert!(blocks[0].get("cache_control").is_none());
         assert_eq!(
-            blocks[0]["cache_control"],
+            blocks[1]["cache_control"],
             serde_json::json!({ "type": "ephemeral" })
         );
-        assert!(blocks[1].get("cache_control").is_none());
+        assert!(blocks[2].get("cache_control").is_none());
 
         // Concatenating the blocks reproduces the original prompt losslessly.
-        let reconstructed = format!(
-            "{}{}",
-            blocks[0]["text"].as_str().unwrap(),
-            blocks[1]["text"].as_str().unwrap()
-        );
+        let reconstructed: String = blocks.iter().map(|b| b["text"].as_str().unwrap()).collect();
         assert_eq!(reconstructed, prompt);
 
         let total_breakpoints = count_cache_control_in_value(&serialized);
         assert_eq!(total_breakpoints, 2);
         assert!(total_breakpoints <= MAX_CACHE_CONTROL_BREAKPOINTS);
+    }
+
+    #[test]
+    fn test_build_request_preserves_stable_history_prefix_blocks_across_turns() {
+        let provider =
+            AnthropicProvider::with_api_key("test-key").with_system_message("System instructions");
+        let config = GenerationConfig::default();
+
+        let turn_1_prompt =
+            "user: First question\nassistant: First answer\n\nuser: Second question\nassistant:";
+        let turn_2_prompt = "user: First question\nassistant: First answer\n\nuser: Second question\nassistant: Second answer\n\nuser: Third question\nassistant:";
+
+        let req_1 = provider.build_request(turn_1_prompt, &config, false);
+        let req_2 = provider.build_request(turn_2_prompt, &config, false);
+
+        let val_1 = serde_json::to_value(&req_1).unwrap();
+        let val_2 = serde_json::to_value(&req_2).unwrap();
+
+        let blocks_1 = val_1["messages"][0]["content"].as_array().unwrap();
+        let blocks_2 = val_2["messages"][0]["content"].as_array().unwrap();
+
+        assert_eq!(blocks_1.len(), 2);
+        assert_eq!(
+            blocks_1[0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral" })
+        );
+        assert!(blocks_1[1].get("cache_control").is_none());
+
+        // On turn 2, the first turn's text block is preserved verbatim as a stable prefix block.
+        assert_eq!(blocks_2.len(), 3);
+        assert_eq!(blocks_2[0]["text"], blocks_1[0]["text"]);
+        assert!(blocks_2[0].get("cache_control").is_none());
+        assert_eq!(
+            blocks_2[1]["cache_control"],
+            serde_json::json!({ "type": "ephemeral" })
+        );
+        assert!(blocks_2[2].get("cache_control").is_none());
+
+        let reconstructed_2: String = blocks_2
+            .iter()
+            .map(|b| b["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(reconstructed_2, turn_2_prompt);
+
+        assert_eq!(count_cache_control_in_value(&val_2), 2);
+        assert!(count_cache_control_in_value(&val_2) <= MAX_CACHE_CONTROL_BREAKPOINTS);
     }
 
     #[test]
@@ -1107,7 +1207,7 @@ mod tests {
     }
 
     #[test]
-    fn test_anthropic_usage_deserializes_cache_tokens() {
+    fn test_anthropic_usage_deserializes_and_normalizes_cache_tokens() {
         let payload = serde_json::json!({
             "input_tokens": 500,
             "output_tokens": 120,
@@ -1120,6 +1220,12 @@ mod tests {
         assert_eq!(usage.cache_creation_input_tokens, Some(150));
         assert_eq!(usage.cache_read_input_tokens, Some(400));
 
+        let normalized = usage.to_token_usage();
+        assert_eq!(normalized.prompt_tokens, 1050);
+        assert_eq!(normalized.completion_tokens, 120);
+        assert_eq!(normalized.total_tokens, 1170);
+        assert_eq!(normalized.cached_tokens, 400);
+
         let payload_without_cache = serde_json::json!({
             "input_tokens": 50,
             "output_tokens": 20
@@ -1127,5 +1233,52 @@ mod tests {
         let usage_without_cache: Usage = serde_json::from_value(payload_without_cache).unwrap();
         assert_eq!(usage_without_cache.cache_creation_input_tokens, None);
         assert_eq!(usage_without_cache.cache_read_input_tokens, None);
+
+        let normalized_without_cache = usage_without_cache.to_token_usage();
+        assert_eq!(normalized_without_cache.prompt_tokens, 50);
+        assert_eq!(normalized_without_cache.completion_tokens, 20);
+        assert_eq!(normalized_without_cache.total_tokens, 70);
+        assert_eq!(normalized_without_cache.cached_tokens, 0);
+    }
+
+    #[test]
+    fn test_anthropic_streaming_usage_normalizes_cache_tokens() {
+        let start_line = r#"data: {"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-4-6","usage":{"input_tokens":500,"output_tokens":0,"cache_creation_input_tokens":150,"cache_read_input_tokens":400}}}"#;
+        let delta_line = r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":120}}"#;
+
+        let start_usage = match AnthropicProvider::parse_sse_line(start_line) {
+            Some(StreamEvent::MessageStart { message }) => message.usage,
+            other => panic!("expected MessageStart, got {other:?}"),
+        };
+        let delta_usage = match AnthropicProvider::parse_sse_line(delta_line) {
+            Some(StreamEvent::MessageDelta { usage, .. }) => usage,
+            other => panic!("expected MessageDelta, got {other:?}"),
+        };
+
+        let normalized = Usage::merge_streaming_usage(Some(&start_usage), &delta_usage);
+        assert_eq!(normalized.prompt_tokens, 1050);
+        assert_eq!(normalized.completion_tokens, 120);
+        assert_eq!(normalized.total_tokens, 1170);
+        assert_eq!(normalized.cached_tokens, 400);
+
+        // When cache fields are absent/0, streaming counts remain unchanged.
+        let start_no_cache = Usage {
+            input_tokens: 50,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        };
+        let delta_no_cache = Usage {
+            input_tokens: 0,
+            output_tokens: 20,
+            cache_creation_input_tokens: Some(0),
+            cache_read_input_tokens: Some(0),
+        };
+        let normalized_no_cache =
+            Usage::merge_streaming_usage(Some(&start_no_cache), &delta_no_cache);
+        assert_eq!(normalized_no_cache.prompt_tokens, 50);
+        assert_eq!(normalized_no_cache.completion_tokens, 20);
+        assert_eq!(normalized_no_cache.total_tokens, 70);
+        assert_eq!(normalized_no_cache.cached_tokens, 0);
     }
 }

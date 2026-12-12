@@ -20,7 +20,7 @@ use spec_ai_config::persistence::storage::{
 };
 use spec_ai_config::persistence::usage::UsagePurpose;
 use spec_ai_config::types::MessageRole;
-use spec_ai_core::agent::model::ModelStreamItem;
+use spec_ai_core::agent::model::{ModelStreamItem, TokenUsage};
 use spec_ai_core::agent::output::ToolApprovalRequest;
 use spec_ai_core::agent::{
     AgentBuilder, AgentEngine, AgentOutput, EngineType, ImageAttachment, ModelProvider, RunEvent,
@@ -1098,14 +1098,35 @@ async fn run_spawned_prompt_turn(
     state.maybe_release_project(&project_root).await;
 
     match execution {
-        Ok(TurnExecution::Completed(stop_reason)) => {
-            responder.respond(v1::PromptResponse::new(stop_reason))
+        Ok(TurnExecution::Completed { stop_reason, usage }) => {
+            responder.respond(prompt_response_with_usage(stop_reason, usage.as_ref()))
         },
         Ok(TurnExecution::Cancelled) => {
             responder.respond(v1::PromptResponse::new(v1::StopReason::Cancelled))
         },
         Err(err) => responder.respond_with_error(err),
     }
+}
+
+fn prompt_response_with_usage(
+    stop_reason: v1::StopReason,
+    usage: Option<&TokenUsage>,
+) -> v1::PromptResponse {
+    let mut response = v1::PromptResponse::new(stop_reason);
+    if let Some(u) = usage {
+        let mut meta = serde_json::Map::new();
+        meta.insert(
+            "usage".to_string(),
+            serde_json::json!({
+                "inputTokens": u.prompt_tokens,
+                "outputTokens": u.completion_tokens,
+                "cachedTokens": u.cached_tokens,
+                "totalTokens": u.total_tokens,
+            }),
+        );
+        response = response.meta(meta);
+    }
+    response
 }
 
 fn should_use_stream_step(engine: &dyn AgentEngine) -> bool {
@@ -1145,8 +1166,30 @@ fn publish_session_touch(entry: &SessionEntry) {
     }
 }
 
+fn persist_turn_usage(entry: &SessionEntry, result: &Result<TurnExecution, Error>) {
+    if let Ok(TurnExecution::Completed {
+        usage: Some(usage), ..
+    }) = result
+        && let Err(err) = entry.project.store.record_session_token_usage(
+            &entry.session_id,
+            u64::from(usage.prompt_tokens),
+            u64::from(usage.completion_tokens),
+            u64::from(usage.cached_tokens),
+        )
+    {
+        tracing::warn!(
+            session_id = %entry.session_id,
+            error = %err,
+            "failed to persist session token usage to catalog"
+        );
+    }
+}
+
 enum TurnExecution {
-    Completed(v1::StopReason),
+    Completed {
+        stop_reason: v1::StopReason,
+        usage: Option<TokenUsage>,
+    },
     Cancelled,
 }
 
@@ -1197,6 +1240,7 @@ async fn execute_prompt_turn(
         {
             StreamingAttempt::Finished(result) => {
                 publish_session_touch(entry);
+                persist_turn_usage(entry, &result);
                 return result;
             },
             StreamingAttempt::FallbackToInteractive => {
@@ -1220,6 +1264,7 @@ async fn execute_prompt_turn(
     )
     .await;
     publish_session_touch(entry);
+    persist_turn_usage(entry, &result);
     result
 }
 
@@ -1339,9 +1384,10 @@ async fn try_execute_streaming_step(
             ) {
                 return StreamingAttempt::Finished(Err(err));
             }
-            StreamingAttempt::Finished(Ok(TurnExecution::Completed(map_stop_reason(
-                output.finish_reason.as_deref(),
-            ))))
+            StreamingAttempt::Finished(Ok(TurnExecution::Completed {
+                stop_reason: map_stop_reason(output.finish_reason.as_deref()),
+                usage: output.token_usage,
+            }))
         },
         Ok(None) => StreamingAttempt::Finished(Ok(TurnExecution::Cancelled)),
         Err(err) => {
@@ -1806,9 +1852,10 @@ async fn execute_interactive_step(
                     match res {
                         Ok(output) => {
                             tracker.flush_final_output(&output)?;
-                            break Ok(TurnExecution::Completed(map_stop_reason(
-                                output.finish_reason.as_deref(),
-                            )));
+                            break Ok(TurnExecution::Completed {
+                                stop_reason: map_stop_reason(output.finish_reason.as_deref()),
+                                usage: output.token_usage,
+                            });
                         }
                         Err(err) => {
                             if turn_cancel.is_cancelled() || req_cancel.is_cancelled() {
@@ -2004,5 +2051,40 @@ impl AcpServer {
             .connect_to(transport)
             .await
             .map_err(|err| anyhow::anyhow!("ACP connection failed: {err}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_response_with_usage_serializes_meta_usage_camel_case() {
+        let usage = TokenUsage {
+            prompt_tokens: 420,
+            completion_tokens: 85,
+            total_tokens: 505,
+            cached_tokens: 300,
+        };
+        let response = prompt_response_with_usage(v1::StopReason::EndTurn, Some(&usage));
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["stopReason"], "end_turn");
+        assert_eq!(
+            json["_meta"]["usage"],
+            serde_json::json!({
+                "inputTokens": 420,
+                "outputTokens": 85,
+                "cachedTokens": 300,
+                "totalTokens": 505,
+            })
+        );
+    }
+
+    #[test]
+    fn prompt_response_without_usage_omits_meta() {
+        let response = prompt_response_with_usage(v1::StopReason::EndTurn, None);
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["stopReason"], "end_turn");
+        assert!(json.get("_meta").is_none());
     }
 }

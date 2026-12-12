@@ -818,6 +818,7 @@ impl ModelProvider for RepeatingToolCallProvider {
                 prompt_tokens: 10,
                 completion_tokens: 1,
                 total_tokens: 11,
+                cached_tokens: 0,
             }),
             finish_reason: Some("tool_calls".to_string()),
             tool_calls: Some(vec![ToolCall {

@@ -230,6 +230,7 @@ impl ModelProvider for OllamaProvider {
                 prompt_tokens,
                 completion_tokens,
                 total_tokens: prompt_tokens + completion_tokens,
+                cached_tokens: 0,
             })
         } else {
             None
@@ -321,6 +322,7 @@ impl ModelProvider for OllamaProvider {
                                         prompt_tokens,
                                         completion_tokens,
                                         total_tokens: prompt_tokens + completion_tokens,
+                                        cached_tokens: 0,
                                     }));
                                 }
 

@@ -88,6 +88,7 @@ async fn invocation_usage_and_effort_are_not_accumulated_twice() {
                 prompt_tokens: 10,
                 completion_tokens: 2,
                 total_tokens: 12,
+                cached_tokens: 0,
             }),
             Some("stop".into()),
         )

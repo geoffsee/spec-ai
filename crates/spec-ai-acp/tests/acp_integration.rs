@@ -557,6 +557,7 @@ impl ModelProvider for FileWriteMockProvider {
                     prompt_tokens: 12,
                     completion_tokens: 8,
                     total_tokens: 20,
+                    cached_tokens: 0,
                 }),
                 finish_reason: Some("tool_calls".to_string()),
                 tool_calls: Some(vec![CoreToolCall {
@@ -582,6 +583,7 @@ impl ModelProvider for FileWriteMockProvider {
                     prompt_tokens: 16,
                     completion_tokens: 6,
                     total_tokens: 22,
+                    cached_tokens: 0,
                 }),
                 finish_reason: Some("stop".to_string()),
                 tool_calls: None,

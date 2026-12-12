@@ -9,7 +9,12 @@ use spec_ai_otel::{
 };
 
 /// Records token usage for an LLM call (`llm.tokens` counter, bounded labels).
-pub fn record_llm_tokens(provider: &str, input_tokens: u64, output_tokens: u64) {
+pub fn record_llm_tokens(
+    provider: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_tokens: u64,
+) {
     record_counter(
         "llm.tokens",
         input_tokens,
@@ -26,6 +31,16 @@ pub fn record_llm_tokens(provider: &str, input_tokens: u64, output_tokens: u64) 
             KeyValue::new("provider", provider.to_string()),
         ],
     );
+    if cached_tokens > 0 {
+        record_counter(
+            "llm.tokens",
+            cached_tokens,
+            &[
+                KeyValue::new("type", "cached"),
+                KeyValue::new("provider", provider.to_string()),
+            ],
+        );
+    }
 }
 
 /// Records LLM inference latency (`gen_ai.client.infer.duration` histogram).

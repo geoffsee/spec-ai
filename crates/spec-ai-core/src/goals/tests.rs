@@ -71,6 +71,7 @@ impl Scripted {
                 prompt_tokens: self.tokens.saturating_sub(1),
                 completion_tokens: 1,
                 total_tokens: self.tokens,
+                cached_tokens: 0,
             }),
             finish_reason: Some(if tool.is_some() { "tool_calls" } else { "stop" }.into()),
             tool_calls: tool.map(|(name, arguments)| {

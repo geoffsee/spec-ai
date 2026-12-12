@@ -68,4 +68,19 @@ pub(crate) mod openai_compat {
 
     pub(crate) type CompatChatCompletionResponseStream =
         Pin<Box<dyn Stream<Item = Result<CompatChatCompletionStreamResponse, OpenAIError>> + Send>>;
+
+    pub(crate) fn token_usage_from_openai(
+        usage: &CompletionUsage,
+    ) -> crate::agent::model::TokenUsage {
+        crate::agent::model::TokenUsage {
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            total_tokens: usage.total_tokens,
+            cached_tokens: usage
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens)
+                .unwrap_or(0),
+        }
+    }
 }

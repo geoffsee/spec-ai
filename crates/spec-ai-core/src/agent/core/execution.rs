@@ -477,6 +477,7 @@ impl AgentCore {
                             self.provider.kind().as_str(),
                             u.prompt_tokens as u64,
                             u.completion_tokens as u64,
+                            u.cached_tokens as u64,
                         );
                     }
                     if let Some(reason) = &response.finish_reason {
@@ -1251,6 +1252,7 @@ impl AgentCore {
                 self.provider.kind().as_str(),
                 usage.prompt_tokens as u64,
                 usage.completion_tokens as u64,
+                usage.cached_tokens as u64,
             );
         }
 

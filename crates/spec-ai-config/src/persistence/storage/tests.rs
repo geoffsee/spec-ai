@@ -455,3 +455,74 @@ fn resume_commands_are_shell_quoted() {
         "spec-ai --config '/tmp/my config.toml' resume s1"
     );
 }
+
+#[test]
+fn catalog_schema_migrates_token_columns_and_increments_cumulatively() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = layout_in(dir.path());
+    let root = project_root(dir.path(), "token-repo");
+
+    // Simulate a pre-migration catalog database without token usage columns.
+    std::fs::create_dir_all(layout.catalog_path.parent().unwrap()).unwrap();
+    {
+        let conn = Connection::open(&layout.catalog_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE catalog_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO catalog_meta VALUES ('format', 'spec-ai-catalog-v1');
+             CREATE TABLE catalog_projects (
+                 project_id TEXT PRIMARY KEY,
+                 root TEXT NOT NULL UNIQUE,
+                 db_path TEXT NOT NULL,
+                 last_opened_at_ms BIGINT
+             );
+             CREATE TABLE catalog_sessions (
+                 project_id TEXT NOT NULL,
+                 session_id TEXT NOT NULL,
+                 title TEXT,
+                 agent TEXT,
+                 created_at_ms BIGINT,
+                 updated_at_ms BIGINT,
+                 cwd TEXT,
+                 PRIMARY KEY (project_id, session_id)
+             );",
+        )
+        .unwrap();
+    }
+
+    // Opening the project runs ensure_catalog_schema and applies idempotent ALTER TABLE migrations.
+    let (store, persistence) = open_project(&layout, &root).unwrap();
+    let record = persistence
+        .create_session(&SessionRecord::new("tok-sess", Some("default".into())))
+        .unwrap();
+    store.publish_session(&record).unwrap();
+
+    // Initial totals are 0.
+    let initial = layout.catalog().find_session("tok-sess").unwrap();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].input_tokens, 0);
+    assert_eq!(initial[0].output_tokens, 0);
+    assert_eq!(initial[0].cached_tokens, 0);
+
+    // Record two turns and verify atomic cumulative increment.
+    layout
+        .catalog()
+        .record_session_token_usage("tok-sess", 100, 25, 60)
+        .unwrap();
+    store
+        .record_session_token_usage("tok-sess", 250, 75, 140)
+        .unwrap();
+
+    let updated = layout.catalog().find_session("tok-sess").unwrap();
+    assert_eq!(updated[0].input_tokens, 350);
+    assert_eq!(updated[0].output_tokens, 100);
+    assert_eq!(updated[0].cached_tokens, 200);
+
+    // Subsequent metadata updates and full project sync preserve accumulated token totals.
+    store.publish_session(&record).unwrap();
+    store.publish_all(&persistence).unwrap();
+
+    let after_sync = layout.catalog().find_session("tok-sess").unwrap();
+    assert_eq!(after_sync[0].input_tokens, 350);
+    assert_eq!(after_sync[0].output_tokens, 100);
+    assert_eq!(after_sync[0].cached_tokens, 200);
+}

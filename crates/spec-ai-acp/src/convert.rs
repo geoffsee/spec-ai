@@ -198,6 +198,7 @@ pub fn map_stop_reason(finish_reason: Option<&str>) -> v1::StopReason {
     if normalized == "length"
         || normalized == "max_tokens"
         || normalized.starts_with("safety_limit:max_total_tokens")
+        || normalized.starts_with("safety_limit:max_uncached_tokens")
     {
         v1::StopReason::MaxTokens
     } else if normalized.starts_with("safety_limit:") {
@@ -305,6 +306,10 @@ mod tests {
         assert_eq!(map_stop_reason(Some("length")), v1::StopReason::MaxTokens);
         assert_eq!(
             map_stop_reason(Some("safety_limit:max_total_tokens_per_run")),
+            v1::StopReason::MaxTokens
+        );
+        assert_eq!(
+            map_stop_reason(Some("safety_limit:max_uncached_tokens_per_run")),
             v1::StopReason::MaxTokens
         );
         assert_eq!(

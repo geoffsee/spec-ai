@@ -312,6 +312,22 @@ impl AppConfig {
             }
         }
         if let Some(value) = first(
+            "AGENT_MAX_UNCACHED_TOKENS_PER_RUN",
+            "SPEC_AI_MAX_UNCACHED_TOKENS_PER_RUN",
+        ) {
+            if let Ok(parsed) = value.parse::<u64>() {
+                self.safety.max_uncached_tokens_per_run = Some(parsed);
+            }
+        }
+        if let Some(value) = first(
+            "AGENT_CACHED_TOKEN_BUDGET_WEIGHT",
+            "SPEC_AI_CACHED_TOKEN_BUDGET_WEIGHT",
+        ) {
+            if let Ok(parsed) = value.parse::<f64>() {
+                self.safety.cached_token_budget_weight = Some(parsed);
+            }
+        }
+        if let Some(value) = first(
             "AGENT_MAX_OUTPUT_TOKENS_PER_CALL",
             "SPEC_AI_MAX_OUTPUT_TOKENS_PER_CALL",
         ) {
@@ -540,6 +556,13 @@ pub struct SafetyConfig {
     /// Maximum accumulated tokens allowed in a single agent run.
     #[serde(default = "default_max_total_tokens_per_run")]
     pub max_total_tokens_per_run: u64,
+    /// Optional maximum uncached tokens (`(input - cached) + output`) allowed in a single agent run.
+    #[serde(default)]
+    pub max_uncached_tokens_per_run: Option<u64>,
+    /// Optional weight in `[0.0, 1.0]` applied to cached input tokens when checking
+    /// `max_total_tokens_per_run`. When unset, cached tokens count at full 1:1 weight.
+    #[serde(default)]
+    pub cached_token_budget_weight: Option<f64>,
     /// Maximum output tokens requested for any single model call.
     #[serde(default = "default_max_output_tokens_per_call")]
     pub max_output_tokens_per_call: u32,
@@ -653,6 +676,19 @@ impl SafetyConfig {
                 "safety.max_total_tokens_per_run must be greater than 0"
             ));
         }
+        if let Some(0) = self.max_uncached_tokens_per_run {
+            return Err(anyhow::anyhow!(
+                "safety.max_uncached_tokens_per_run must be greater than 0"
+            ));
+        }
+        if let Some(weight) = self.cached_token_budget_weight {
+            if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
+                return Err(anyhow::anyhow!(
+                    "safety.cached_token_budget_weight must be between 0.0 and 1.0, got {}",
+                    weight
+                ));
+            }
+        }
         if self.max_output_tokens_per_call == 0 {
             return Err(anyhow::anyhow!(
                 "safety.max_output_tokens_per_call must be greater than 0"
@@ -682,6 +718,8 @@ impl Default for SafetyConfig {
             max_tool_loop_iterations: default_max_tool_loop_iterations(),
             max_repeated_tool_calls: default_max_repeated_tool_calls(),
             max_total_tokens_per_run: default_max_total_tokens_per_run(),
+            max_uncached_tokens_per_run: None,
+            cached_token_budget_weight: None,
             max_output_tokens_per_call: default_max_output_tokens_per_call(),
             max_prompt_bytes_per_run: default_max_prompt_bytes_per_run(),
             max_tool_output_bytes: default_max_tool_output_bytes(),
@@ -1112,6 +1150,8 @@ mod tests {
         assert_eq!(safety.max_tool_loop_iterations, 5);
         assert_eq!(safety.max_repeated_tool_calls, 3);
         assert_eq!(safety.max_total_tokens_per_run, 50_000);
+        assert_eq!(safety.max_uncached_tokens_per_run, None);
+        assert_eq!(safety.cached_token_budget_weight, None);
         assert_eq!(safety.max_output_tokens_per_call, 4_096);
         assert_eq!(safety.recent_tool_results_to_keep, 6);
         assert_eq!(safety.stale_tool_result_max_chars, 600);
@@ -1119,13 +1159,59 @@ mod tests {
         assert_eq!(safety.resume_recent_messages_to_keep, 6);
         assert!(safety.validate().is_ok());
 
-        // Existing partial TOML configs without pruning fields deserialize with defaults.
+        // Existing partial TOML configs without pruning or cache-budget fields deserialize with defaults.
         let parsed: SafetyConfig = toml::from_str("max_model_calls_per_run = 10\n").unwrap();
         assert_eq!(parsed.max_model_calls_per_run, 10);
+        assert_eq!(parsed.max_uncached_tokens_per_run, None);
+        assert_eq!(parsed.cached_token_budget_weight, None);
         assert_eq!(parsed.recent_tool_results_to_keep, 6);
         assert_eq!(parsed.stale_tool_result_max_chars, 600);
         assert_eq!(parsed.max_context_chars_on_resume, 48_000);
         assert_eq!(parsed.resume_recent_messages_to_keep, 6);
+    }
+
+    #[test]
+    fn safety_config_parses_and_validates_uncached_and_weighted_budget_fields() {
+        let toml = r#"
+[model]
+provider = "mock"
+
+[safety]
+max_total_tokens_per_run = 800000
+max_uncached_tokens_per_run = 300000
+cached_token_budget_weight = 0.25
+"#;
+
+        let config: AppConfig = toml::from_str(toml).unwrap();
+        assert_eq!(config.safety.max_total_tokens_per_run, 800_000);
+        assert_eq!(config.safety.max_uncached_tokens_per_run, Some(300_000));
+        assert_eq!(config.safety.cached_token_budget_weight, Some(0.25));
+        assert!(config.validate().is_ok());
+
+        // Boundary weights 0.0 and 1.0 are valid.
+        for weight in [0.0, 1.0] {
+            let safety = SafetyConfig {
+                cached_token_budget_weight: Some(weight),
+                ..SafetyConfig::default()
+            };
+            assert!(safety.validate().is_ok());
+        }
+
+        // Zero uncached limit is rejected when enabled.
+        let zero_uncached = SafetyConfig {
+            max_uncached_tokens_per_run: Some(0),
+            ..SafetyConfig::default()
+        };
+        assert!(zero_uncached.validate().is_err());
+
+        // Out-of-range or non-finite weights are rejected when enabled.
+        for bad_weight in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+            let safety = SafetyConfig {
+                cached_token_budget_weight: Some(bad_weight),
+                ..SafetyConfig::default()
+            };
+            assert!(safety.validate().is_err());
+        }
     }
 
     #[test]

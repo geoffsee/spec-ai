@@ -4,6 +4,17 @@ on:
   push:
     tags:
       - "v*.*.*"
+  workflow_call:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v1.0.0)"
+        required: true
+        type: string
+      skip_sdk:
+        description: "Skip Publish SDK (e.g. if already published for this version)"
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       tag:
@@ -32,7 +43,9 @@ jobs:
     if: github.repository_owner == 'geoffsee'
     env:
       CARGO_HOME: /github/home/.cargo
-      GCC_EXEC_PREFIX: /usr/lib/gcc/
+      CARGO_TERM_COLOR: always
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: /github/home/.cache/sccache
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
       SPEC_AI_NO_TELEMETRY: "1"
       TAG_NAME: ${{ inputs.tag || github.ref_name }}
@@ -44,52 +57,26 @@ jobs:
           ref: ${{ env.TAG_NAME }}
           persist-credentials: false
 
-      - name: Cache cargo registry, toolchain, and target
+      - name: Cache cargo registry, sccache, and target
         uses: actions/cache@v6
         with:
           path: |
-            /github/home/.cargo/bin/
             /github/home/.cargo/registry/index/
             /github/home/.cargo/registry/cache/
             /github/home/.cargo/git/db/
-            /github/home/.cache/ort.pyke.io/
-            /usr/local/rustup/toolchains/
-            /usr/local/rustup/update-hashes/
+            /github/home/.cache/sccache/
             target/
           key: test-linux-x86_64-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             test-linux-x86_64-
+            ci-test-linux-x86_64-
 
       - name: Run integration tests
         shell: bash
         run: |
           set -euo pipefail
-          unset ORT_LIB_LOCATION
-          export ORT_STRATEGY=download
-          strip_onnx() {
-            awk -v v="${1:-}" 'BEGIN {
-              n = split(v, a, ":")
-              for (i = 1; i <= n; i++) {
-                if (a[i] != "" && a[i] !~ /^\/opt\/onnxruntime/) {
-                  out = (out == "" ? a[i] : out ":" a[i])
-                }
-              }
-              printf "%s", out
-            }'
-          }
-          cleaned_lib_path="$(strip_onnx "${LIBRARY_PATH:-}")"
-          if [ -n "$cleaned_lib_path" ]; then
-            export LIBRARY_PATH="$cleaned_lib_path"
-          else
-            unset LIBRARY_PATH
-          fi
-          cleaned_ld_path="$(strip_onnx "${LD_LIBRARY_PATH:-}")"
-          if [ -n "$cleaned_ld_path" ]; then
-            export LD_LIBRARY_PATH="$cleaned_ld_path"
-          else
-            unset LD_LIBRARY_PATH
-          fi
-          cargo test --locked --features "bundled,integration-tests"
+          cargo test --locked --features integration-tests
+          sccache --show-stats
 
   build-linux-x86_64:
     name: Build Linux x86_64
@@ -100,8 +87,9 @@ jobs:
     if: github.repository_owner == 'geoffsee'
     env:
       CARGO_HOME: /github/home/.cargo
-      # Prevent GCC from reading ./spec directory as a compiler spec file
-      GCC_EXEC_PREFIX: /usr/lib/gcc/
+      CARGO_TERM_COLOR: always
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: /github/home/.cache/sccache
       TAG_NAME: ${{ inputs.tag || github.ref_name }}
 
     steps:
@@ -111,17 +99,14 @@ jobs:
           ref: ${{ env.TAG_NAME }}
           persist-credentials: false
 
-      - name: Cache cargo registry, toolchain, and target
+      - name: Cache cargo registry, sccache, and target
         uses: actions/cache@v6
         with:
           path: |
-            /github/home/.cargo/bin/
             /github/home/.cargo/registry/index/
             /github/home/.cargo/registry/cache/
             /github/home/.cargo/git/db/
-            /github/home/.cache/ort.pyke.io/
-            /usr/local/rustup/toolchains/
-            /usr/local/rustup/update-hashes/
+            /github/home/.cache/sccache/
             target/
           key: release-linux-x86_64-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
@@ -134,35 +119,12 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           set -euo pipefail
-          unset ORT_LIB_LOCATION
-          export ORT_STRATEGY=download
-          strip_onnx() {
-            awk -v v="${1:-}" 'BEGIN {
-              n = split(v, a, ":")
-              for (i = 1; i <= n; i++) {
-                if (a[i] != "" && a[i] !~ /^\/opt\/onnxruntime/) {
-                  out = (out == "" ? a[i] : out ":" a[i])
-                }
-              }
-              printf "%s", out
-            }'
-          }
-          cleaned_lib_path="$(strip_onnx "${LIBRARY_PATH:-}")"
-          if [ -n "$cleaned_lib_path" ]; then
-            export LIBRARY_PATH="$cleaned_lib_path"
-          else
-            unset LIBRARY_PATH
-          fi
-          cleaned_ld_path="$(strip_onnx "${LD_LIBRARY_PATH:-}")"
-          if [ -n "$cleaned_ld_path" ]; then
-            export LD_LIBRARY_PATH="$cleaned_ld_path"
-          else
-            unset LD_LIBRARY_PATH
-          fi
           cargo build --locked --release -p spec-ai --features bundled
           cargo build --locked --release -p spec-ai-otel-relay -p spec-ai-monitor
+          sccache --show-stats
 
       - name: Package artifact
+        shell: bash
         run: |
           set -euo pipefail
           target_triple=$(rustc -vV | awk '/^host:/ { print $2 }')
@@ -226,31 +188,7 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           set -euo pipefail
-          unset ORT_LIB_LOCATION
           export ORT_STRATEGY=download
-          strip_onnx() {
-            awk -v v="${1:-}" 'BEGIN {
-              n = split(v, a, ":")
-              for (i = 1; i <= n; i++) {
-                if (a[i] != "" && a[i] !~ /^\/opt\/onnxruntime/) {
-                  out = (out == "" ? a[i] : out ":" a[i])
-                }
-              }
-              printf "%s", out
-            }'
-          }
-          cleaned_lib_path="$(strip_onnx "${LIBRARY_PATH:-}")"
-          if [ -n "$cleaned_lib_path" ]; then
-            export LIBRARY_PATH="$cleaned_lib_path"
-          else
-            unset LIBRARY_PATH
-          fi
-          cleaned_ld_path="$(strip_onnx "${LD_LIBRARY_PATH:-}")"
-          if [ -n "$cleaned_ld_path" ]; then
-            export LD_LIBRARY_PATH="$cleaned_ld_path"
-          else
-            unset LD_LIBRARY_PATH
-          fi
           cargo build --locked --release -p spec-ai --features bundled
           cargo build --locked --release -p spec-ai-otel-relay -p spec-ai-monitor
 
@@ -310,31 +248,7 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           set -euo pipefail
-          unset ORT_LIB_LOCATION
           export ORT_STRATEGY=download
-          strip_onnx() {
-            awk -v v="${1:-}" 'BEGIN {
-              n = split(v, a, ":")
-              for (i = 1; i <= n; i++) {
-                if (a[i] != "" && a[i] !~ /^\/opt\/onnxruntime/) {
-                  out = (out == "" ? a[i] : out ":" a[i])
-                }
-              }
-              printf "%s", out
-            }'
-          }
-          cleaned_lib_path="$(strip_onnx "${LIBRARY_PATH:-}")"
-          if [ -n "$cleaned_lib_path" ]; then
-            export LIBRARY_PATH="$cleaned_lib_path"
-          else
-            unset LIBRARY_PATH
-          fi
-          cleaned_ld_path="$(strip_onnx "${LD_LIBRARY_PATH:-}")"
-          if [ -n "$cleaned_ld_path" ]; then
-            export LD_LIBRARY_PATH="$cleaned_ld_path"
-          else
-            unset LD_LIBRARY_PATH
-          fi
           cargo build --locked --release -p spec-ai --features bundled
           cargo build --locked --release -p spec-ai-otel-relay -p spec-ai-monitor
 
@@ -365,6 +279,7 @@ jobs:
     if: github.repository_owner == 'geoffsee'
     permissions:
       contents: write
+      packages: write
     env:
       TAG_NAME: ${{ inputs.tag || github.ref_name }}
 
@@ -381,7 +296,7 @@ jobs:
           (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.TAG_NAME }}
@@ -391,6 +306,20 @@ jobs:
             dist/SHA256SUMS.txt
           generate_release_notes: true
           fail_on_unmatched_files: true
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Stamp matching spec-ai-ci release tag
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            -t "ghcr.io/geoffsee/spec-ai-ci:${TAG_NAME}" \
+            "ghcr.io/geoffsee/spec-ai-ci:latest"
 
   publish-sdk:
     name: Publish SDK

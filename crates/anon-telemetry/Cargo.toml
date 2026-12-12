@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Anonymous compliance and runtime telemetry client for spec-ai (g-telemetry SDK)"
 
 [features]
-default = []
+default = ["tracing"]
 tracing = ["dep:tracing", "dep:tracing-core", "dep:tracing-subscriber"]
 
 [dependencies]

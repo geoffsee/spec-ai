@@ -44,8 +44,8 @@ jobs:
       image: ghcr.io/geoffsee/spec-ai-ci:latest
     env:
       CARGO_HOME: /github/home/.cargo
-      # A ./spec directory is read by GCC as a compiler spec file.
-      GCC_EXEC_PREFIX: /usr/lib/gcc/
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: /github/home/.cache/sccache
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -53,27 +53,18 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
 
-      - name: Cache cargo registry, toolchain, and target
+      - name: Cache cargo registry, sccache, and target
         uses: actions/cache@v6
         with:
           path: |
-            /github/home/.cargo/bin/
             /github/home/.cargo/registry/index/
             /github/home/.cargo/registry/cache/
             /github/home/.cargo/git/db/
-            /github/home/.cache/ort.pyke.io/
-            /usr/local/rustup/toolchains/
-            /usr/local/rustup/update-hashes/
+            /github/home/.cache/sccache/
             target/
           key: linux-x64-sdk-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             linux-x64-sdk-
-
-      - name: Ensure zstd and strip are installed
-        run: |
-          if ! command -v zstd >/dev/null 2>&1 || ! command -v strip >/dev/null 2>&1; then
-            apt-get update && apt-get install -y zstd binutils
-          fi
 
       - name: Build spec-ai-sdk release library and Kotlin bindings
         env:
@@ -83,43 +74,14 @@ jobs:
           CARGO_PROFILE_RELEASE_STRIP: none
         run: |
           set -euo pipefail
-          # The CI image points ORT_LIB_LOCATION at /opt/onnxruntime. ort-sys
-          # follows that and dynamically links the image copy. Drop it so the
-          # cdylib keeps the static runtime ort downloads. CARGO_HOME above
-          # also skips the image's /root/.cargo config, which would select the
-          # system DuckDB; the bundled feature builds DuckDB into the library.
-          unset ORT_LIB_LOCATION
-          export ORT_STRATEGY=download
-          strip_onnx() {
-            awk -v v="${1:-}" 'BEGIN {
-              n = split(v, a, ":")
-              for (i = 1; i <= n; i++) {
-                if (a[i] != "" && a[i] !~ /^\/opt\/onnxruntime/) {
-                  out = (out == "" ? a[i] : out ":" a[i])
-                }
-              }
-              printf "%s", out
-            }'
-          }
-          cleaned_lib_path="$(strip_onnx "${LIBRARY_PATH:-}")"
-          if [ -n "$cleaned_lib_path" ]; then
-            export LIBRARY_PATH="$cleaned_lib_path"
-          else
-            unset LIBRARY_PATH
-          fi
-          cleaned_ld_path="$(strip_onnx "${LD_LIBRARY_PATH:-}")"
-          if [ -n "$cleaned_ld_path" ]; then
-            export LD_LIBRARY_PATH="$cleaned_ld_path"
-          else
-            unset LD_LIBRARY_PATH
-          fi
-          cargo build --locked --release -p spec-ai-sdk --lib --bin uniffi-bindgen
+          cargo build --locked --release -p spec-ai-sdk --features bundled --lib --bin uniffi-bindgen
           mkdir -p sdk/jvm/src/generated/kotlin
           ./target/release/uniffi-bindgen generate \
             --library target/release/libspec_ai_sdk.so \
             --language kotlin \
             --out-dir sdk/jvm/src/generated/kotlin
           strip --strip-unneeded target/release/libspec_ai_sdk.so
+          sccache --show-stats
 
       - name: Compress and stage native artifact
         run: |
@@ -130,14 +92,14 @@ jobs:
           zstd -19 -f "target/release/$lib_name" -o "dist-native/$platform/$lib_name.zst"
           (cd target/release && sha256sum "$lib_name") > "dist-native/$platform/$lib_name.sha256"
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7
         with:
           name: spec-ai-sdk-linux-x86_64
           path: dist-native/linux-x86_64/
           if-no-files-found: error
           retention-days: 1
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7
         with:
           name: spec-ai-sdk-kotlin
           path: sdk/jvm/src/generated/kotlin/
@@ -158,7 +120,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             pkg-config cmake build-essential \
             libssl-dev curl wget unzip zstd \
             libasound2-dev \
@@ -185,7 +147,7 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-sdk-
 
       - name: Build spec-ai-sdk release library
-        run: cargo build --locked --release -p spec-ai-sdk --lib
+        run: cargo build --locked --release -p spec-ai-sdk --features bundled --lib
 
       - name: Compress and stage native artifact
         run: |
@@ -196,7 +158,7 @@ jobs:
           zstd -19 -f "target/release/$lib_name" -o "dist-native/$platform/$lib_name.zst"
           (cd target/release && sha256sum "$lib_name") > "dist-native/$platform/$lib_name.sha256"
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7
         with:
           name: spec-ai-sdk-linux-aarch64
           path: dist-native/linux-aarch64/
@@ -240,7 +202,7 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-sdk-
 
       - name: Build spec-ai-sdk release library
-        run: cargo build --locked --release -p spec-ai-sdk --lib
+        run: cargo build --locked --release -p spec-ai-sdk --features bundled --lib
 
       - name: Compress and stage native artifact
         run: |
@@ -251,7 +213,7 @@ jobs:
           zstd -19 -f "target/release/$lib_name" -o "dist-native/$platform/$lib_name.zst"
           (cd target/release && shasum -a 256 "$lib_name") > "dist-native/$platform/$lib_name.sha256"
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7
         with:
           name: spec-ai-sdk-macos-aarch64
           path: dist-native/macos-aarch64/
@@ -280,27 +242,27 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8
         with:
           name: spec-ai-sdk-linux-x86_64
           path: sdk/jvm/build/native/linux-x86_64
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8
         with:
           name: spec-ai-sdk-linux-aarch64
           path: sdk/jvm/build/native/linux-aarch64
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8
         with:
           name: spec-ai-sdk-macos-aarch64
           path: sdk/jvm/build/native/macos-aarch64
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@v8
         with:
           name: spec-ai-sdk-kotlin
           path: sdk/jvm/src/generated/kotlin
 
-      - uses: gradle/actions/setup-gradle@48b5f213c81028ace310571dc5ec0fbbca0b2947 # v4
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.12"
 

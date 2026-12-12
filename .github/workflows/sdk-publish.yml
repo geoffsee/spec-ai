@@ -46,8 +46,43 @@ env:
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
 
 jobs:
+  validate-inputs:
+    name: Validate tag and commit_sha
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check tag and commit_sha consistency
+        if: inputs.tag != '' && inputs.commit_sha != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          COMMIT_SHA: ${{ inputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          resp_file=$(mktemp)
+          trap 'rm -f "$resp_file"' EXIT
+          status=$(curl -sS -o "$resp_file" -w "%{http_code}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/commits/refs/tags/${INPUT_TAG}")
+          if [ "$status" = "404" ]; then
+            echo "Tag ${INPUT_TAG} does not exist yet (draft release); proceeding with commit_sha ${COMMIT_SHA}."
+          elif [ "$status" = "200" ]; then
+            existing_sha=$(jq -er '.sha' "$resp_file")
+            if [ "$existing_sha" != "$COMMIT_SHA" ]; then
+              echo "Error: existing tag ${INPUT_TAG} points to ${existing_sha}, conflicting with commit_sha ${COMMIT_SHA}." >&2
+              exit 1
+            fi
+            echo "Tag ${INPUT_TAG} matches commit_sha ${COMMIT_SHA}."
+          else
+            echo "Error: failed to inspect tag ${INPUT_TAG} (HTTP ${status}):" >&2
+            cat "$resp_file" >&2
+            exit 1
+          fi
+
   build-linux-x86_64:
     name: Build native (linux-x86_64)
+    needs: validate-inputs
     runs-on: ubuntu-latest
     timeout-minutes: 90
     container:
@@ -118,6 +153,7 @@ jobs:
 
   build-linux-aarch64:
     name: Build native (linux-aarch64)
+    needs: validate-inputs
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
@@ -177,6 +213,7 @@ jobs:
 
   build-macos-aarch64:
     name: Build native (macos-aarch64)
+    needs: validate-inputs
     runs-on: macos-15
     timeout-minutes: 90
     steps:

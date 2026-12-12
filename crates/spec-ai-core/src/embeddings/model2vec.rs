@@ -408,4 +408,33 @@ mod tests {
             assert!(vec.iter().all(|v| v.is_finite() && *v == 0.0));
         }
     }
+
+    #[tokio::test]
+    async fn embeddings_client_passes_unescaped_newlines_to_model2vec() {
+        let dir = tempdir().unwrap();
+        write_synthetic_tokenizer(dir.path());
+        write_synthetic_safetensors(
+            dir.path(),
+            Dtype::F32,
+            &[
+                [0.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+                [0.0, 4.0, 0.0],
+                [0.0, 0.0, 5.0],
+            ],
+        );
+
+        let service =
+            Model2VecEmbeddingsService::new(dir.path().to_string_lossy(), dir.path().into());
+        let client =
+            EmbeddingsClient::with_service(dir.path().to_string_lossy(), Arc::new(service));
+
+        // If newlines were escaped into literal `\n`, whitespace pre-tokenization would see
+        // a single unknown token `"alpha\\nbeta"` and return `[0.0, 0.0, 0.0]`.
+        let vec = client.embed("alpha\nbeta").await.unwrap();
+        assert_eq!(vec.len(), 3);
+        assert!((vec[0] - 0.6).abs() < 1e-2, "vec={vec:?}");
+        assert!((vec[1] - 0.8).abs() < 1e-2, "vec={vec:?}");
+        assert!(vec[2].abs() < 1e-2, "vec={vec:?}");
+    }
 }

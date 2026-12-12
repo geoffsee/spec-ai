@@ -10,6 +10,7 @@ use async_openai::{
     types::embeddings::{CreateEmbeddingRequestArgs, CreateEmbeddingResponse},
 };
 use async_trait::async_trait;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::debug;
 
@@ -91,16 +92,16 @@ impl EmbeddingsClient {
             return Ok(Vec::new());
         }
 
-        let sanitized_inputs = inputs
+        let raw_inputs = inputs
             .iter()
-            .map(|input| sanitize_embedding_input(input.as_ref()))
+            .map(|input| input.as_ref().to_string())
             .collect::<Vec<_>>();
 
         // A31: embeddings API latency and batch size (bounded provider label).
         let started = std::time::Instant::now();
         let result = self
             .service
-            .create_embeddings(&self.model, sanitized_inputs)
+            .create_embeddings(&self.model, raw_inputs)
             .await;
         let outcome = if result.is_ok() {
             spec_ai_otel::Outcome::Success
@@ -204,9 +205,14 @@ impl EmbeddingsService for OpenAIEmbeddingsService {
             return Ok(Vec::new());
         }
 
+        let sanitized_inputs = inputs
+            .iter()
+            .map(|input| sanitize_embedding_input(input))
+            .collect::<Vec<_>>();
+
         let request = CreateEmbeddingRequestArgs::default()
             .model(model)
-            .input(inputs)
+            .input(sanitized_inputs)
             .build()
             .context("Failed to build embedding request")?;
 
@@ -264,7 +270,7 @@ pub fn create_embeddings_client_from_config(
         )?)),
         "openai" => {
             let client = if let Some(source) = &model.api_key_source {
-                let api_key = resolve_api_key(source)?;
+                let api_key = resolve_legacy_openai_api_key(source)?;
                 EmbeddingsClient::with_api_key(model_name.clone(), api_key)
             } else {
                 EmbeddingsClient::new(model_name.clone())
@@ -338,6 +344,34 @@ fn create_from_embeddings_config(cfg: &EmbeddingsConfig) -> Result<EmbeddingsCli
             EmbeddingsConfig::SUPPORTED_PROVIDERS.join(", ")
         )),
     }
+}
+
+fn resolve_legacy_openai_api_key(source: &str) -> Result<String> {
+    if source.starts_with("env:") || source.starts_with("file:") {
+        return resolve_api_key(source);
+    }
+
+    if let Ok(value) = std::env::var(source) {
+        return Ok(value);
+    }
+
+    let expanded_path = if let Some(stripped) = source.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            PathBuf::from(home).join(stripped)
+        } else {
+            PathBuf::from(source)
+        }
+    } else {
+        PathBuf::from(source)
+    };
+
+    if expanded_path.is_file() {
+        return std::fs::read_to_string(&expanded_path)
+            .with_context(|| format!("Failed to read API key from file: {}", source))
+            .map(|s| s.trim().to_string());
+    }
+
+    resolve_api_key(source)
 }
 
 fn normalize_v1_endpoint(endpoint: &str) -> String {
@@ -610,5 +644,43 @@ mod tests {
             assert_eq!(client.provider_name(), provider);
             assert_eq!(client.model(), "local-embed");
         }
+    }
+
+    #[test]
+    fn legacy_openai_api_key_resolves_bare_env_var_and_bare_file_path() {
+        let env_var = "SPEC_AI_TEST_LEGACY_BARE_OPENAI_KEY";
+        // SAFETY: Test-scoped unique environment variable name.
+        unsafe {
+            std::env::set_var(env_var, "sk-from-bare-env");
+        }
+        let resolved_env = resolve_legacy_openai_api_key(env_var).unwrap();
+        // SAFETY: Clean up test-scoped environment variable.
+        unsafe {
+            std::env::remove_var(env_var);
+        }
+        assert_eq!(resolved_env, "sk-from-bare-env");
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("openai.key");
+        std::fs::write(&key_file, "sk-from-bare-file\n").unwrap();
+        let key_path = key_file.to_string_lossy().to_string();
+
+        let resolved_file = resolve_legacy_openai_api_key(&key_path).unwrap();
+        assert_eq!(resolved_file, "sk-from-bare-file");
+
+        // Verify factory accepts bare file path for legacy OpenAI provider.
+        let mut config = AppConfig::default();
+        config.model.provider = "openai".to_string();
+        config.model.embeddings_model = Some("text-embedding-3-small".to_string());
+        config.model.api_key_source = Some(key_path);
+        let client = create_embeddings_client_from_config(&config)
+            .unwrap()
+            .expect("client should be created");
+        assert_eq!(client.provider_name(), "openai");
+        assert_eq!(client.model(), "text-embedding-3-small");
+
+        // Direct literal key fallback when neither env var nor file exists.
+        let literal = resolve_legacy_openai_api_key("sk-literal-fallback").unwrap();
+        assert_eq!(literal, "sk-literal-fallback");
     }
 }

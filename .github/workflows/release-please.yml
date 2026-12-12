@@ -18,6 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
+      release_id: ${{ steps.release.outputs.id }}
+      sha: ${{ steps.release.outputs.sha }}
       tag_name: ${{ steps.release.outputs.tag_name }}
       used_pat: ${{ steps.token-mode.outputs.used_pat }}
     steps:
@@ -117,11 +119,13 @@ jobs:
   run-release:
     name: Build & Publish Release
     needs: release-please
-    if: needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.used_pat != 'true'
+    if: needs.release-please.outputs.release_created == 'true'
     permissions:
       contents: write
       packages: write
     uses: ./.github/workflows/release.yml
     with:
       tag: ${{ needs.release-please.outputs.tag_name }}
+      commit_sha: ${{ needs.release-please.outputs.sha }}
+      release_id: ${{ needs.release-please.outputs.release_id }}
     secrets: inherit

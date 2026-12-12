@@ -491,9 +491,6 @@ impl ServerState {
             .build()
             .map_err(|err| rollback_on_err(Error::internal_error().data(format!("{err:#}"))))?;
 
-        engine
-            .configure_jobs(config.clone(), project.jobs.clone())
-            .map_err(|err| rollback_on_err(Error::internal_error().data(format!("{err:#}"))))?;
         engine.set_speak_responses(false);
         engine.set_safety_config(config.safety.clone());
         engine.set_approval_config(config.approval.clone());
@@ -507,6 +504,10 @@ impl ServerState {
                 rollback_on_err(Error::internal_error().data(format!("loading MCP: {err:#}")))
             })?;
         }
+
+        engine
+            .configure_jobs(config.clone(), project.jobs.clone())
+            .map_err(|err| rollback_on_err(Error::internal_error().data(format!("{err:#}"))))?;
 
         let cwd_str = cwd.to_string_lossy();
         project
@@ -627,12 +628,17 @@ impl ServerState {
         let prior_job_services = prev_engine_guard
             .as_ref()
             .and_then(|eng| eng.job_services());
+        let prior_reported_failures = prev_entry
+            .is_some()
+            .then(|| project.jobs.reported_failures_for(session_id));
         let prior_stored_cwd = existing_record.cwd.clone();
 
         let restore_prior_cwd = |proj: &SharedProject| {
-            if let Some(services) = &prior_job_services {
-                let _ = proj.jobs.bind(services.clone());
-            }
+            proj.jobs.restore_session_authority(
+                session_id,
+                prior_job_services.as_deref(),
+                prior_reported_failures.as_ref(),
+            );
             proj.jobs
                 .set_session_working_dir(session_id, prior_job_cwd.clone());
             let _ = proj

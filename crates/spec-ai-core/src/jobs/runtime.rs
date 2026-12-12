@@ -77,6 +77,50 @@ impl JobRuntime {
             .any(|record| is_reportable_failure(record.state) && !reported.contains(&record.id))
     }
 
+    /// Snapshot already-reported failure IDs for `session` so a failed engine
+    /// replacement can roll back without consuming pending `JOB_FAILURE` notices.
+    pub fn reported_failures_for(&self, session: &str) -> HashSet<JobId> {
+        let reported = self.reported_failures.lock().unwrap();
+        self.backend
+            .list(session)
+            .into_iter()
+            .filter_map(|record| reported.contains(&record.id).then_some(record.id))
+            .collect()
+    }
+
+    /// Restore a session's bound tool-registry authority (and optionally its
+    /// prior reported-failure snapshot) without marking newly failed jobs as
+    /// reported.
+    pub fn restore_session_authority(
+        &self,
+        session: &str,
+        services: Option<&ParentServices>,
+        prior_reported_failures: Option<&HashSet<JobId>>,
+    ) {
+        {
+            let mut authorities = self.authorities.lock().unwrap();
+            match services {
+                Some(svc) => {
+                    authorities.insert(session.to_string(), Arc::downgrade(&svc.tools));
+                },
+                None => {
+                    authorities.remove(session);
+                },
+            }
+        }
+        let Some(prior) = prior_reported_failures else {
+            return;
+        };
+        let mut reported = self.reported_failures.lock().unwrap();
+        for record in self.backend.list(session) {
+            if prior.contains(&record.id) {
+                reported.insert(record.id);
+            } else {
+                reported.remove(&record.id);
+            }
+        }
+    }
+
     pub(crate) fn mark_failure_reported(&self, id: &JobId) {
         self.reported_failures.lock().unwrap().insert(id.clone());
     }
@@ -588,9 +632,6 @@ impl JobRuntime {
             run_id: context.run_id.clone(),
             parent_job: None,
         };
-        if sub.working_root.is_none() {
-            sub.working_root = Some(self.working_root_for(&services.session_id));
-        }
         sub.invocation_key = Some(
             context
                 .invocation_key
@@ -607,14 +648,20 @@ impl JobRuntime {
                 prompt_bytes: 32_000,
             });
         }
-        if self
+        if let Some(existing) = self
             .backend
             .list(&services.session_id)
-            .iter()
-            .any(|r| r.invocation_key == sub.invocation_key)
+            .into_iter()
+            .find(|r| r.invocation_key == sub.invocation_key)
         {
+            if sub.working_root.is_none() {
+                sub.working_root = existing.working_root;
+            }
             let out = self.backend.submit(sub).await?;
             return Ok(json!({"job":out.record,"existing":out.existing}));
+        }
+        if sub.working_root.is_none() {
+            sub.working_root = Some(self.working_root_for(&services.session_id));
         }
         let grant = self
             .prepare_grant(services.clone(), &mut sub, context)
@@ -706,6 +753,7 @@ impl JobRuntime {
         identity: &str,
         keys: &mut Vec<(String, String)>,
     ) -> Result<()> {
+        let existing_jobs = self.backend.list(&services.session_id);
         for node in &mut graph.nodes {
             node.submission.invocation_key = Some(format!("{identity}:{}", node.key));
             node.submission.owner = Owner {
@@ -713,15 +761,13 @@ impl JobRuntime {
                 run_id: context.run_id.clone(),
                 parent_job: None,
             };
-            if node.submission.working_root.is_none() {
-                node.submission.working_root = Some(self.working_root_for(&services.session_id));
-            }
-            let existing = self
-                .backend
-                .list(&services.session_id)
+            if let Some(existing) = existing_jobs
                 .iter()
-                .any(|r| r.invocation_key == node.submission.invocation_key);
-            if existing {
+                .find(|r| r.invocation_key == node.submission.invocation_key)
+            {
+                if node.submission.working_root.is_none() {
+                    node.submission.working_root = existing.working_root.clone();
+                }
                 if matches!(node.submission.payload, JobPayload::Agent(_))
                     && node.submission.limits.budget.is_none()
                 {
@@ -733,6 +779,9 @@ impl JobRuntime {
                     });
                 }
                 continue;
+            }
+            if node.submission.working_root.is_none() {
+                node.submission.working_root = Some(self.working_root_for(&services.session_id));
             }
             let tool = match node.submission.payload {
                 JobPayload::Agent(_) => "spawn_agent",
@@ -798,7 +847,7 @@ impl JobRuntime {
         let target_root = record
             .working_root
             .clone()
-            .unwrap_or_else(|| self.working_root_for(&services.session_id));
+            .unwrap_or_else(|| self.working_root.clone());
         let outcome = workspace::apply_artifact(&paths.workspace, entry, &target_root, force)?;
         Ok(json!({"path":outcome.path,"action":outcome.action,"bytes":outcome.bytes}))
     }
@@ -1046,7 +1095,7 @@ impl LaunchPreparer for DeferredPorts {
             let job_root = record
                 .working_root
                 .clone()
-                .unwrap_or_else(|| runtime.working_root_for(&record.owner.session_id));
+                .unwrap_or_else(|| runtime.working_root.clone());
             match payload {
                 JobPayload::Process(task) => ProcessPreparer { working_root: job_root }.plan(task).map_err(|e| anyhow!(e)),
                 JobPayload::Agent(task) => {
@@ -1148,5 +1197,215 @@ impl AuthorityHandler for DeferredPorts {
                     .remove(&(record.owner.session_id.clone(), key.clone()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::providers::mock::MockProvider;
+    use crate::policy::{PolicyEffect, PolicyRule};
+
+    fn test_runtime_and_services(dir: &Path) -> (Arc<JobRuntime>, Arc<ParentServices>) {
+        let root = dir.join("root");
+        let jobs = dir.join("jobs");
+        std::fs::create_dir_all(&root).unwrap();
+        let persistence = Persistence::new(dir.join("jobs.duckdb")).unwrap();
+        let runtime = JobRuntime::with_working_root(persistence.clone(), root, jobs).unwrap();
+        let mut policy = PolicyEngine::new();
+        policy.add_rule(PolicyRule {
+            agent: "*".into(),
+            action: "tool_call".into(),
+            resource: "*".into(),
+            effect: PolicyEffect::Allow,
+        });
+        let services = Arc::new(ParentServices {
+            config: AppConfig::default(),
+            profile: AgentProfile::default(),
+            agent_name: "default".into(),
+            session_id: "s1".into(),
+            provider: Arc::new(MockProvider::new("ok")),
+            persistence,
+            effort: RwLock::new(None),
+            tools: Arc::new(ToolRegistry::with_builtin_tools(None, None, None, vec![])),
+            policy: RwLock::new(Arc::new(policy)),
+            approval_override: RwLock::new(Some(ApprovalMode::AllowAll)),
+            approval_sender: RwLock::new(None),
+            event_sender: RwLock::new(None),
+        });
+        runtime.bind(services.clone()).unwrap();
+        (runtime, services)
+    }
+
+    #[tokio::test]
+    async fn test_restore_session_authority_preserves_pending_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, services) = test_runtime_and_services(dir.path());
+        let prior_reported = runtime.reported_failures_for("s1");
+
+        // Inject a terminal failure that occurs before/during replacement setup.
+        let failed: JobRecord = serde_json::from_value(json!({
+            "id": "job_pending_fail",
+            "owner": {"session_id": "s1"},
+            "kind": "process",
+            "state": "failed",
+            "revision": 1,
+            "reason": "non_zero_exit",
+            "created_at_ms": 1,
+            "updated_at_ms": 2,
+            "required": true,
+            "limits": {},
+            "payload_digest": "digest"
+        }))
+        .unwrap();
+        runtime.persistence.snapshot(&failed).unwrap();
+        runtime.backend.load_session("s1").unwrap();
+        assert!(runtime.has_unreported_failures("s1"));
+
+        // Candidate replacement bind marks existing failures reported...
+        let candidate_services = Arc::new(ParentServices {
+            config: services.config.clone(),
+            profile: services.profile.clone(),
+            agent_name: services.agent_name.clone(),
+            session_id: "s1".into(),
+            provider: services.provider.clone(),
+            persistence: services.persistence.clone(),
+            effort: RwLock::new(None),
+            tools: Arc::new(ToolRegistry::new()),
+            policy: RwLock::new(services.policy.read().unwrap().clone()),
+            approval_override: RwLock::new(Some(ApprovalMode::AllowAll)),
+            approval_sender: RwLock::new(None),
+            event_sender: RwLock::new(None),
+        });
+        runtime.bind(candidate_services).unwrap();
+        assert!(!runtime.has_unreported_failures("s1"));
+
+        // ...and rollback restores both prior authority and pending failure reporting.
+        runtime.restore_session_authority("s1", Some(&services), Some(&prior_reported));
+        assert!(runtime.has_unreported_failures("s1"));
+        runtime.backend.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn test_legacy_record_without_working_root_applies_to_runtime_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, services) = test_runtime_and_services(dir.path());
+        let override_dir = dir.path().join("override");
+        std::fs::create_dir_all(&override_dir).unwrap();
+        runtime.set_session_working_dir("s1", Some(override_dir.clone()));
+
+        let id = JobId::new("job_legacy_apply");
+        let artifact_bytes = b"legacy-content";
+        let digest = blake3::hash(artifact_bytes).to_hex().to_string();
+        let legacy: JobRecord = serde_json::from_value(json!({
+            "id": id,
+            "owner": {"session_id": "s1"},
+            "kind": "agent",
+            "state": "succeeded",
+            "revision": 2,
+            "reason": "completed",
+            "created_at_ms": 1,
+            "updated_at_ms": 2,
+            "finished_at_ms": 2,
+            "cleanup_complete": true,
+            "required": true,
+            "limits": {},
+            "payload_digest": "legacy",
+            "result": {
+                "summary": "done",
+                "artifacts": {
+                    "entries": [{
+                        "path": "out.txt",
+                        "change": "added",
+                        "size": artifact_bytes.len(),
+                        "digest": digest
+                    }],
+                    "total_bytes": artifact_bytes.len(),
+                    "truncated": false
+                }
+            }
+        }))
+        .unwrap();
+        assert!(legacy.working_root.is_none());
+        runtime.persistence.snapshot(&legacy).unwrap();
+        runtime.backend.load_session("s1").unwrap();
+        let paths = runtime.backend.paths("s1", &id).unwrap();
+        std::fs::create_dir_all(&paths.workspace).unwrap();
+        std::fs::write(paths.workspace.join("out.txt"), artifact_bytes).unwrap();
+
+        runtime
+            .apply(&services, &id, "out.txt", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(runtime.working_root.join("out.txt")).unwrap(),
+            artifact_bytes
+        );
+        assert!(!override_dir.join("out.txt").exists());
+        runtime.backend.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn test_submit_retains_root_on_omitted_retry_and_rejects_conflicting_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, services) = test_runtime_and_services(dir.path());
+        let root_a = dir.path().join("root-a");
+        let root_b = dir.path().join("root-b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let root_a = root_a.canonicalize().unwrap();
+        let root_b = root_b.canonicalize().unwrap();
+        runtime.set_session_working_dir("s1", Some(root_a.clone()));
+
+        let base_sub = || {
+            JobSubmission::new(
+                Owner {
+                    session_id: "s1".into(),
+                    run_id: None,
+                    parent_job: None,
+                },
+                JobPayload::Process(ProcessTask {
+                    program: "/usr/bin/true".into(),
+                    args: vec![],
+                    shell: false,
+                    cwd: None,
+                    env: Default::default(),
+                }),
+            )
+        };
+        let ctx = ToolExecutionContext {
+            invocation_key: Some("k-root".into()),
+            ..Default::default()
+        };
+
+        let first = runtime
+            .submit(services.clone(), base_sub(), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(first["existing"], false);
+        let first_id = first["job"]["id"].as_str().unwrap().to_string();
+
+        // Even after changing the session override, a retry that omits working_root
+        // retains the original captured root and replays cleanly.
+        runtime.set_session_working_dir("s1", Some(root_b.clone()));
+        let replay = runtime
+            .submit(services.clone(), base_sub(), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(replay["existing"], true);
+        assert_eq!(replay["job"]["id"], first_id);
+
+        // An explicit conflicting working_root fails with IdempotencyConflict.
+        let mut conflicting = base_sub();
+        conflicting.working_root = Some(root_b);
+        let err = runtime
+            .submit(services, conflicting, &ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("invocation key") || err.to_string().contains("k-root"),
+            "unexpected error: {err:#}"
+        );
+        runtime.backend.shutdown(Duration::from_secs(2)).await;
     }
 }

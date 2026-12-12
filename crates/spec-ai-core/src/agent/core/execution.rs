@@ -431,16 +431,16 @@ impl AgentCore {
                 }
             }
 
-            let rendered = transcript.render(
-                self.safety_config.recent_tool_results_to_keep,
-                self.safety_config.stale_tool_result_max_chars,
-            );
+            let rendered = transcript.render(pruning::PruneConfig::from(&self.safety_config));
             if rendered.pruned_count > 0 {
                 debug!(
                     run_id = %run_id,
                     pruned_tool_results = rendered.pruned_count,
                     superseded_file_reads = rendered.superseded_count,
                     chars_saved = rendered.chars_saved,
+                    prune_watermark = rendered.prune_watermark,
+                    checkpoint_epoch = rendered.checkpoint_epoch,
+                    checkpoint_advanced = rendered.checkpoint_advanced,
                     "Pruned stale tool outputs before model call"
                 );
             }

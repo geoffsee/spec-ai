@@ -2202,6 +2202,8 @@ async fn tool_loop_prunes_stale_and_superseded_file_read_outputs_in_live_loop() 
         max_tool_loop_iterations: 10,
         recent_tool_results_to_keep: 1,
         stale_tool_result_max_chars: 200,
+        prune_checkpoint_interval: 3,
+        prune_checkpoint_max_unpruned_chars: 0,
         ..SafetyConfig::default()
     });
 
@@ -2219,6 +2221,10 @@ async fn tool_loop_prunes_stale_and_superseded_file_read_outputs_in_live_loop() 
     for p in prompts.iter().skip(1) {
         assert!(p.starts_with(base_prefix));
     }
+    // Consecutive iterations before the checkpoint (prompts 1 -> 2 -> 3) keep a
+    // 100% byte-identical prefix even after `file_edit` supersedes `file_read`.
+    assert!(prompts[2].starts_with(&prompts[1]));
+    assert!(prompts[3].starts_with(&prompts[2]));
 
     let final_prompt = prompts.last().unwrap();
     // Every tool call ID is preserved intact.

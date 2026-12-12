@@ -4,10 +4,31 @@
 //! prompt caching while replacing stale or superseded tool outputs with
 //! compact deterministic stubs and bounding resumed session histories.
 
+use crate::config::SafetyConfig;
 use crate::persistence::compactions::CompactionRecord;
 use crate::types::{Message, MessageRole};
 use serde_json::Value;
 use std::collections::HashMap;
+
+/// Configuration controlling batched checkpoint pruning in `ToolLoopTranscript`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PruneConfig {
+    pub recent_tool_results_to_keep: usize,
+    pub stale_tool_result_max_chars: usize,
+    pub checkpoint_interval: usize,
+    pub checkpoint_max_unpruned_chars: usize,
+}
+
+impl From<&SafetyConfig> for PruneConfig {
+    fn from(config: &SafetyConfig) -> Self {
+        Self {
+            recent_tool_results_to_keep: config.recent_tool_results_to_keep,
+            stale_tool_result_max_chars: config.stale_tool_result_max_chars,
+            checkpoint_interval: config.prune_checkpoint_interval,
+            checkpoint_max_unpruned_chars: config.prune_checkpoint_max_unpruned_chars,
+        }
+    }
+}
 
 /// Outcome of a single tool invocation recorded in the model loop transcript.
 #[derive(Debug, Clone)]
@@ -41,6 +62,9 @@ pub(super) struct RenderedToolLoopPrompt {
     pub pruned_count: usize,
     pub superseded_count: usize,
     pub chars_saved: usize,
+    pub prune_watermark: usize,
+    pub checkpoint_advanced: bool,
+    pub checkpoint_epoch: usize,
 }
 
 /// Structured transcript for `run_model_loop`.
@@ -48,10 +72,18 @@ pub(super) struct RenderedToolLoopPrompt {
 /// `base_prompt` is immutable once the loop starts so the system prompt,
 /// tool definitions, recalled conversation prefix, and user input remain
 /// byte-stable across all iterations.
+///
+/// Pruning advances in batched checkpoints rather than sliding on every step:
+/// `prune_watermark` and `superseded_file_reads` stay frozen between
+/// checkpoints so consecutive rendered prompts share a 100% byte-identical
+/// prefix up to the previous step's end for provider-side KV prompt caching.
 #[derive(Debug, Clone)]
 pub(super) struct ToolLoopTranscript {
     base_prompt: String,
     segments: Vec<ToolLoopSegment>,
+    prune_watermark: usize,
+    superseded_file_reads: HashMap<usize, String>,
+    checkpoint_epoch: usize,
 }
 
 impl ToolLoopTranscript {
@@ -59,6 +91,9 @@ impl ToolLoopTranscript {
         Self {
             base_prompt,
             segments: Vec::new(),
+            prune_watermark: 0,
+            superseded_file_reads: HashMap::new(),
+            checkpoint_epoch: 0,
         }
     }
 
@@ -115,13 +150,11 @@ impl ToolLoopTranscript {
             }));
     }
 
-    /// Render the prompt for the next LLM call, stubbing superseded `file_read`
-    /// outputs and stale large tool results outside the recent window.
-    pub(super) fn render(
-        &self,
-        recent_tool_results_to_keep: usize,
-        stale_tool_result_max_chars: usize,
-    ) -> RenderedToolLoopPrompt {
+    /// Render the prompt for the next LLM call, advancing the pruning
+    /// checkpoint in batches so the prompt prefix stays 100% byte-identical
+    /// between checkpoints and stubbing stale/superseded outputs strictly
+    /// before `prune_watermark`.
+    pub(super) fn render(&mut self, config: PruneConfig) -> RenderedToolLoopPrompt {
         let mut success_indices = Vec::new();
         let mut latest_file_op: HashMap<&str, (usize, &str)> = HashMap::new();
 
@@ -138,13 +171,46 @@ impl ToolLoopTranscript {
             }
         }
 
-        let recent_start_idx = if recent_tool_results_to_keep == 0 {
-            usize::MAX
-        } else if success_indices.len() <= recent_tool_results_to_keep {
+        let candidate_watermark = if config.recent_tool_results_to_keep == 0 {
+            self.segments.len()
+        } else if success_indices.len() <= config.recent_tool_results_to_keep {
             0
         } else {
-            success_indices[success_indices.len() - recent_tool_results_to_keep]
+            success_indices[success_indices.len() - config.recent_tool_results_to_keep]
         };
+
+        let mut checkpoint_advanced = false;
+        if candidate_watermark > self.prune_watermark {
+            let pending_exchanges = success_indices
+                .iter()
+                .filter(|&&idx| idx >= self.prune_watermark && idx < candidate_watermark)
+                .count();
+
+            let interval = config.checkpoint_interval.max(1);
+            let interval_reached = pending_exchanges >= interval;
+            let char_threshold_reached = if config.checkpoint_max_unpruned_chars > 0 {
+                let pending_prunable_chars = self.estimate_pending_prunable_chars(
+                    candidate_watermark,
+                    config.stale_tool_result_max_chars,
+                    &latest_file_op,
+                );
+                pending_prunable_chars >= config.checkpoint_max_unpruned_chars
+            } else {
+                false
+            };
+
+            if interval_reached || char_threshold_reached {
+                self.prune_watermark = candidate_watermark;
+                self.checkpoint_epoch += 1;
+                checkpoint_advanced = true;
+                record_superseded_file_reads(
+                    &self.segments,
+                    self.prune_watermark,
+                    &latest_file_op,
+                    &mut self.superseded_file_reads,
+                );
+            }
+        }
 
         let mut prompt = self.base_prompt.clone();
         let mut pruned_count = 0usize;
@@ -168,9 +234,9 @@ impl ToolLoopTranscript {
                                 idx,
                                 ex,
                                 output,
-                                recent_start_idx,
-                                stale_tool_result_max_chars,
-                                &latest_file_op,
+                                self.prune_watermark,
+                                config.stale_tool_result_max_chars,
+                                &self.superseded_file_reads,
                                 &mut pruned_count,
                                 &mut superseded_count,
                                 &mut chars_saved,
@@ -191,6 +257,84 @@ impl ToolLoopTranscript {
             pruned_count,
             superseded_count,
             chars_saved,
+            prune_watermark: self.prune_watermark,
+            checkpoint_advanced,
+            checkpoint_epoch: self.checkpoint_epoch,
+        }
+    }
+
+    fn estimate_pending_prunable_chars(
+        &self,
+        candidate_watermark: usize,
+        stale_tool_result_max_chars: usize,
+        latest_file_op: &HashMap<&str, (usize, &str)>,
+    ) -> usize {
+        let mut total = 0usize;
+        for (idx, segment) in self.segments.iter().enumerate().take(candidate_watermark) {
+            let ToolLoopSegment::ToolExchange(ex) = segment else {
+                continue;
+            };
+            let ToolExchangeOutcome::Success { output, .. } = &ex.outcome else {
+                continue;
+            };
+
+            let original_chars = output.chars().count();
+            if idx < self.prune_watermark {
+                // Only count newly superseded small `file_read` outputs that
+                // were previously kept verbatim before the watermark.
+                if original_chars <= stale_tool_result_max_chars
+                    && !self.superseded_file_reads.contains_key(&idx)
+                    && ex.tool_name == "file_read"
+                    && let Some(norm_path) = ex.normalized_path.as_deref()
+                    && let Some(&(later_idx, _)) = latest_file_op.get(norm_path)
+                    && later_idx > idx
+                {
+                    total = total.saturating_add(original_chars);
+                }
+                continue;
+            }
+
+            let is_superseded = ex.tool_name == "file_read"
+                && ex.normalized_path.as_deref().is_some_and(|norm_path| {
+                    latest_file_op
+                        .get(norm_path)
+                        .is_some_and(|&(later_idx, _)| later_idx > idx)
+                });
+            if is_superseded || original_chars > stale_tool_result_max_chars {
+                total = total.saturating_add(original_chars);
+            }
+        }
+        total
+    }
+}
+
+/// Freeze superseded `file_read` decisions for segments strictly before
+/// `prune_watermark`. Existing entries are preserved so already-stubbed
+/// prefixes stay byte-stable across later checkpoints.
+fn record_superseded_file_reads(
+    segments: &[ToolLoopSegment],
+    prune_watermark: usize,
+    latest_file_op: &HashMap<&str, (usize, &str)>,
+    superseded_file_reads: &mut HashMap<usize, String>,
+) {
+    for (idx, segment) in segments.iter().enumerate().take(prune_watermark) {
+        if superseded_file_reads.contains_key(&idx) {
+            continue;
+        }
+        let ToolLoopSegment::ToolExchange(ex) = segment else {
+            continue;
+        };
+        if !matches!(ex.outcome, ToolExchangeOutcome::Success { .. }) || ex.tool_name != "file_read"
+        {
+            continue;
+        }
+        let Some(norm_path) = ex.normalized_path.as_deref() else {
+            continue;
+        };
+        if let Some(&(later_idx, later_tool)) = latest_file_op.get(norm_path)
+            && later_idx > idx
+        {
+            superseded_file_reads.insert(idx, later_tool.to_string());
         }
     }
 }
@@ -204,20 +348,26 @@ fn render_tool_output<'a>(
     idx: usize,
     ex: &ToolExchange,
     output: &'a str,
-    recent_start_idx: usize,
+    prune_watermark: usize,
     stale_tool_result_max_chars: usize,
-    latest_file_op: &HashMap<&str, (usize, &str)>,
+    superseded_file_reads: &HashMap<usize, String>,
     pruned_count: &mut usize,
     superseded_count: &mut usize,
     chars_saved: &mut usize,
 ) -> std::borrow::Cow<'a, str> {
+    if idx >= prune_watermark {
+        return std::borrow::Cow::Borrowed(output);
+    }
+
     let original_chars = output.chars().count();
     if ex.tool_name == "file_read"
-        && let Some(norm_path) = ex.normalized_path.as_deref()
-        && let Some(&(later_idx, later_tool)) = latest_file_op.get(norm_path)
-        && later_idx > idx
+        && let Some(later_tool) = superseded_file_reads.get(&idx)
     {
-        let display = ex.display_path.as_deref().unwrap_or(norm_path);
+        let display = ex
+            .display_path
+            .as_deref()
+            .or(ex.normalized_path.as_deref())
+            .unwrap_or("unknown");
         let stub = format!(
             "[pruned superseded tool result: file_read {} ({} chars); superseded by later {}]",
             display, original_chars, later_tool
@@ -228,7 +378,7 @@ fn render_tool_output<'a>(
         return std::borrow::Cow::Owned(stub);
     }
 
-    if idx < recent_start_idx && original_chars > stale_tool_result_max_chars {
+    if original_chars > stale_tool_result_max_chars {
         let stub = format!(
             "[pruned tool result: {} ({} chars); re-read if needed]",
             ex.tool_name, original_chars
@@ -536,7 +686,12 @@ mod tests {
             "\n\nBased on this result, please continue.".into(),
         );
 
-        let rendered = transcript.render(2, 600);
+        let rendered = transcript.render(PruneConfig {
+            recent_tool_results_to_keep: 2,
+            stale_tool_result_max_chars: 600,
+            checkpoint_interval: 1,
+            checkpoint_max_unpruned_chars: 0,
+        });
         assert!(rendered.prompt.starts_with(&base));
         assert_eq!(rendered.pruned_count, 1);
         assert_eq!(rendered.superseded_count, 0);
@@ -606,7 +761,12 @@ mod tests {
             "\n\nBased on this result, please continue.".into(),
         );
 
-        let rendered = transcript.render(6, 600);
+        let rendered = transcript.render(PruneConfig {
+            recent_tool_results_to_keep: 2,
+            stale_tool_result_max_chars: 600,
+            checkpoint_interval: 1,
+            checkpoint_max_unpruned_chars: 0,
+        });
         assert_eq!(rendered.superseded_count, 1);
         assert!(!rendered.prompt.contains(&v1));
         assert!(rendered.prompt.contains(
@@ -617,6 +777,241 @@ mod tests {
         assert!(rendered.prompt.contains(&other));
         assert!(rendered.prompt.contains("TOOL_CALL call-read-1:"));
         assert!(rendered.prompt.contains("TOOL_CALL call-edit-ok:"));
+    }
+
+    #[test]
+    fn consecutive_renders_between_checkpoints_share_byte_identical_prefix() {
+        let base = "System: You are helpful.\n\nuser: inspect\nassistant:".to_string();
+        let mut transcript = ToolLoopTranscript::new(base);
+        let config = PruneConfig {
+            recent_tool_results_to_keep: 2,
+            stale_tool_result_max_chars: 100,
+            checkpoint_interval: 3,
+            checkpoint_max_unpruned_chars: 0,
+        };
+
+        let mut prompts = Vec::new();
+        for step in 1..=8usize {
+            let payload = format!("PAYLOAD_{step}_").repeat(30);
+            transcript.push_tool_success(
+                format!("call-{step}"),
+                "bash",
+                &json!({"command": format!("cmd {step}")}),
+                payload,
+                "\n\nBased on this result, please continue.".into(),
+            );
+            let rendered = transcript.render(config);
+            prompts.push(rendered);
+        }
+
+        // Steps 1..4 (indices 0..4): no checkpoint yet; every consecutive prompt
+        // must start with the previous prompt's exact bytes.
+        for i in 0..4 {
+            assert!(
+                !prompts[i].checkpoint_advanced,
+                "step {} should not advance",
+                i + 1
+            );
+            assert_eq!(prompts[i].prune_watermark, 0);
+            assert_eq!(prompts[i].pruned_count, 0);
+            if i > 0 {
+                assert!(
+                    prompts[i].prompt.starts_with(&prompts[i - 1].prompt),
+                    "step {} broke prefix stability relative to step {}",
+                    i + 1,
+                    i
+                );
+            }
+        }
+
+        // Step 5 (index 4): 3 pending exchanges past the recent window of 2 -> checkpoint 1!
+        assert!(prompts[4].checkpoint_advanced);
+        assert_eq!(prompts[4].checkpoint_epoch, 1);
+        assert_eq!(prompts[4].prune_watermark, 3);
+        assert_eq!(prompts[4].pruned_count, 3);
+        assert!(!prompts[4].prompt.contains("PAYLOAD_1_"));
+        assert!(!prompts[4].prompt.contains("PAYLOAD_2_"));
+        assert!(!prompts[4].prompt.contains("PAYLOAD_3_"));
+        assert!(prompts[4].prompt.contains("PAYLOAD_4_"));
+        assert!(prompts[4].prompt.contains("PAYLOAD_5_"));
+
+        // Steps 6..7 (indices 5..7): frozen at watermark 3; 100% byte-identical prefix!
+        for i in 5..7 {
+            assert!(
+                !prompts[i].checkpoint_advanced,
+                "step {} should not advance",
+                i + 1
+            );
+            assert_eq!(prompts[i].prune_watermark, 3);
+            assert_eq!(prompts[i].checkpoint_epoch, 1);
+            assert_eq!(prompts[i].pruned_count, 3);
+            assert!(
+                prompts[i].prompt.starts_with(&prompts[i - 1].prompt),
+                "step {} broke prefix stability relative to step {}",
+                i + 1,
+                i
+            );
+        }
+
+        // Step 8 (index 7): 3 new pending exchanges -> checkpoint 2 advances watermark to 6!
+        assert!(prompts[7].checkpoint_advanced);
+        assert_eq!(prompts[7].checkpoint_epoch, 2);
+        assert_eq!(prompts[7].prune_watermark, 6);
+        assert_eq!(prompts[7].pruned_count, 6);
+        for old_step in 1..=6 {
+            assert!(!prompts[7].prompt.contains(&format!("PAYLOAD_{old_step}_")));
+        }
+        assert!(prompts[7].prompt.contains("PAYLOAD_7_"));
+        assert!(prompts[7].prompt.contains("PAYLOAD_8_"));
+    }
+
+    #[test]
+    fn superseded_file_read_only_stubs_at_checkpoint_boundaries() {
+        let mut transcript = ToolLoopTranscript::new("base".into());
+        let config = PruneConfig {
+            recent_tool_results_to_keep: 2,
+            stale_tool_result_max_chars: 600,
+            checkpoint_interval: 3,
+            checkpoint_max_unpruned_chars: 0,
+        };
+
+        let v1 = "fn main() { println!(\"v1\"); }".to_string();
+        let v2 = "fn main() { println!(\"v2\"); }".to_string();
+
+        // Step 1: initial read of src/lib.rs
+        transcript.push_tool_success(
+            "call-1",
+            "file_read",
+            &json!({"path": "src/lib.rs"}),
+            v1.clone(),
+            "\n\ncontinue".into(),
+        );
+        let r1 = transcript.render(config);
+        assert!(r1.prompt.contains(&v1));
+
+        // Step 2: unrelated tool call
+        transcript.push_tool_success(
+            "call-2",
+            "bash",
+            &json!({"command": "echo ok"}),
+            "ok".into(),
+            "\n\ncontinue".into(),
+        );
+        let r2 = transcript.render(config);
+        assert!(r2.prompt.starts_with(&r1.prompt));
+
+        // Step 3: file_edit supersedes call-1, but checkpoint has not fired yet (pending = 1 < 3).
+        // Mid-prompt bytes must NOT churn.
+        transcript.push_tool_success(
+            "call-3",
+            "file_edit",
+            &json!({"path": "./src/lib.rs"}),
+            "edited".into(),
+            "\n\ncontinue".into(),
+        );
+        let r3 = transcript.render(config);
+        assert!(!r3.checkpoint_advanced);
+        assert_eq!(r3.superseded_count, 0);
+        assert!(r3.prompt.starts_with(&r2.prompt));
+        assert!(r3.prompt.contains(&v1));
+
+        // Step 4: second read (pending = 2 < 3) — still byte-identical prefix.
+        transcript.push_tool_success(
+            "call-4",
+            "file_read",
+            &json!({"path": "src/lib.rs"}),
+            v2.clone(),
+            "\n\ncontinue".into(),
+        );
+        let r4 = transcript.render(config);
+        assert!(!r4.checkpoint_advanced);
+        assert_eq!(r4.superseded_count, 0);
+        assert!(r4.prompt.starts_with(&r3.prompt));
+
+        // Step 5: pending = 3 == interval -> checkpoint advances watermark to 3.
+        // call-1 (idx 0 < 3) is now stubbed as superseded; call-4 (idx 3 >= 3) stays verbatim.
+        transcript.push_tool_success(
+            "call-5",
+            "bash",
+            &json!({"command": "cargo check"}),
+            "ok".into(),
+            "\n\ncontinue".into(),
+        );
+        let r5 = transcript.render(config);
+        assert!(r5.checkpoint_advanced);
+        assert_eq!(r5.prune_watermark, 3);
+        assert_eq!(r5.superseded_count, 1);
+        assert!(!r5.prompt.contains(&v1));
+        assert!(r5.prompt.contains(
+            "[pruned superseded tool result: file_read src/lib.rs (29 chars); superseded by later file_read]"
+        ));
+        assert!(r5.prompt.contains(&v2));
+
+        // Step 6: later file_write on src/lib.rs between checkpoints must NOT mutate
+        // call-1's already-frozen stub OR prematurely stub call-4.
+        transcript.push_tool_success(
+            "call-6",
+            "file_write",
+            &json!({"path": "src/lib.rs"}),
+            "written".into(),
+            "\n\ncontinue".into(),
+        );
+        let r6 = transcript.render(config);
+        assert!(!r6.checkpoint_advanced);
+        assert!(r6.prompt.starts_with(&r5.prompt));
+        assert!(r6.prompt.contains(&v2));
+    }
+
+    #[test]
+    fn unpruned_char_delta_threshold_triggers_early_checkpoint() {
+        let mut transcript = ToolLoopTranscript::new("base".into());
+        let config = PruneConfig {
+            recent_tool_results_to_keep: 1,
+            stale_tool_result_max_chars: 100,
+            checkpoint_interval: 10,
+            checkpoint_max_unpruned_chars: 2_000,
+        };
+
+        let huge = "X".repeat(2_500);
+        transcript.push_tool_success(
+            "call-1",
+            "bash",
+            &json!({"command": "cat big.log"}),
+            huge.clone(),
+            "\n\ncontinue".into(),
+        );
+        let r1 = transcript.render(config);
+        assert!(!r1.checkpoint_advanced);
+        assert!(r1.prompt.contains(&huge));
+
+        // Second call moves call-1 into the pending zone with 2_500 unpruned chars >= 2_000,
+        // triggering an early checkpoint despite checkpoint_interval == 10.
+        transcript.push_tool_success(
+            "call-2",
+            "echo",
+            &json!({"message": "small"}),
+            "small".into(),
+            "\n\ncontinue".into(),
+        );
+        let r2 = transcript.render(config);
+        assert!(r2.checkpoint_advanced);
+        assert_eq!(r2.prune_watermark, 1);
+        assert_eq!(r2.pruned_count, 1);
+        assert!(!r2.prompt.contains(&huge));
+        assert!(r2.prompt.contains("small"));
+
+        // Third small call has 0 pending prunable chars -> stays between checkpoints with
+        // a 100% byte-identical prefix.
+        transcript.push_tool_success(
+            "call-3",
+            "echo",
+            &json!({"message": "small-2"}),
+            "small-2".into(),
+            "\n\ncontinue".into(),
+        );
+        let r3 = transcript.render(config);
+        assert!(!r3.checkpoint_advanced);
+        assert!(r3.prompt.starts_with(&r2.prompt));
     }
 
     #[test]

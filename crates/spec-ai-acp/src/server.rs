@@ -624,9 +624,15 @@ impl ServerState {
             None => None,
         };
         let prior_job_cwd = prev_entry.as_ref().map(|prev| prev.cwd.clone());
+        let prior_job_services = prev_engine_guard
+            .as_ref()
+            .and_then(|eng| eng.job_services());
         let prior_stored_cwd = existing_record.cwd.clone();
 
         let restore_prior_cwd = |proj: &SharedProject| {
+            if let Some(services) = &prior_job_services {
+                let _ = proj.jobs.bind(services.clone());
+            }
             proj.jobs
                 .set_session_working_dir(session_id, prior_job_cwd.clone());
             let _ = proj
@@ -1602,10 +1608,11 @@ async fn request_acp_permission(
         tool_name,
         description,
         arguments,
+        cacheable,
         response,
     } = approval_req;
 
-    if let Some(&remembered) = entry.remembered_permissions.lock().get(&tool_name) {
+    if cacheable && let Some(&remembered) = entry.remembered_permissions.lock().get(&tool_name) {
         let _ = response.send(remembered);
         return true;
     }
@@ -1645,28 +1652,30 @@ async fn request_acp_permission(
             .raw_input(raw_input),
     );
 
-    let options = vec![
-        v1::PermissionOption::new(
-            PERMISSION_ALLOW_ONCE,
-            "Allow once",
-            v1::PermissionOptionKind::AllowOnce,
-        ),
-        v1::PermissionOption::new(
+    let mut options = vec![v1::PermissionOption::new(
+        PERMISSION_ALLOW_ONCE,
+        "Allow once",
+        v1::PermissionOptionKind::AllowOnce,
+    )];
+    if cacheable {
+        options.push(v1::PermissionOption::new(
             PERMISSION_ALLOW_ALWAYS,
             "Always allow in this session",
             v1::PermissionOptionKind::AllowAlways,
-        ),
-        v1::PermissionOption::new(
-            PERMISSION_REJECT_ONCE,
-            "Reject once",
-            v1::PermissionOptionKind::RejectOnce,
-        ),
-        v1::PermissionOption::new(
+        ));
+    }
+    options.push(v1::PermissionOption::new(
+        PERMISSION_REJECT_ONCE,
+        "Reject once",
+        v1::PermissionOptionKind::RejectOnce,
+    ));
+    if cacheable {
+        options.push(v1::PermissionOption::new(
             PERMISSION_REJECT_ALWAYS,
             "Always reject in this session",
             v1::PermissionOptionKind::RejectAlways,
-        ),
-    ];
+        ));
+    }
 
     let sent_request = cx.send_request(v1::RequestPermissionRequest::new(
         session_id_wire.clone(),
@@ -1700,11 +1709,15 @@ async fn request_acp_permission(
                 match matched_kind {
                     Some(v1::PermissionOptionKind::AllowOnce) => true,
                     Some(v1::PermissionOptionKind::AllowAlways) => {
-                        entry.remembered_permissions.lock().insert(tool_name, true);
+                        if cacheable {
+                            entry.remembered_permissions.lock().insert(tool_name, true);
+                        }
                         true
                     },
                     Some(v1::PermissionOptionKind::RejectAlways) => {
-                        entry.remembered_permissions.lock().insert(tool_name, false);
+                        if cacheable {
+                            entry.remembered_permissions.lock().insert(tool_name, false);
+                        }
                         false
                     },
                     Some(v1::PermissionOptionKind::RejectOnce) | None => false,

@@ -262,6 +262,9 @@ pub struct JobSubmission {
     /// Whether the session's overall outcome depends on this job.
     #[serde(default = "default_true")]
     pub required: bool,
+    /// Effective working root captured when the job was admitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_root: Option<std::path::PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -279,6 +282,7 @@ impl JobSubmission {
             depends_on: Vec::new(),
             limits: JobLimits::default(),
             required: true,
+            working_root: None,
         }
     }
 
@@ -562,6 +566,9 @@ pub struct JobRecord {
     /// Stable invocation identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocation_key: Option<String>,
+    /// Effective working root captured at job admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_root: Option<std::path::PathBuf>,
     /// Digest of the submission.
     pub payload_digest: String,
 }

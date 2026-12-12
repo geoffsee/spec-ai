@@ -364,6 +364,7 @@ impl JobRuntime {
                             run_id, services.agent_name, name
                         ),
                         arguments: args.clone(),
+                        cacheable: !human_only,
                         response,
                     })
                     .is_ok();
@@ -459,6 +460,9 @@ impl JobRuntime {
             run_id: context.run_id.clone(),
             parent_job: None,
         };
+        if sub.working_root.is_none() {
+            sub.working_root = Some(self.working_root_for(&services.session_id));
+        }
         let tool = match sub.payload {
             JobPayload::Agent(_) => "spawn_agent",
             JobPayload::Process(_) => "start_process",
@@ -584,6 +588,9 @@ impl JobRuntime {
             run_id: context.run_id.clone(),
             parent_job: None,
         };
+        if sub.working_root.is_none() {
+            sub.working_root = Some(self.working_root_for(&services.session_id));
+        }
         sub.invocation_key = Some(
             context
                 .invocation_key
@@ -706,6 +713,9 @@ impl JobRuntime {
                 run_id: context.run_id.clone(),
                 parent_job: None,
             };
+            if node.submission.working_root.is_none() {
+                node.submission.working_root = Some(self.working_root_for(&services.session_id));
+            }
             let existing = self
                 .backend
                 .list(&services.session_id)
@@ -785,7 +795,10 @@ impl JobRuntime {
             "artifact application denied"
         );
         let paths = self.backend.paths(&services.session_id, id)?;
-        let target_root = self.working_root_for(&services.session_id);
+        let target_root = record
+            .working_root
+            .clone()
+            .unwrap_or_else(|| self.working_root_for(&services.session_id));
         let outcome = workspace::apply_artifact(&paths.workspace, entry, &target_root, force)?;
         Ok(json!({"path":outcome.path,"action":outcome.action,"bytes":outcome.bytes}))
     }
@@ -1030,12 +1043,15 @@ impl LaunchPreparer for DeferredPorts {
             let authority = runtime.authorities.lock().unwrap().get(&record.owner.session_id).and_then(Weak::upgrade).context("job authority has ended")?;
             let tool = match payload { JobPayload::Process(_) => "start_process", JobPayload::Agent(_) => "spawn_agent" };
             authority.check_plan_mode(tool, &Value::Null).map_err(|reason| anyhow!(reason))?;
+            let job_root = record
+                .working_root
+                .clone()
+                .unwrap_or_else(|| runtime.working_root_for(&record.owner.session_id));
             match payload {
-                JobPayload::Process(task) => ProcessPreparer { working_root: runtime.working_root_for(&record.owner.session_id) }.plan(task).map_err(|e| anyhow!(e)),
+                JobPayload::Process(task) => ProcessPreparer { working_root: job_root }.plan(task).map_err(|e| anyhow!(e)),
                 JobPayload::Agent(task) => {
                     let grant = runtime.grant(record)?;
-                    let session_root = runtime.working_root_for(&record.owner.session_id);
-                    let manifest = workspace::stage_inputs(&session_root, &task.inputs, &paths.workspace, WorkspaceLimits::default(), grant.sensitive_approved)?;
+                    let manifest = workspace::stage_inputs(&job_root, &task.inputs, &paths.workspace, WorkspaceLimits::default(), grant.sensitive_approved)?;
                     let file = spec_ai_supervisor::output::create_private_file(&paths.dir.join("inputs.json"))?;
                     serde_json::to_writer(file, &manifest)?;
                     *grant.staged.lock().unwrap() = manifest;

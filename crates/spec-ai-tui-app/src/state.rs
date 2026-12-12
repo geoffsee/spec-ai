@@ -523,6 +523,7 @@ mod tests {
                 tool_name: "shell".into(),
                 description: "Run a command".into(),
                 arguments: serde_json::json!({"command":"printf PROJECT_CHECK_OK"}),
+                cacheable: true,
                 response,
             },
         });

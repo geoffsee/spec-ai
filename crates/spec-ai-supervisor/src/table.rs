@@ -325,6 +325,7 @@ impl JobTable {
             result: None,
             cleanup_complete: false,
             invocation_key: sub.invocation_key.clone(),
+            working_root: sub.working_root.clone(),
             payload_digest: digest.clone(),
         };
         let event = JobEvent {

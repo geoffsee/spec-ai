@@ -291,6 +291,7 @@ impl AgentCore {
                     tool_name: tool_name.into(),
                     description: tool_description,
                     arguments: args.clone(),
+                    cacheable: true,
                     response,
                 })
                 .is_err()

@@ -154,6 +154,8 @@ pub struct ToolApprovalRequest {
     pub tool_name: String,
     pub description: String,
     pub arguments: Value,
+    /// Whether frontends may reuse or store a session-scoped "allow always" decision.
+    pub cacheable: bool,
     pub response: tokio::sync::oneshot::Sender<bool>,
 }
 

@@ -119,7 +119,9 @@ pub async fn delegate_with(
         let (response, decision) = tokio::sync::oneshot::channel();
         sender.send(crate::agent::output::ToolApprovalRequest {
             tool_name: "a2a_delegate".into(), description: format!("Send task text to remote {name}"),
-            arguments: serde_json::json!({"remote":name,"task":text,"reservedTokens":allowance}), response,
+            arguments: serde_json::json!({"remote":name,"task":text,"reservedTokens":allowance}),
+            cacheable: true,
+            response,
         }).map_err(|_| anyhow::anyhow!("approval channel closed"))?;
         if !decision.await.unwrap_or(false) {
             bail!("A2A delegation was not approved");

@@ -28,6 +28,7 @@ axum-extra = ["api"]
 anon-telemetry = { workspace = true }
 spec-ai-core = { workspace = true, features = ["telemetry-zmq"] }
 spec-ai-a2a.workspace = true
+spec-ai-acp.workspace = true
 axum.workspace = true
 async-trait.workspace = true
 spec-ai-config = { workspace = true }

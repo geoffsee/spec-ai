@@ -21,6 +21,7 @@ pub enum UsagePurpose {
     Delegated,
     Review,
     A2a,
+    Acp,
 }
 
 impl UsagePurpose {
@@ -37,6 +38,7 @@ impl UsagePurpose {
             UsagePurpose::Delegated => "delegated",
             UsagePurpose::Review => "review",
             UsagePurpose::A2a => "a2a",
+            UsagePurpose::Acp => "acp",
         }
     }
 }

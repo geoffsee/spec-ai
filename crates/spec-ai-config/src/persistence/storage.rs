@@ -115,6 +115,9 @@ pub struct SessionLookup {
     pub agent: Option<String>,
     pub cwd: Option<PathBuf>,
     pub updated_at_ms: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cached_tokens: i64,
 }
 
 /// Short-lived, lock-serialized access to the global session catalog.
@@ -211,7 +214,7 @@ impl Catalog {
     }
 
     /// Replace the catalog's session rows for a project with the authoritative
-    /// records from its database.
+    /// records from its database, preserving accumulated token usage counters.
     pub fn sync_project_sessions(
         &self,
         entry: &ProjectEntry,
@@ -219,12 +222,37 @@ impl Catalog {
     ) -> Result<()> {
         self.with_connection(|tx| {
             upsert_project_tx(tx, entry)?;
+            let mut preserved_usage: std::collections::HashMap<String, (i64, i64, i64)> =
+                std::collections::HashMap::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT session_id, COALESCE(input_tokens, 0), COALESCE(output_tokens, 0), COALESCE(cached_tokens, 0)
+                     FROM catalog_sessions WHERE project_id = ?",
+                )?;
+                let mut rows = stmt.query([&entry.project_id])?;
+                while let Some(row) = rows.next()? {
+                    preserved_usage.insert(
+                        row.get::<_, String>(0)?,
+                        (row.get(1)?, row.get(2)?, row.get(3)?),
+                    );
+                }
+            }
             tx.execute(
                 "DELETE FROM catalog_sessions WHERE project_id = ?",
                 [&entry.project_id],
             )?;
             for s in sessions {
                 upsert_session_tx(tx, &entry.project_id, s)?;
+                if let Some(&(input, output, cached)) = preserved_usage.get(&s.session_id)
+                    && (input != 0 || output != 0 || cached != 0)
+                {
+                    tx.execute(
+                        "UPDATE catalog_sessions
+                         SET input_tokens = ?, output_tokens = ?, cached_tokens = ?
+                         WHERE project_id = ? AND session_id = ?",
+                        duckdb::params![input, output, cached, &entry.project_id, &s.session_id],
+                    )?;
+                }
             }
             Ok(())
         })
@@ -232,6 +260,60 @@ impl Catalog {
 
     pub fn upsert_session(&self, project_id: &str, session: &SessionRecord) -> Result<()> {
         self.with_connection(|tx| upsert_session_tx(tx, project_id, session))
+    }
+
+    /// Atomically increment cumulative token usage totals for a session across the catalog.
+    pub fn record_session_token_usage(
+        &self,
+        session_id: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        cached_tokens: u64,
+    ) -> Result<()> {
+        self.with_connection(|tx| {
+            tx.execute(
+                "UPDATE catalog_sessions
+                 SET input_tokens = COALESCE(input_tokens, 0) + ?,
+                     output_tokens = COALESCE(output_tokens, 0) + ?,
+                     cached_tokens = COALESCE(cached_tokens, 0) + ?
+                 WHERE session_id = ?",
+                duckdb::params![
+                    input_tokens as i64,
+                    output_tokens as i64,
+                    cached_tokens as i64,
+                    session_id,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Atomically increment cumulative token usage totals for a project-scoped session.
+    pub fn record_project_session_token_usage(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        cached_tokens: u64,
+    ) -> Result<()> {
+        self.with_connection(|tx| {
+            tx.execute(
+                "UPDATE catalog_sessions
+                 SET input_tokens = COALESCE(input_tokens, 0) + ?,
+                     output_tokens = COALESCE(output_tokens, 0) + ?,
+                     cached_tokens = COALESCE(cached_tokens, 0) + ?
+                 WHERE project_id = ? AND session_id = ?",
+                duckdb::params![
+                    input_tokens as i64,
+                    output_tokens as i64,
+                    cached_tokens as i64,
+                    project_id,
+                    session_id,
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     /// Every catalog row with this session ID (normally zero or one).
@@ -267,7 +349,8 @@ impl Catalog {
 }
 
 const SELECT_LOOKUP: &str =
-    "SELECT s.session_id, p.project_id, p.root, p.db_path, s.title, s.agent, s.updated_at_ms, s.cwd
+    "SELECT s.session_id, p.project_id, p.root, p.db_path, s.title, s.agent, s.updated_at_ms, s.cwd,
+            COALESCE(s.input_tokens, 0), COALESCE(s.output_tokens, 0), COALESCE(s.cached_tokens, 0)
      FROM catalog_sessions s JOIN catalog_projects p ON p.project_id = s.project_id";
 
 fn read_project(row: &duckdb::Row<'_>) -> duckdb::Result<ProjectEntry> {
@@ -290,6 +373,9 @@ fn read_lookup(row: &duckdb::Row<'_>) -> duckdb::Result<SessionLookup> {
         agent: row.get(5)?,
         updated_at_ms: row.get(6)?,
         cwd: row.get::<_, Option<String>>(7)?.map(PathBuf::from),
+        input_tokens: row.get(8)?,
+        output_tokens: row.get(9)?,
+        cached_tokens: row.get(10)?,
     })
 }
 
@@ -362,9 +448,15 @@ fn ensure_catalog_schema(conn: &Connection, path: &Path) -> Result<()> {
              created_at_ms BIGINT,
              updated_at_ms BIGINT,
              cwd TEXT,
+             input_tokens BIGINT DEFAULT 0,
+             output_tokens BIGINT DEFAULT 0,
+             cached_tokens BIGINT DEFAULT 0,
              PRIMARY KEY (project_id, session_id)
          );
-         ALTER TABLE catalog_sessions ADD COLUMN IF NOT EXISTS cwd TEXT;",
+         ALTER TABLE catalog_sessions ADD COLUMN IF NOT EXISTS cwd TEXT;
+         ALTER TABLE catalog_sessions ADD COLUMN IF NOT EXISTS input_tokens BIGINT DEFAULT 0;
+         ALTER TABLE catalog_sessions ADD COLUMN IF NOT EXISTS output_tokens BIGINT DEFAULT 0;
+         ALTER TABLE catalog_sessions ADD COLUMN IF NOT EXISTS cached_tokens BIGINT DEFAULT 0;",
     )
     .context("initializing session catalog schema")
 }
@@ -408,6 +500,23 @@ impl ProjectStore {
     pub fn publish_session(&self, session: &SessionRecord) -> Result<()> {
         self.catalog()
             .upsert_session(&self.entry.project_id, session)
+    }
+
+    /// Atomically increment cumulative token usage totals for a session in this project's catalog entry.
+    pub fn record_session_token_usage(
+        &self,
+        session_id: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        cached_tokens: u64,
+    ) -> Result<()> {
+        self.catalog().record_project_session_token_usage(
+            &self.entry.project_id,
+            session_id,
+            input_tokens,
+            output_tokens,
+            cached_tokens,
+        )
     }
 
     /// Rebuild this project's catalog rows from the project database.

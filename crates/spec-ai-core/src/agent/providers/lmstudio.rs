@@ -204,11 +204,10 @@ impl ModelProvider for LMStudioProvider {
             })
             .filter(|calls| !calls.is_empty());
 
-        let usage = response.usage.map(|u| TokenUsage {
-            prompt_tokens: u.prompt_tokens,
-            completion_tokens: u.completion_tokens,
-            total_tokens: u.total_tokens,
-        });
+        let usage = response
+            .usage
+            .as_ref()
+            .map(super::openai_compat::token_usage_from_openai);
 
         Ok(ModelResponse {
             content,
@@ -280,11 +279,9 @@ impl ModelProvider for LMStudioProvider {
                 match result {
                     Ok(response) => {
                         if let Some(usage) = response.usage {
-                            yield Ok(ModelStreamItem::Usage(TokenUsage {
-                                prompt_tokens: usage.prompt_tokens,
-                                completion_tokens: usage.completion_tokens,
-                                total_tokens: usage.total_tokens,
-                            }));
+                            yield Ok(ModelStreamItem::Usage(
+                                super::openai_compat::token_usage_from_openai(&usage),
+                            ));
                         }
 
                         if let Some(choice) = response.choices.first() {

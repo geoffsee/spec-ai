@@ -97,6 +97,7 @@ impl ModelProvider for MockProvider {
                 prompt_tokens,
                 completion_tokens,
                 total_tokens: prompt_tokens + completion_tokens,
+                cached_tokens: 0,
             }),
             finish_reason: Some("stop".to_string()),
             tool_calls: None,
@@ -127,6 +128,7 @@ impl ModelProvider for MockProvider {
                 prompt_tokens,
                 completion_tokens,
                 total_tokens: prompt_tokens + completion_tokens,
+                cached_tokens: 0,
             }));
 
             // Yield finish reason

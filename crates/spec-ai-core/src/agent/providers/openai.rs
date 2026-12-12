@@ -3,7 +3,9 @@
 //! Integration with OpenAI's API using the async-openai crate.
 //! Supports native function calling via the tools parameter.
 
-use super::openai_compat::{CompatChatCompletionResponse, CompatChatCompletionResponseStream};
+use super::openai_compat::{
+    CompatChatCompletionResponse, CompatChatCompletionResponseStream, token_usage_from_openai,
+};
 use crate::agent::model::{
     GenerationConfig, ImageAttachment, ModelProvider, ModelResponse, ModelStreamItem, ProviderKind,
     ProviderMetadata, TokenUsage, ToolCall, parse_thinking_tokens,
@@ -351,11 +353,7 @@ impl ModelProvider for OpenAIProvider {
             let chunk = chunk.map_err(normalize_api_error)?;
             model = chunk.model;
             if let Some(u) = chunk.usage {
-                usage = Some(TokenUsage {
-                    prompt_tokens: u.prompt_tokens,
-                    completion_tokens: u.completion_tokens,
-                    total_tokens: u.total_tokens,
-                });
+                usage = Some(token_usage_from_openai(&u));
             }
             for choice in chunk.choices {
                 if choice.index != 0 {
@@ -497,11 +495,7 @@ impl ModelProvider for OpenAIProvider {
             })
             .filter(|calls| !calls.is_empty());
 
-        let usage = response.usage.map(|u| TokenUsage {
-            prompt_tokens: u.prompt_tokens,
-            completion_tokens: u.completion_tokens,
-            total_tokens: u.total_tokens,
-        });
+        let usage = response.usage.as_ref().map(token_usage_from_openai);
 
         Ok(ModelResponse {
             content,
@@ -578,11 +572,7 @@ impl ModelProvider for OpenAIProvider {
                     Ok(response) => {
                         // Check for usage info (usually in the last chunk)
                         if let Some(usage) = response.usage {
-                            yield Ok(ModelStreamItem::Usage(TokenUsage {
-                                prompt_tokens: usage.prompt_tokens,
-                                completion_tokens: usage.completion_tokens,
-                                total_tokens: usage.total_tokens,
-                            }));
+                            yield Ok(ModelStreamItem::Usage(token_usage_from_openai(&usage)));
                         }
 
                         if let Some(choice) = response.choices.first() {
@@ -705,11 +695,7 @@ impl ModelProvider for OpenAIProvider {
             })
             .filter(|calls| !calls.is_empty());
 
-        let usage = response.usage.map(|u| TokenUsage {
-            prompt_tokens: u.prompt_tokens,
-            completion_tokens: u.completion_tokens,
-            total_tokens: u.total_tokens,
-        });
+        let usage = response.usage.as_ref().map(token_usage_from_openai);
 
         Ok(ModelResponse {
             content,
@@ -794,11 +780,7 @@ impl ModelProvider for OpenAIProvider {
                     Ok(response) => {
                         // Check for usage info
                         if let Some(usage) = response.usage {
-                            yield Ok(ModelStreamItem::Usage(TokenUsage {
-                                prompt_tokens: usage.prompt_tokens,
-                                completion_tokens: usage.completion_tokens,
-                                total_tokens: usage.total_tokens,
-                            }));
+                            yield Ok(ModelStreamItem::Usage(token_usage_from_openai(&usage)));
                         }
 
                         if let Some(choice) = response.choices.first() {
@@ -1281,5 +1263,66 @@ mod tests {
         let chunk: CompatChatCompletionStreamResponse = serde_json::from_value(payload).unwrap();
         assert_eq!(chunk.model, "llama-3.3-70b-versatile");
         assert_eq!(chunk.choices[0].delta.content.as_deref(), Some("chunk"));
+    }
+
+    #[test]
+    fn compat_chat_response_deserializes_cached_prompt_tokens() {
+        let payload = serde_json::json!({
+            "id": "chatcmpl-cached-1",
+            "object": "chat.completion",
+            "created": 1733800000,
+            "model": "gpt-5-mini",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "cached hello"
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 45,
+                "total_tokens": 1245,
+                "prompt_tokens_details": {
+                    "cached_tokens": 1024
+                }
+            }
+        });
+        let resp: CompatChatCompletionResponse = serde_json::from_value(payload).unwrap();
+        let usage = token_usage_from_openai(resp.usage.as_ref().unwrap());
+        assert_eq!(usage.prompt_tokens, 1200);
+        assert_eq!(usage.completion_tokens, 45);
+        assert_eq!(usage.total_tokens, 1245);
+        assert_eq!(usage.cached_tokens, 1024);
+    }
+
+    #[test]
+    fn compat_chat_response_defaults_cached_tokens_when_details_absent() {
+        let payload = serde_json::json!({
+            "id": "chatcmpl-nocache-1",
+            "object": "chat.completion",
+            "created": 1733800000,
+            "model": "gpt-5-mini",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "uncached hello"
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 50,
+                "completion_tokens": 10,
+                "total_tokens": 60
+            }
+        });
+        let resp: CompatChatCompletionResponse = serde_json::from_value(payload).unwrap();
+        let usage = token_usage_from_openai(resp.usage.as_ref().unwrap());
+        assert_eq!(usage.prompt_tokens, 50);
+        assert_eq!(usage.completion_tokens, 10);
+        assert_eq!(usage.total_tokens, 60);
+        assert_eq!(usage.cached_tokens, 0);
     }
 }

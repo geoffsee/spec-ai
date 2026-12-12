@@ -81,8 +81,12 @@ struct AnthropicResponse {
 /// Token usage in Anthropic response
 #[derive(Debug, Clone, Deserialize)]
 struct Usage {
+    #[serde(default)]
     input_tokens: u32,
+    #[serde(default)]
     output_tokens: u32,
+    #[serde(default)]
+    cache_read_input_tokens: Option<u32>,
 }
 
 /// Streaming event from Anthropic
@@ -326,6 +330,7 @@ impl ModelProvider for AnthropicProvider {
             prompt_tokens: api_response.usage.input_tokens,
             completion_tokens: api_response.usage.output_tokens,
             total_tokens: api_response.usage.input_tokens + api_response.usage.output_tokens,
+            cached_tokens: api_response.usage.cache_read_input_tokens.unwrap_or(0),
         };
 
         Ok(ModelResponse {
@@ -457,6 +462,9 @@ impl ModelProvider for AnthropicProvider {
                                             prompt_tokens: usage.input_tokens,
                                             completion_tokens: usage.output_tokens,
                                             total_tokens: usage.input_tokens + usage.output_tokens,
+                                            cached_tokens: usage
+                                                .cache_read_input_tokens
+                                                .unwrap_or(0),
                                         }));
                                     }
                                     StreamEvent::MessageStop => {
@@ -603,5 +611,25 @@ mod tests {
         let request = provider.build_request("Hello", &config, true);
 
         assert_eq!(request.stream, Some(true));
+    }
+
+    #[test]
+    fn test_anthropic_usage_deserializes_cache_read_input_tokens() {
+        let payload = serde_json::json!({
+            "input_tokens": 500,
+            "output_tokens": 120,
+            "cache_read_input_tokens": 400
+        });
+        let usage: Usage = serde_json::from_value(payload).unwrap();
+        assert_eq!(usage.input_tokens, 500);
+        assert_eq!(usage.output_tokens, 120);
+        assert_eq!(usage.cache_read_input_tokens, Some(400));
+
+        let payload_without_cache = serde_json::json!({
+            "input_tokens": 50,
+            "output_tokens": 20
+        });
+        let usage_without_cache: Usage = serde_json::from_value(payload_without_cache).unwrap();
+        assert_eq!(usage_without_cache.cache_read_input_tokens, None);
     }
 }

@@ -3334,6 +3334,7 @@ mod tests {
             prompt_tokens: 4,
             completion_tokens: 6,
             total_tokens: 10,
+            cached_tokens: 0,
         };
         let output = AgentOutput {
             response: String::new(),
@@ -3360,6 +3361,7 @@ mod tests {
             prompt_tokens: 10,
             completion_tokens: 20,
             total_tokens: 30,
+            cached_tokens: 0,
         };
         let output = AgentOutput {
             response: String::new(),

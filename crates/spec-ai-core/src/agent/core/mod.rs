@@ -627,6 +627,7 @@ impl AgentCore {
                         provider.kind().as_str(),
                         u.prompt_tokens as u64,
                         u.completion_tokens as u64,
+                        u.cached_tokens as u64,
                     );
                 }
                 (Some(response.content.trim().to_string()), response.usage)

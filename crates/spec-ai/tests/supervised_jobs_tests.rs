@@ -55,6 +55,7 @@ impl ModelProvider for ScriptedProvider {
                 prompt_tokens: 10,
                 completion_tokens: 5,
                 total_tokens: 15,
+                cached_tokens: 0,
             }),
             finish_reason: Some(if n == 0 { "tool_calls" } else { "stop" }.into()),
             tool_calls,

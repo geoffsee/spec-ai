@@ -21,6 +21,12 @@ use std::time::Instant;
 /// Snapshot format version written by [`CortexObserver::save`].
 pub const OBSERVER_SNAPSHOT_VERSION: u32 = 2;
 
+/// Zstandard frame magic bytes (little-endian `0xFD2FB528`).
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+/// Zstandard compression level used for observer snapshots.
+const SNAPSHOT_ZSTD_LEVEL: i32 = 3;
+
 /// Columns in the observer's discrete sequence memory (novelty estimation).
 const NOVELTY_COLUMNS: usize = 512;
 
@@ -397,9 +403,8 @@ impl CortexObserver {
         self.network.apply_reward(reward);
     }
 
-    /// Persist learned state to `path`.
-    pub fn save(&self, path: &Path) -> Result<()> {
-        let snapshot = ObserverSnapshot {
+    fn snapshot(&self) -> ObserverSnapshot {
+        ObserverSnapshot {
             version: OBSERVER_SNAPSHOT_VERSION,
             config: self.config.clone(),
             network: self.network.snapshot(),
@@ -408,14 +413,59 @@ impl CortexObserver {
             readout_bias: self.readout.bias().to_vec(),
             dopamine: self.network.dopamine,
             observations: self.observations,
-        };
-        std::fs::write(path, serde_json::to_string(&snapshot)?)?;
+        }
+    }
+
+    /// Persist learned state to `path` as an atomically-replaced zstd-compressed snapshot.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let snapshot = self.snapshot();
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cortex_snapshot");
+        let tmp_path = parent.join(format!(
+            ".{file_name}.tmp.{}.{:016x}",
+            std::process::id(),
+            fastrand::u64(..)
+        ));
+
+        let write_result = (|| -> Result<()> {
+            let file = std::fs::File::create(&tmp_path)?;
+            let buf_writer = std::io::BufWriter::new(file);
+            let mut encoder = zstd::stream::Encoder::new(buf_writer, SNAPSHOT_ZSTD_LEVEL)?;
+            serde_json::to_writer(&mut encoder, &snapshot)?;
+            let mut buf_writer = encoder.finish()?;
+            std::io::Write::flush(&mut buf_writer)?;
+            buf_writer.get_ref().sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
         Ok(())
     }
 
-    /// Restore an observer saved with [`CortexObserver::save`].
+    /// Restore an observer saved with [`CortexObserver::save`] or a legacy
+    /// uncompressed JSON snapshot.
     pub fn load(path: &Path) -> Result<Self> {
-        let snapshot: ObserverSnapshot = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+        let bytes = std::fs::read(path)?;
+        let snapshot: ObserverSnapshot = if bytes.starts_with(&ZSTD_MAGIC) {
+            let decoder = zstd::stream::Decoder::new(bytes.as_slice())?;
+            serde_json::from_reader(decoder)?
+        } else {
+            serde_json::from_slice(&bytes)?
+        };
         anyhow::ensure!(
             snapshot.version == OBSERVER_SNAPSHOT_VERSION,
             "unsupported observer snapshot version {}",
@@ -741,18 +791,126 @@ mod tests {
     #[test]
     fn test_load_rejects_other_snapshot_versions() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("observer.json");
+        let path = dir.path().join("observer.zst");
         let observer = CortexObserver::new(ObserverConfig::default()).unwrap();
         observer.save(&path).unwrap();
-        let raw = std::fs::read_to_string(&path).unwrap();
+        let raw_bytes = zstd::decode_all(std::fs::File::open(&path).unwrap()).unwrap();
+        let raw = String::from_utf8(raw_bytes).unwrap();
         let bumped = raw.replacen(
             &format!("\"version\":{OBSERVER_SNAPSHOT_VERSION}"),
             "\"version\":999",
             1,
         );
         assert_ne!(raw, bumped, "snapshot does not record its version");
-        std::fs::write(&path, bumped).unwrap();
+
+        // Reject legacy uncompressed wrong-version snapshot.
+        std::fs::write(&path, &bumped).unwrap();
         assert!(CortexObserver::load(&path).is_err());
+
+        // Reject zstd-compressed wrong-version snapshot.
+        let compressed = zstd::encode_all(bumped.as_bytes(), SNAPSHOT_ZSTD_LEVEL).unwrap();
+        std::fs::write(&path, compressed).unwrap();
+        assert!(CortexObserver::load(&path).is_err());
+    }
+
+    #[test]
+    fn test_save_load_preserves_full_observer_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("observer.cortex.zst");
+
+        let config = ObserverConfig {
+            num_routes: 3,
+            seed: 99,
+            ..Default::default()
+        };
+        let mut observer = CortexObserver::new(config.clone()).unwrap();
+        let a = vector(71, 384);
+        let b = vector(72, 384);
+        for _ in 0..3 {
+            observer.observe(&a);
+            observer.train_route(0);
+            observer.reward(0.75);
+            observer.observe(&b);
+            observer.train_route(2);
+            observer.reward(-0.25);
+        }
+
+        observer.save(&path).unwrap();
+
+        // Atomic rename should leave no sibling temp files behind.
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["observer.cortex.zst"]);
+
+        let restored = CortexObserver::load(&path).unwrap();
+        assert_eq!(restored.config(), &config);
+        assert_eq!(restored.observations, observer.observations);
+        assert_eq!(restored.readout.weights(), observer.readout.weights());
+        assert_eq!(restored.readout.bias(), observer.readout.bias());
+        assert_eq!(restored.network.dopamine, observer.network.dopamine);
+        assert_eq!(restored.synapse_weights(), observer.synapse_weights());
+    }
+
+    #[test]
+    fn test_load_legacy_uncompressed_json_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("default.cortex.json");
+
+        let mut observer = CortexObserver::new(ObserverConfig::default()).unwrap();
+        let a = vector(81, 384);
+        observer.observe(&a);
+        observer.train_route(1);
+        observer.reward(0.4);
+
+        let raw_json = serde_json::to_string(&observer.snapshot()).unwrap();
+        assert!(!raw_json.as_bytes().starts_with(&ZSTD_MAGIC));
+        std::fs::write(&legacy_path, &raw_json).unwrap();
+
+        let mut restored = CortexObserver::load(&legacy_path).unwrap();
+        assert_eq!(restored.config(), observer.config());
+        assert_eq!(restored.observations, observer.observations);
+        assert_eq!(restored.readout.weights(), observer.readout.weights());
+        assert_eq!(restored.readout.bias(), observer.readout.bias());
+        assert_eq!(restored.network.dopamine, observer.network.dopamine);
+
+        let probe = vector(82, 384);
+        let expected = observer.observe(&probe);
+        let actual = restored.observe(&probe);
+        assert_eq!(expected.healthy, actual.healthy);
+        assert_eq!(expected.route_probs, actual.route_probs);
+        assert_eq!(expected.active_fraction, actual.active_fraction);
+        assert_eq!(expected.population_rate_hz, actual.population_rate_hz);
+        assert_eq!(expected.novelty, actual.novelty);
+    }
+
+    #[test]
+    fn test_compressed_snapshot_is_at_least_5x_smaller_than_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("default.cortex.zst");
+
+        let mut observer = CortexObserver::new(ObserverConfig::default()).unwrap();
+        for i in 0..4u64 {
+            observer.observe(&vector(200 + i, 384));
+            observer.train_route((i % 2) as usize);
+            observer.reward(0.5);
+        }
+
+        let uncompressed_len = serde_json::to_vec(&observer.snapshot()).unwrap().len();
+        observer.save(&path).unwrap();
+        let compressed_bytes = std::fs::read(&path).unwrap();
+        let compressed_len = compressed_bytes.len();
+
+        assert!(
+            compressed_bytes.starts_with(&ZSTD_MAGIC),
+            "saved snapshot must start with zstd magic bytes"
+        );
+        let ratio = uncompressed_len as f64 / compressed_len as f64;
+        assert!(
+            ratio >= 5.0,
+            "expected >= 5x compression ratio, got {ratio:.2}x ({uncompressed_len} -> {compressed_len} bytes)"
+        );
     }
 
     #[test]

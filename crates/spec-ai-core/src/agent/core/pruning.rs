@@ -1,8 +1,9 @@
-//! Deterministic tool-output pruning and bounded context compaction helpers.
+//! Deterministic tool-output/argument pruning and bounded context compaction helpers.
 //!
 //! Keeps system prompt and tool definitions byte-stable for provider-side
-//! prompt caching while replacing stale or superseded tool outputs with
-//! compact deterministic stubs and bounding resumed session histories.
+//! prompt caching while replacing stale or superseded tool outputs and large
+//! write/edit arguments with compact deterministic stubs and bounding resumed
+//! session histories.
 
 use crate::persistence::compactions::CompactionRecord;
 use crate::types::{Message, MessageRole};
@@ -116,7 +117,8 @@ impl ToolLoopTranscript {
     }
 
     /// Render the prompt for the next LLM call, stubbing superseded `file_read`
-    /// outputs and stale large tool results outside the recent window.
+    /// outputs, superseded `file_write`/`file_edit` arguments, and stale large
+    /// tool results/arguments outside the recent window.
     pub(super) fn render(
         &self,
         recent_tool_results_to_keep: usize,
@@ -124,16 +126,22 @@ impl ToolLoopTranscript {
     ) -> RenderedToolLoopPrompt {
         let mut success_indices = Vec::new();
         let mut latest_file_op: HashMap<&str, (usize, &str)> = HashMap::new();
+        let mut latest_file_write: HashMap<&str, usize> = HashMap::new();
 
         for (idx, segment) in self.segments.iter().enumerate() {
-            if let ToolLoopSegment::ToolExchange(ex) = segment
-                && matches!(ex.outcome, ToolExchangeOutcome::Success { .. })
+            let ToolLoopSegment::ToolExchange(ex) = segment else {
+                continue;
+            };
+            if !matches!(ex.outcome, ToolExchangeOutcome::Success { .. }) {
+                continue;
+            }
+            success_indices.push(idx);
+            if is_file_touching_tool(&ex.tool_name)
+                && let Some(norm_path) = ex.normalized_path.as_deref()
             {
-                success_indices.push(idx);
-                if is_file_touching_tool(&ex.tool_name)
-                    && let Some(norm_path) = ex.normalized_path.as_deref()
-                {
-                    latest_file_op.insert(norm_path, (idx, ex.tool_name.as_str()));
+                latest_file_op.insert(norm_path, (idx, ex.tool_name.as_str()));
+                if ex.tool_name == "file_write" {
+                    latest_file_write.insert(norm_path, idx);
                 }
             }
         }
@@ -155,9 +163,19 @@ impl ToolLoopTranscript {
             match segment {
                 ToolLoopSegment::Notice(text) => prompt.push_str(text),
                 ToolLoopSegment::ToolExchange(ex) => {
+                    let rendered_args = render_tool_arguments(
+                        idx,
+                        ex,
+                        recent_start_idx,
+                        stale_tool_result_max_chars,
+                        &latest_file_write,
+                        &mut pruned_count,
+                        &mut superseded_count,
+                        &mut chars_saved,
+                    );
                     prompt.push_str(&format!(
                         "\n\nTOOL_CALL {}: {} arguments {}",
-                        ex.call_id, ex.tool_name, ex.arguments
+                        ex.call_id, ex.tool_name, rendered_args
                     ));
                     match &ex.outcome {
                         ToolExchangeOutcome::Error { formatted } => {
@@ -195,8 +213,76 @@ impl ToolLoopTranscript {
     }
 }
 
+const PRUNABLE_ARGUMENT_FIELDS: [&str; 3] = ["content", "new_string", "old_string"];
+
 fn is_file_touching_tool(tool_name: &str) -> bool {
     matches!(tool_name, "file_read" | "file_write" | "file_edit")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tool_arguments<'a>(
+    idx: usize,
+    ex: &'a ToolExchange,
+    recent_start_idx: usize,
+    stale_tool_result_max_chars: usize,
+    latest_file_write: &HashMap<&str, usize>,
+    pruned_count: &mut usize,
+    superseded_count: &mut usize,
+    chars_saved: &mut usize,
+) -> std::borrow::Cow<'a, str> {
+    let is_superseded = matches!(ex.tool_name.as_str(), "file_write" | "file_edit")
+        && ex.normalized_path.as_deref().is_some_and(|norm_path| {
+            latest_file_write
+                .get(norm_path)
+                .is_some_and(|&later_idx| later_idx > idx)
+        });
+    let is_stale = idx < recent_start_idx;
+
+    if !is_superseded && !is_stale {
+        return std::borrow::Cow::Borrowed(ex.arguments.as_str());
+    }
+
+    let Ok(mut parsed) = serde_json::from_str::<Value>(&ex.arguments) else {
+        return std::borrow::Cow::Borrowed(ex.arguments.as_str());
+    };
+    let Some(obj) = parsed.as_object_mut() else {
+        return std::borrow::Cow::Borrowed(ex.arguments.as_str());
+    };
+
+    let mut modified = false;
+    for field in PRUNABLE_ARGUMENT_FIELDS {
+        let Some(Value::String(text)) = obj.get_mut(field) else {
+            continue;
+        };
+        let original_chars = text.chars().count();
+        let stub = format!("[pruned {original_chars} chars]");
+        let stub_chars = stub.chars().count();
+        if stub_chars >= original_chars {
+            continue;
+        }
+        if is_superseded || original_chars > stale_tool_result_max_chars {
+            *text = stub;
+            modified = true;
+        }
+    }
+
+    if !modified {
+        return std::borrow::Cow::Borrowed(ex.arguments.as_str());
+    }
+
+    let rendered = parsed.to_string();
+    let original_args_chars = ex.arguments.chars().count();
+    let rendered_args_chars = rendered.chars().count();
+    if rendered_args_chars >= original_args_chars {
+        return std::borrow::Cow::Borrowed(ex.arguments.as_str());
+    }
+
+    *pruned_count += 1;
+    if is_superseded {
+        *superseded_count += 1;
+    }
+    *chars_saved += original_args_chars.saturating_sub(rendered_args_chars);
+    std::borrow::Cow::Owned(rendered)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -649,6 +735,203 @@ mod tests {
             plan.summary
                 .contains("[contains historical tool outputs; pruned on compaction]")
         );
+    }
+
+    fn extract_tool_call_args(prompt: &str, call_id: &str, tool_name: &str) -> Value {
+        let marker = format!("TOOL_CALL {call_id}: {tool_name} arguments ");
+        let start = prompt
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing marker `{marker}` in prompt"))
+            + marker.len();
+        let rest = &prompt[start..];
+        let json_line = rest.lines().next().unwrap_or(rest);
+        serde_json::from_str(json_line)
+            .unwrap_or_else(|err| panic!("invalid JSON for {call_id}: {err}; raw: {json_line}"))
+    }
+
+    #[test]
+    fn prunes_stale_file_write_and_file_edit_arguments_preserving_valid_json() {
+        let mut transcript = ToolLoopTranscript::new("base".into());
+        let stale_write_content = "fn stale_write() {}\n".repeat(60); // 1200 chars
+        let stale_edit_old = "short_old".to_string();
+        let stale_edit_new = "let updated = 1;\n".repeat(50); // 850 chars
+        let stale_custom_content = "payload_line\n".repeat(70); // 910 chars
+        let recent_write_content = "fn recent_write() {}\n".repeat(60); // 1260 chars
+
+        transcript.push_tool_success(
+            "call-write-stale",
+            "file_write",
+            &json!({
+                "path": "src/analyzer.rs",
+                "content": stale_write_content,
+                "create_dirs": true
+            }),
+            "Wrote src/analyzer.rs".into(),
+            "\n\nBased on this result, please continue.".into(),
+        );
+        transcript.push_tool_success(
+            "call-edit-stale",
+            "file_edit",
+            &json!({
+                "path": "src/lib.rs",
+                "old_string": stale_edit_old,
+                "new_string": stale_edit_new
+            }),
+            "Edited src/lib.rs".into(),
+            "\n\nBased on this result, please continue.".into(),
+        );
+        transcript.push_tool_success(
+            "call-custom-stale",
+            "custom_writer",
+            &json!({
+                "target": "notes.md",
+                "content": stale_custom_content
+            }),
+            "OK".into(),
+            "\n\nBased on this result, please continue.".into(),
+        );
+        transcript.push_tool_success(
+            "call-write-recent",
+            "file_write",
+            &json!({
+                "path": "src/recent.rs",
+                "content": recent_write_content
+            }),
+            "Wrote src/recent.rs".into(),
+            "\n\nBased on this result, please continue.".into(),
+        );
+
+        let rendered = transcript.render(1, 500);
+        assert_eq!(rendered.pruned_count, 3);
+        assert_eq!(rendered.superseded_count, 0);
+        assert!(rendered.chars_saved > 2_500);
+
+        // Stale file_write: content is stubbed, path and small fields stay intact, JSON is valid.
+        assert!(!rendered.prompt.contains(&stale_write_content));
+        let write_stale_args =
+            extract_tool_call_args(&rendered.prompt, "call-write-stale", "file_write");
+        assert_eq!(write_stale_args["path"], "src/analyzer.rs");
+        assert_eq!(write_stale_args["create_dirs"], true);
+        assert_eq!(
+            write_stale_args["content"],
+            format!("[pruned {} chars]", stale_write_content.chars().count())
+        );
+
+        // Stale file_edit: large new_string is stubbed, small old_string and path stay intact.
+        assert!(!rendered.prompt.contains(&stale_edit_new));
+        let edit_stale_args =
+            extract_tool_call_args(&rendered.prompt, "call-edit-stale", "file_edit");
+        assert_eq!(edit_stale_args["path"], "src/lib.rs");
+        assert_eq!(edit_stale_args["old_string"], stale_edit_old);
+        assert_eq!(
+            edit_stale_args["new_string"],
+            format!("[pruned {} chars]", stale_edit_new.chars().count())
+        );
+
+        // Stale non-file tool with large content field is also stubbed cleanly.
+        assert!(!rendered.prompt.contains(&stale_custom_content));
+        let custom_stale_args =
+            extract_tool_call_args(&rendered.prompt, "call-custom-stale", "custom_writer");
+        assert_eq!(custom_stale_args["target"], "notes.md");
+        assert_eq!(
+            custom_stale_args["content"],
+            format!("[pruned {} chars]", stale_custom_content.chars().count())
+        );
+
+        // Recent file_write inside the recent window stays verbatim.
+        let write_recent_args =
+            extract_tool_call_args(&rendered.prompt, "call-write-recent", "file_write");
+        assert_eq!(write_recent_args["path"], "src/recent.rs");
+        assert_eq!(write_recent_args["content"], recent_write_content);
+    }
+
+    #[test]
+    fn stubs_superseded_file_write_and_file_edit_arguments_on_same_path() {
+        let mut transcript = ToolLoopTranscript::new("base".into());
+        let first_write = "pub fn v1() -> usize { 1 }\n".repeat(40); // 1080 chars
+        let edit_old = "pub fn v1() -> usize { 1 }\n".repeat(10); // 270 chars
+        let edit_new = "pub fn v2() -> usize { 2 }\n".repeat(12); // 324 chars
+        let final_write = "pub fn v3() -> usize { 3 }\n".repeat(40); // 1080 chars
+        let other_write = "pub const OTHER: &str = \"keep me\";\n".repeat(20); // 700 chars
+
+        transcript.push_tool_success(
+            "call-write-v1",
+            "file_write",
+            &json!({"path": "src/analyzer.rs", "content": first_write}),
+            "Wrote src/analyzer.rs".into(),
+            "\n\nBased on this result, please continue.".into(),
+        );
+        transcript.push_tool_success(
+            "call-edit-v2",
+            "file_edit",
+            &json!({
+                "path": "./src/analyzer.rs",
+                "old_string": edit_old,
+                "new_string": edit_new
+            }),
+            "Edited src/analyzer.rs".into(),
+            "\n\nBased on this result, please continue.".into(),
+        );
+        transcript.push_tool_success(
+            "call-write-other",
+            "file_write",
+            &json!({"path": "src/other.rs", "content": other_write}),
+            "Wrote src/other.rs".into(),
+            "\n\nBased on this result, please continue.".into(),
+        );
+        // Failed file_write on src/other.rs must NOT supersede call-write-other.
+        transcript.push_tool_error(
+            "call-write-other-fail",
+            "file_write",
+            &json!({"path": "./src/other.rs", "content": "broken"}),
+            "\n\nTOOL_ERROR: permission denied\n\nPlease continue without this tool.".into(),
+        );
+        // Normalized path `./src/analyzer.rs` matches `src/analyzer.rs` and supersedes both
+        // call-write-v1 and call-edit-v2 even inside the recent window.
+        transcript.push_tool_success(
+            "call-write-v3",
+            "file_write",
+            &json!({"path": "./src/analyzer.rs", "content": final_write}),
+            "Wrote src/analyzer.rs".into(),
+            "\n\nBased on this result, please continue.".into(),
+        );
+
+        // Keep all exchanges in the recent window so only supersession triggers pruning.
+        let rendered = transcript.render(10, 2_000);
+        assert_eq!(rendered.pruned_count, 2);
+        assert_eq!(rendered.superseded_count, 2);
+        assert!(rendered.chars_saved > 1_500);
+
+        assert!(!rendered.prompt.contains(&first_write));
+        let write_v1_args = extract_tool_call_args(&rendered.prompt, "call-write-v1", "file_write");
+        assert_eq!(write_v1_args["path"], "src/analyzer.rs");
+        assert_eq!(
+            write_v1_args["content"],
+            format!("[pruned {} chars]", first_write.chars().count())
+        );
+
+        assert!(!rendered.prompt.contains(&edit_old));
+        assert!(!rendered.prompt.contains(&edit_new));
+        let edit_v2_args = extract_tool_call_args(&rendered.prompt, "call-edit-v2", "file_edit");
+        assert_eq!(edit_v2_args["path"], "./src/analyzer.rs");
+        assert_eq!(
+            edit_v2_args["old_string"],
+            format!("[pruned {} chars]", edit_old.chars().count())
+        );
+        assert_eq!(
+            edit_v2_args["new_string"],
+            format!("[pruned {} chars]", edit_new.chars().count())
+        );
+
+        // Latest write to src/analyzer.rs and untouched src/other.rs remain verbatim.
+        let write_v3_args = extract_tool_call_args(&rendered.prompt, "call-write-v3", "file_write");
+        assert_eq!(write_v3_args["path"], "./src/analyzer.rs");
+        assert_eq!(write_v3_args["content"], final_write);
+
+        let write_other_args =
+            extract_tool_call_args(&rendered.prompt, "call-write-other", "file_write");
+        assert_eq!(write_other_args["path"], "src/other.rs");
+        assert_eq!(write_other_args["content"], other_write);
     }
 
     #[test]

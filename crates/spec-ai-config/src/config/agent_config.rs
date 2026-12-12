@@ -552,6 +552,18 @@ pub struct SafetyConfig {
     /// Maximum delegation chain depth for mesh/collective task delegation.
     #[serde(default = "default_max_delegation_depth")]
     pub max_delegation_depth: usize,
+    /// Number of most recent tool results kept verbatim in the agent tool loop.
+    #[serde(default = "default_recent_tool_results_to_keep")]
+    pub recent_tool_results_to_keep: usize,
+    /// Older tool results beyond the recent window exceeding this char count are stubbed.
+    #[serde(default = "default_stale_tool_result_max_chars")]
+    pub stale_tool_result_max_chars: usize,
+    /// Maximum total characters of historical context loaded on session resume (0 disables).
+    #[serde(default = "default_max_context_chars_on_resume")]
+    pub max_context_chars_on_resume: usize,
+    /// Number of most recent historical messages preserved verbatim when compacting on resume.
+    #[serde(default = "default_resume_recent_messages_to_keep")]
+    pub resume_recent_messages_to_keep: usize,
 }
 
 fn default_safety_enabled() -> bool {
@@ -592,6 +604,22 @@ fn default_max_tool_output_bytes() -> usize {
 
 fn default_max_delegation_depth() -> usize {
     3
+}
+
+fn default_recent_tool_results_to_keep() -> usize {
+    6
+}
+
+fn default_stale_tool_result_max_chars() -> usize {
+    600
+}
+
+fn default_max_context_chars_on_resume() -> usize {
+    48_000
+}
+
+fn default_resume_recent_messages_to_keep() -> usize {
+    6
 }
 
 impl SafetyConfig {
@@ -658,6 +686,10 @@ impl Default for SafetyConfig {
             max_prompt_bytes_per_run: default_max_prompt_bytes_per_run(),
             max_tool_output_bytes: default_max_tool_output_bytes(),
             max_delegation_depth: default_max_delegation_depth(),
+            recent_tool_results_to_keep: default_recent_tool_results_to_keep(),
+            stale_tool_result_max_chars: default_stale_tool_result_max_chars(),
+            max_context_chars_on_resume: default_max_context_chars_on_resume(),
+            resume_recent_messages_to_keep: default_resume_recent_messages_to_keep(),
         }
     }
 }
@@ -1081,7 +1113,19 @@ mod tests {
         assert_eq!(safety.max_repeated_tool_calls, 3);
         assert_eq!(safety.max_total_tokens_per_run, 50_000);
         assert_eq!(safety.max_output_tokens_per_call, 4_096);
+        assert_eq!(safety.recent_tool_results_to_keep, 6);
+        assert_eq!(safety.stale_tool_result_max_chars, 600);
+        assert_eq!(safety.max_context_chars_on_resume, 48_000);
+        assert_eq!(safety.resume_recent_messages_to_keep, 6);
         assert!(safety.validate().is_ok());
+
+        // Existing partial TOML configs without pruning fields deserialize with defaults.
+        let parsed: SafetyConfig = toml::from_str("max_model_calls_per_run = 10\n").unwrap();
+        assert_eq!(parsed.max_model_calls_per_run, 10);
+        assert_eq!(parsed.recent_tool_results_to_keep, 6);
+        assert_eq!(parsed.stale_tool_result_max_chars, 600);
+        assert_eq!(parsed.max_context_chars_on_resume, 48_000);
+        assert_eq!(parsed.resume_recent_messages_to_keep, 6);
     }
 
     #[test]

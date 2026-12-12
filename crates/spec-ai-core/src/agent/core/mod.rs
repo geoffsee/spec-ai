@@ -40,6 +40,7 @@ mod execution;
 mod goals;
 mod memory;
 mod prompt;
+mod pruning;
 mod tools;
 
 #[cfg(test)]
@@ -508,22 +509,58 @@ impl AgentCore {
         );
     }
 
-    /// Load conversation history from persistence.
+    /// Load conversation history from persistence, compacting older turns
+    /// deterministically when the active context exceeds the configured resume
+    /// character budget.
     pub fn load_history(&mut self, limit: i64) -> Result<()> {
-        let (compaction, messages) = self.persistence.active_context(&self.session_id, limit)?;
-        self.conversation_history = messages;
+        let (mut compaction, mut messages) =
+            self.persistence.active_context(&self.session_id, limit)?;
+        if let Some(plan) = pruning::plan_resume_compaction(
+            compaction.as_ref(),
+            &messages,
+            self.safety_config.max_context_chars_on_resume,
+            self.safety_config.resume_recent_messages_to_keep,
+        ) {
+            let mut record = crate::persistence::compactions::CompactionRecord::new(
+                &self.session_id,
+                plan.summary,
+            );
+            record.last_summarized_message_id = plan.last_summarized_message_id;
+            record.first_kept_message_id = plan.first_kept_message_id;
+            record.instructions = Some("auto-compact on session resume".to_string());
+            record.provenance = compaction.as_ref().and_then(|c| c.provenance.clone());
+            self.persistence.insert_compaction(&record)?;
+            debug!(
+                session_id = %self.session_id,
+                summarized_messages = plan.summarized_count,
+                kept_messages = plan.kept_count,
+                "Auto-compacted long session history on load/resume"
+            );
+            let reloaded = self.persistence.active_context(&self.session_id, limit)?;
+            compaction = reloaded.0;
+            messages = reloaded.1;
+        }
+        let mut history = messages;
         if let Some(c) = compaction {
-            self.conversation_history.insert(
+            history.insert(
                 0,
                 Message {
                     id: 0,
                     session_id: self.session_id.clone(),
                     role: MessageRole::System,
-                    content: format!("Context compaction summary:\n{}\nPreserved instruction provenance and goal state:\n{}", c.summary, c.provenance.as_deref().unwrap_or("{}")),
+                    content: format!(
+                        "Context compaction summary:\n{}\nPreserved instruction provenance and goal state:\n{}",
+                        c.summary,
+                        c.provenance.as_deref().unwrap_or("{}")
+                    ),
                     created_at: Utc::now(),
                 },
             );
         }
+        self.conversation_history = pruning::bound_context_messages(
+            &history,
+            self.safety_config.max_context_chars_on_resume,
+        );
         if let Some(record) = self.persistence.get_session(&self.session_id)? {
             self.set_effort(
                 record

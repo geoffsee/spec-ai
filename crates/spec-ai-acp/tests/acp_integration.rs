@@ -1702,3 +1702,182 @@ async fn rejects_images_for_non_vision_provider_and_forwards_bytes_for_vision_pr
     .unwrap();
     task2.abort();
 }
+
+struct RecordingResumedProvider {
+    captured_prompts: Arc<Mutex<Vec<String>>>,
+    reply: String,
+}
+
+#[async_trait]
+impl ModelProvider for RecordingResumedProvider {
+    async fn generate(
+        &self,
+        prompt: &str,
+        _config: &GenerationConfig,
+    ) -> anyhow::Result<ModelResponse> {
+        self.captured_prompts
+            .lock()
+            .unwrap()
+            .push(prompt.to_string());
+        Ok(ModelResponse {
+            content: self.reply.clone(),
+            model: "recording-resumed-mock".into(),
+            usage: None,
+            reasoning: None,
+            finish_reason: Some("stop".into()),
+            tool_calls: None,
+        })
+    }
+
+    async fn stream(
+        &self,
+        _prompt: &str,
+        _config: &GenerationConfig,
+    ) -> anyhow::Result<Pin<Box<dyn Stream<Item = anyhow::Result<ModelStreamItem>> + Send>>> {
+        anyhow::bail!("streaming disabled for RecordingResumedProvider")
+    }
+
+    fn metadata(&self) -> ProviderMetadata {
+        ProviderMetadata {
+            name: "recording-resumed-mock".into(),
+            supports_streaming: false,
+            supported_models: vec!["recording-resumed-mock".into()],
+        }
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
+#[tokio::test]
+async fn acp_resume_session_compacts_large_persisted_history() {
+    let workspace = TempDir::new().unwrap();
+    let storage_dir = TempDir::new().unwrap();
+    let cwd = workspace.path().canonicalize().unwrap();
+
+    // Server 1: accumulate a long persisted history (> 20k chars).
+    let mut server1_config = test_app_config(storage_dir.path());
+    server1_config.safety.max_context_chars_on_resume = 100_000;
+    let server1_opts = AcpServerOptions {
+        config: server1_config,
+        provider_override: Some(Arc::new(RecordingResumedProvider {
+            captured_prompts: Arc::new(Mutex::new(Vec::new())),
+            reply: format!("VERBOSE_ASSISTANT_REPLY {}", "payload_block ".repeat(150)),
+        })),
+        ..Default::default()
+    };
+    let (transport1, server_task1) = spawn_duplex_server(server1_opts);
+    let cwd_for_client = cwd.clone();
+    let saved_session_id = tokio::time::timeout(TEST_TIMEOUT, async move {
+        Client
+            .v1()
+            .on_receive_notification(
+                async move |_n: v1::SessionNotification, _cx| Ok(()),
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(transport1, |cx: ConnectionTo<Agent>| async move {
+                cx.send_request(v1::InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let session = cx
+                    .send_request(v1::NewSessionRequest::new(cwd_for_client))
+                    .block_task()
+                    .await?;
+                for turn in 1..=10 {
+                    let resp = cx
+                        .send_request(v1::PromptRequest::new(
+                            session.session_id.clone(),
+                            vec![v1::ContentBlock::Text(v1::TextContent::new(format!(
+                                "Turn {turn} request: {}",
+                                "context_detail ".repeat(40)
+                            )))],
+                        ))
+                        .block_task()
+                        .await?;
+                    assert_eq!(resp.stop_reason, v1::StopReason::EndTurn);
+                }
+                Ok(session.session_id)
+            })
+            .await
+            .unwrap()
+    })
+    .await
+    .expect("server 1 timed out");
+    server_task1.abort();
+    let _ = server_task1.await;
+
+    // Server 2: resume with a tight resume context budget and verify compaction.
+    let captured_prompts = Arc::new(Mutex::new(Vec::new()));
+    let mut config = test_app_config(storage_dir.path());
+    config.safety.max_context_chars_on_resume = 4_000;
+    config.safety.resume_recent_messages_to_keep = 4;
+    let opts = AcpServerOptions {
+        config,
+        provider_override: Some(Arc::new(RecordingResumedProvider {
+            captured_prompts: captured_prompts.clone(),
+            reply: "Resumed concisely.".into(),
+        })),
+        ..Default::default()
+    };
+    let (transport, server_task) = spawn_duplex_server(opts);
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        Client
+            .v1()
+            .on_receive_notification(
+                async move |_n: v1::SessionNotification, _cx| Ok(()),
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(transport, |cx: ConnectionTo<Agent>| async move {
+                cx.send_request(v1::InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                cx.send_request(v1::ResumeSessionRequest::new(
+                    saved_session_id.clone(),
+                    cwd.clone(),
+                ))
+                .block_task()
+                .await?;
+                let resp = cx
+                    .send_request(v1::PromptRequest::new(
+                        saved_session_id.clone(),
+                        vec![v1::ContentBlock::Text(v1::TextContent::new(
+                            "Continue after resume",
+                        ))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(resp.stop_reason, v1::StopReason::EndTurn);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("server 2 timed out");
+    server_task.abort();
+
+    let prompts = captured_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    let resumed_prompt = &prompts[0];
+    let history_section = resumed_prompt
+        .split("Previous conversation:\n")
+        .nth(1)
+        .expect("expected Previous conversation section in resumed prompt")
+        .split("\nuser: Continue after resume")
+        .next()
+        .expect("expected current user turn after Previous conversation");
+    assert!(
+        history_section.contains("Context compaction summary:"),
+        "expected compaction summary in resumed history"
+    );
+    assert!(
+        history_section.contains("Turn 10 request:"),
+        "expected most recent turn preserved in resumed history"
+    );
+    assert!(
+        history_section.len() <= 5_000,
+        "resumed history section should be bounded after auto-compaction, got {} bytes",
+        history_section.len()
+    );
+}

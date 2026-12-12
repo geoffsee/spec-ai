@@ -213,7 +213,7 @@ impl AgentCore {
             let outcome = self
                 .run_model_loop(
                     run_id,
-                    &mut prompt,
+                    prompt,
                     attachments,
                     &safety,
                     ModelLoopState {
@@ -394,11 +394,12 @@ impl AgentCore {
     async fn run_model_loop(
         &mut self,
         run_id: &str,
-        prompt: &mut String,
+        base_prompt: String,
         attachments: &[ImageAttachment],
         safety: &RunSafetyBudget,
         mut state: ModelLoopState,
     ) -> Result<ModelLoopOutcome> {
+        let mut transcript = pruning::ToolLoopTranscript::new(base_prompt);
         let mut final_response;
         let mut finish_reason;
         let mut reasoning = None;
@@ -414,24 +415,40 @@ impl AgentCore {
             }
 
             if let Some(instructions) = self.take_pending_instructions() {
-                prompt
-                    .push_str("\n\nPROJECT_INSTRUCTIONS for the directories you just worked in:\n");
-                prompt.push_str(&instructions);
+                transcript.push_notice(format!(
+                    "\n\nPROJECT_INSTRUCTIONS for the directories you just worked in:\n{}",
+                    instructions
+                ));
             }
 
             if let Some(runtime) = &self.job_runtime {
                 let failures = runtime.take_unreported_failures(&self.session_id);
                 if !failures.is_empty() {
-                    prompt.push_str(&format!(
+                    transcript.push_notice(format!(
                         "\n\nJOB_FAILURE: Background jobs you started have failed. Diagnose and fix the cause, then continue the user's task.\n{}",
                         runtime.describe_failures(&self.session_id, &failures)
                     ));
                 }
             }
 
+            let rendered = transcript.render(
+                self.safety_config.recent_tool_results_to_keep,
+                self.safety_config.stale_tool_result_max_chars,
+            );
+            if rendered.pruned_count > 0 {
+                debug!(
+                    run_id = %run_id,
+                    pruned_tool_results = rendered.pruned_count,
+                    superseded_file_reads = rendered.superseded_count,
+                    chars_saved = rendered.chars_saved,
+                    "Pruned stale tool outputs before model call"
+                );
+            }
+            let current_prompt = rendered.prompt.as_str();
+
             // Generate response using model
             let generation_config = safety.clamp_generation_config(&self.build_generation_config());
-            if let Err(hit) = safety.record_model_call(prompt) {
+            if let Err(hit) = safety.record_model_call(current_prompt) {
                 final_response = RunSafetyBudget::safety_response(&hit);
                 finish_reason = Some(hit.finish_reason());
                 break;
@@ -447,7 +464,12 @@ impl AgentCore {
             let mut all_images = attachments.to_vec();
             all_images.extend(state.tool_images.iter().cloned());
             let response_result = self
-                .generate_interactive_response(run_id, prompt, &all_images, &generation_config)
+                .generate_interactive_response(
+                    run_id,
+                    current_prompt,
+                    &all_images,
+                    &generation_config,
+                )
                 .instrument(infer_span)
                 .await;
             self.log_timing("run_step.main_model_call", model_timer);
@@ -455,7 +477,7 @@ impl AgentCore {
                 Ok(response) => self.record_response(
                     self.provider.as_ref(),
                     self.usage_purpose,
-                    prompt,
+                    current_prompt,
                     response,
                 ),
                 Err(_) => crate::agent::usage::record(
@@ -464,7 +486,7 @@ impl AgentCore {
                     Some(run_id),
                     self.provider.as_ref(),
                     self.usage_purpose,
-                    prompt,
+                    current_prompt,
                     "",
                     None,
                     None,
@@ -534,7 +556,7 @@ impl AgentCore {
                         );
                         // Never parse or execute the provider's failed_generation.
                         // A fresh call uses the same approval and safety checks.
-                        prompt.push_str(Self::TOOL_USE_FAILED_NUDGE);
+                        transcript.push_notice(Self::TOOL_USE_FAILED_NUDGE);
                         continue;
                     }
                     let mut cortex_outcome = state.cortex_outcome;
@@ -623,7 +645,13 @@ impl AgentCore {
                     &[spec_ai_otel::KeyValue::new("outcome", "requested")],
                 );
                 if let Some(hit) = self
-                    .process_sdk_tool_calls(run_id, sdk_tool_calls, prompt, safety, &mut state)
+                    .process_sdk_tool_calls(
+                        run_id,
+                        sdk_tool_calls,
+                        &mut transcript,
+                        safety,
+                        &mut state,
+                    )
                     .await
                 {
                     final_response = RunSafetyBudget::safety_response(&hit);
@@ -657,7 +685,7 @@ impl AgentCore {
 
             if let Some(goal) = state.goal_context.as_ref() {
                 if goal.requires_tool && !goal.satisfied && !state.approval_denied {
-                    prompt.push_str(
+                    transcript.push_notice(
                         "\n\nGOAL_STATUS: pending. The user request requires executing an allowed tool. Please call an appropriate tool.",
                     );
                     continue;
@@ -683,7 +711,7 @@ impl AgentCore {
         &self,
         run_id: &str,
         tool_calls: Vec<ToolCall>,
-        prompt: &mut String,
+        transcript: &mut pruning::ToolLoopTranscript,
         safety: &RunSafetyBudget,
         state: &mut ModelLoopState,
     ) -> Option<SafetyLimitHit> {
@@ -713,15 +741,17 @@ impl AgentCore {
             );
             drop(request);
             self.log_timing("run_step.tool_execution.sdk", tool_timer);
-            prompt.push_str(&format!(
-                "\n\nTOOL_CALL {}: {} arguments {}",
-                tool_call.id, tool_name, tool_args
-            ));
             match exec_result {
                 Ok(result) => {
-                    if let Some(hit) = self
-                        .handle_tool_success(tool_name, tool_args, &result, prompt, safety, state)
-                    {
+                    if let Some(hit) = self.handle_tool_success(
+                        &tool_call.id,
+                        tool_name,
+                        tool_args,
+                        &result,
+                        transcript,
+                        safety,
+                        state,
+                    ) {
                         return Some(hit);
                     }
                 },
@@ -731,10 +761,15 @@ impl AgentCore {
                     }
                     let error_msg = format!("Error executing tool '{}': {}", tool_name, e);
                     warn!("{}", error_msg);
-                    prompt.push_str(&format!(
-                        "\n\nTOOL_ERROR: {}\n\nPlease continue without this tool.",
-                        error_msg
-                    ));
+                    transcript.push_tool_error(
+                        &tool_call.id,
+                        tool_name,
+                        tool_args,
+                        format!(
+                            "\n\nTOOL_ERROR: {}\n\nPlease continue without this tool.",
+                            error_msg
+                        ),
+                    );
                     state.tool_invocations.push(ToolInvocation {
                         name: tool_name.clone(),
                         arguments: tool_args.clone(),
@@ -748,12 +783,14 @@ impl AgentCore {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_tool_success(
         &self,
+        tool_call_id: &str,
         tool_name: &str,
         tool_args: &Value,
         result: &ToolResult,
-        prompt: &mut String,
+        transcript: &mut pruning::ToolLoopTranscript,
         safety: &RunSafetyBudget,
         state: &mut ModelLoopState,
     ) -> Option<SafetyLimitHit> {
@@ -792,23 +829,20 @@ impl AgentCore {
 
         if was_success {
             let tool_output = self.attach_tool_images(tool_name, result, tool_output, state);
-            // Add tool result to prompt for next iteration
-            prompt.push_str(&format!(
-                "\n\nTOOL_RESULT from {}:\n{}\n\nBased on this result, please continue.",
-                tool_name, tool_output
-            ));
+            let mut suffix = "\n\nBased on this result, please continue.".to_string();
             if let Some(goal) = state.goal_context.as_ref() {
                 let pending_tools: Vec<&str> = Self::required_safe_tools_for_text(&goal.text)
                     .into_iter()
                     .filter(|required_tool| !tool_succeeded(&state.tool_invocations, required_tool))
                     .collect();
                 if !pending_tools.is_empty() {
-                    prompt.push_str(&format!(
+                    suffix.push_str(&format!(
                         "\n\nREQUIRED_TOOLS_PENDING: {}. Please call the pending tool(s) before finalizing.",
                         pending_tools.join(", ")
                     ));
                 }
             }
+            transcript.push_tool_success(tool_call_id, tool_name, tool_args, tool_output, suffix);
         } else {
             let continuation = if matches!(tool_name, "start_process" | "spawn_agent")
                 && !state.approval_denied
@@ -817,13 +851,11 @@ impl AgentCore {
             } else {
                 "Please continue without this tool."
             };
-            prompt.push_str(&format!(
-                "\n\nTOOL_ERROR: {}\n\n{}",
-                error_message, continuation
-            ));
+            let mut formatted = format!("\n\nTOOL_ERROR: {}\n\n{}", error_message, continuation);
             if state.approval_denied {
-                prompt.push_str("\nThe required action was denied. Do not repeat or bypass it. Explain the blocker instead of claiming completion.");
+                formatted.push_str("\nThe required action was denied. Do not repeat or bypass it. Explain the blocker instead of claiming completion.");
             }
+            transcript.push_tool_error(tool_call_id, tool_name, tool_args, formatted);
         }
         None
     }

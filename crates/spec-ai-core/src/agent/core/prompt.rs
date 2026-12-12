@@ -113,10 +113,14 @@ impl AgentCore {
             prompt.push_str("</available_skills>\n\n");
         }
 
-        // Add conversation context
-        if !context_messages.is_empty() {
+        // Add conversation context (bounded to resume context budget)
+        let bounded_context = super::pruning::bound_context_messages(
+            context_messages,
+            self.safety_config.max_context_chars_on_resume,
+        );
+        if !bounded_context.is_empty() {
             prompt.push_str("Previous conversation:\n");
-            for msg in context_messages {
+            for msg in &bounded_context {
                 prompt.push_str(&format!("{}: {}\n", msg.role.as_str(), msg.content));
             }
             prompt.push('\n');

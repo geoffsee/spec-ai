@@ -9,7 +9,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -139,7 +139,7 @@ pub trait Tool: Send + Sync {
 
 /// Registry for managing and executing tools
 pub struct ToolRegistry {
-    tools: Mutex<HashMap<String, Arc<dyn Tool>>>,
+    tools: Mutex<BTreeMap<String, Arc<dyn Tool>>>,
     /// Read-only planning mode; every execution path goes through
     /// `execute_with_context`, which enforces it.
     plan_mode: Arc<AtomicBool>,
@@ -150,7 +150,7 @@ impl ToolRegistry {
     /// Create a new empty tool registry
     pub fn new() -> Self {
         Self {
-            tools: Mutex::new(HashMap::new()),
+            tools: Mutex::new(BTreeMap::new()),
             plan_mode: Arc::new(AtomicBool::new(false)),
             mcp: Mutex::new(None),
         }
@@ -240,7 +240,7 @@ impl ToolRegistry {
     /// A registry holding only the named tools of this one.
     pub fn restricted_to(&self, names: &[&str]) -> Self {
         let restricted = Self {
-            tools: Mutex::new(HashMap::new()),
+            tools: Mutex::new(BTreeMap::new()),
             plan_mode: self.plan_mode.clone(),
             mcp: Mutex::new(self.mcp.lock().unwrap().clone()),
         };

@@ -1,13 +1,20 @@
 use crate::tools::{Tool, ToolResult};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use walkdir::WalkDir;
 
 /// Maximum output size in bytes to prevent context overflow
 const MAX_OUTPUT_BYTES: usize = 100 * 1024; // 100 KiB
+/// Maximum single file size read by the built-in fallback search (2 MiB)
+const FALLBACK_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct RgArgs {
@@ -62,22 +69,30 @@ struct RgResponse {
     match_count: usize,
 }
 
-/// Tool that wraps the external `rg` (ripgrep) binary.
-///
-/// This tool provides access to ripgrep's powerful search capabilities
-/// by shelling out to the `rg` command.
+/// Tool that wraps the external `rg` (ripgrep) binary, falling back to a
+/// built-in regex/walkdir search when `rg` is not installed on `PATH`.
 pub struct RgTool {
     root: PathBuf,
+    program: String,
 }
 
 impl RgTool {
     pub fn new() -> Self {
         let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        Self { root }
+        Self {
+            root,
+            program: "rg".to_string(),
+        }
     }
 
     pub fn with_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.root = root.into();
+        self
+    }
+
+    #[cfg(test)]
+    fn with_program(mut self, program: impl Into<String>) -> Self {
+        self.program = program.into();
         self
     }
 
@@ -89,7 +104,7 @@ impl RgTool {
     }
 
     fn build_command(&self, args: &RgArgs) -> Command {
-        let mut cmd = Command::new("rg");
+        let mut cmd = Command::new(&self.program);
 
         // Always use these flags for consistent output
         cmd.arg("--line-number"); // Show line numbers
@@ -171,7 +186,7 @@ impl Tool for RgTool {
     }
 
     fn description(&self) -> &str {
-        "Search for patterns in files using ripgrep (rg). Requires the 'rg' binary to be installed on the system. Returns matching lines with file paths and line numbers."
+        "Search for patterns in files using ripgrep (rg), with automatic fallback to built-in regex search if 'rg' is not installed. Returns matching lines with file paths and line numbers."
     }
 
     fn parameters(&self) -> Value {
@@ -262,30 +277,43 @@ impl Tool for RgTool {
 
         let mut cmd = self.build_command(&args);
 
-        let output = cmd.output().context(
-            "Failed to execute 'rg' command. Is ripgrep installed? Install with: brew install ripgrep (macOS), apt install ripgrep (Debian/Ubuntu), or cargo install ripgrep",
-        )?;
+        let (result_output, match_count) = match cmd.output() {
+            Ok(output) => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+                // rg exits with code 1 when no matches found (not an error)
+                // rg exits with code 2 for actual errors
+                if !output.status.success() && output.status.code() == Some(2) {
+                    return Err(anyhow!("rg error: {}", stderr));
+                }
 
-        // rg exits with code 1 when no matches found (not an error)
-        // rg exits with code 2 for actual errors
-        if !output.status.success() && output.status.code() == Some(2) {
-            return Err(anyhow!("rg error: {}", stderr));
-        }
+                let raw = stdout.to_string();
+                let count = raw
+                    .lines()
+                    .filter(|line| {
+                        // Context lines use file:line-, match lines use file:line:
+                        line.contains(':') && !line.starts_with("--")
+                    })
+                    .count();
+                (raw, count)
+            },
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                tracing::debug!(
+                    program = %self.program,
+                    "rg binary not found on PATH; falling back to built-in regex search"
+                );
+                fallback_search(&args, &search_path)?
+            },
+            Err(err) => {
+                return Err(err).context(
+                    "Failed to execute 'rg' command. Is ripgrep installed? Install with: brew install ripgrep (macOS), apt install ripgrep (Debian/Ubuntu), or cargo install ripgrep",
+                );
+            },
+        };
 
-        let mut result_output = stdout.to_string();
+        let mut result_output = result_output;
         let mut truncated = false;
-
-        // Count matches (lines that look like file:line:content)
-        let match_count = result_output
-            .lines()
-            .filter(|line| {
-                // Context lines start with file:line-, match lines start with file:line:
-                line.contains(':') && !line.starts_with("--")
-            })
-            .count();
 
         // Truncate if too large
         if result_output.len() > MAX_OUTPUT_BYTES {
@@ -313,6 +341,285 @@ impl Tool for RgTool {
             serde_json::to_string(&response).context("Failed to serialize rg results")?,
         ))
     }
+}
+
+fn build_fallback_regex(args: &RgArgs) -> Result<Regex> {
+    let base = if args.fixed_strings {
+        regex::escape(&args.pattern)
+    } else {
+        args.pattern.clone()
+    };
+    let pattern = if args.word_regexp {
+        format!(r"\b(?:{base})\b")
+    } else {
+        base
+    };
+    RegexBuilder::new(&pattern)
+        .case_insensitive(args.case_insensitive)
+        .multi_line(args.multiline)
+        .dot_matches_new_line(args.multiline)
+        .build()
+        .context("Invalid search pattern for built-in rg fallback")
+}
+
+fn glob_to_regex(glob: &str) -> Result<(bool, Regex)> {
+    let (negated, pat) = match glob.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, glob),
+    };
+    let mut regex = String::with_capacity(pat.len() * 2 + 2);
+    regex.push('^');
+    let mut chars = pat.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => {
+                if chars.peek() == Some(&'*') {
+                    chars.next();
+                    if chars.peek() == Some(&'/') {
+                        chars.next();
+                        regex.push_str("(?:.*/)?");
+                    } else {
+                        regex.push_str(".*");
+                    }
+                } else {
+                    regex.push_str("[^/]*");
+                }
+            },
+            '?' => regex.push_str("[^/]"),
+            '{' => {
+                regex.push_str("(?:");
+                for inner in chars.by_ref() {
+                    match inner {
+                        '}' => break,
+                        ',' => regex.push('|'),
+                        '.' | '+' | '^' | '$' | '(' | ')' | '|' | '\\' => {
+                            regex.push('\\');
+                            regex.push(inner);
+                        },
+                        other => regex.push(other),
+                    }
+                }
+                regex.push(')');
+            },
+            '[' => {
+                regex.push('[');
+                for inner in chars.by_ref() {
+                    regex.push(inner);
+                    if inner == ']' {
+                        break;
+                    }
+                }
+            },
+            '.' | '+' | '^' | '$' | '(' | ')' | '|' | '\\' => {
+                regex.push('\\');
+                regex.push(c);
+            },
+            other => regex.push(other),
+        }
+    }
+    regex.push('$');
+    let compiled = Regex::new(&regex).context("Failed to compile glob pattern")?;
+    Ok((negated, compiled))
+}
+
+fn matches_file_type(path: &Path, file_type: &str) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let ext = ext.to_ascii_lowercase();
+    match file_type.to_ascii_lowercase().as_str() {
+        "rust" | "rs" => ext == "rs",
+        "py" | "python" => matches!(ext.as_str(), "py" | "pyi"),
+        "js" | "javascript" => matches!(ext.as_str(), "js" | "jsx" | "mjs" | "cjs"),
+        "ts" | "typescript" => matches!(ext.as_str(), "ts" | "tsx" | "mts" | "cts"),
+        "go" => ext == "go",
+        "java" => ext == "java",
+        "c" => matches!(ext.as_str(), "c" | "h"),
+        "cpp" | "cxx" => matches!(ext.as_str(), "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx"),
+        "json" => ext == "json",
+        "toml" => ext == "toml",
+        "yaml" | "yml" => matches!(ext.as_str(), "yaml" | "yml"),
+        "md" | "markdown" => matches!(ext.as_str(), "md" | "markdown"),
+        "sh" | "bash" => matches!(ext.as_str(), "sh" | "bash" | "zsh"),
+        "html" => matches!(ext.as_str(), "html" | "htm"),
+        "css" => ext == "css",
+        "sql" => ext == "sql",
+        "xml" => ext == "xml",
+        "rb" | "ruby" => ext == "rb",
+        other => ext == other,
+    }
+}
+
+fn matches_glob(path: &Path, glob: &(bool, Regex)) -> bool {
+    let (negated, regex) = glob;
+    let path_str = path.to_string_lossy();
+    let filename = path.file_name().map(|s| s.to_string_lossy());
+    let matched =
+        regex.is_match(&path_str) || filename.as_deref().is_some_and(|f| regex.is_match(f));
+    if *negated { !matched } else { matched }
+}
+
+fn is_hidden_entry(path: &Path, root: &Path) -> bool {
+    if path == root {
+        return false;
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with('.'))
+}
+
+fn search_file_fallback(
+    path: &Path,
+    regex: &Regex,
+    args: &RgArgs,
+    out: &mut String,
+    total_matches: &mut usize,
+) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if !meta.is_file() || meta.len() > FALLBACK_MAX_FILE_BYTES {
+        return;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return;
+    };
+    let Ok(content) = String::from_utf8(bytes) else {
+        return; // Skip binary / non-UTF-8 files
+    };
+
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return;
+    }
+
+    let max_per_file = args.max_count.unwrap_or(usize::MAX);
+    let mut matched_indices = Vec::new();
+    if args.multiline {
+        let mut line_starts = Vec::with_capacity(lines.len());
+        let mut offset = 0usize;
+        for line in content.split_inclusive('\n') {
+            line_starts.push(offset);
+            offset += line.len();
+        }
+        for m in regex.find_iter(&content) {
+            if matched_indices.len() >= max_per_file {
+                break;
+            }
+            let idx = line_starts
+                .partition_point(|&start| start <= m.start())
+                .saturating_sub(1);
+            if matched_indices.last() != Some(&idx) {
+                matched_indices.push(idx);
+            }
+        }
+    } else {
+        for (idx, line) in lines.iter().enumerate() {
+            if matched_indices.len() >= max_per_file {
+                break;
+            }
+            if regex.is_match(line) {
+                matched_indices.push(idx);
+            }
+        }
+    }
+
+    if matched_indices.is_empty() {
+        return;
+    }
+
+    let (before_ctx, after_ctx) = match args.context {
+        Some(c) => (c, c),
+        None => (
+            args.before_context.unwrap_or(0),
+            args.after_context.unwrap_or(0),
+        ),
+    };
+
+    // Map line index -> true if match line, false if context line.
+    let mut emitted: BTreeMap<usize, bool> = BTreeMap::new();
+    for &idx in &matched_indices {
+        let start = idx.saturating_sub(before_ctx);
+        let end = (idx + after_ctx).min(lines.len() - 1);
+        for i in start..=end {
+            let entry = emitted.entry(i).or_insert(false);
+            if i == idx {
+                *entry = true;
+            }
+        }
+    }
+
+    let path_display = path.display();
+    let has_context = before_ctx > 0 || after_ctx > 0;
+    let mut prev_idx: Option<usize> = None;
+    for (idx, is_match) in emitted {
+        if has_context
+            && let Some(prev) = prev_idx
+            && idx > prev + 1
+        {
+            out.push_str("--\n");
+        }
+        let sep = if is_match { ':' } else { '-' };
+        out.push_str(&format!("{path_display}:{}{sep}{}\n", idx + 1, lines[idx]));
+        if is_match {
+            *total_matches += 1;
+        }
+        prev_idx = Some(idx);
+        if out.len() > MAX_OUTPUT_BYTES + 1024 {
+            break;
+        }
+    }
+}
+
+fn fallback_search(args: &RgArgs, search_path: &Path) -> Result<(String, usize)> {
+    let regex = build_fallback_regex(args)?;
+    let glob_filter = args.glob.as_deref().map(glob_to_regex).transpose()?;
+
+    let mut out = String::new();
+    let mut total_matches = 0usize;
+
+    if search_path.is_file() {
+        search_file_fallback(search_path, &regex, args, &mut out, &mut total_matches);
+        return Ok((out, total_matches));
+    }
+
+    let walker = WalkDir::new(search_path).into_iter().filter_entry(|entry| {
+        let path = entry.path();
+        if path == search_path {
+            return true;
+        }
+        let is_git_dir = entry.file_type().is_dir() && entry.file_name().to_str() == Some(".git");
+        if is_git_dir && !(args.hidden && args.no_ignore) {
+            return false;
+        }
+        if !args.hidden && is_hidden_entry(path, search_path) {
+            return false;
+        }
+        true
+    });
+
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if let Some(ref file_type) = args.file_type
+            && !matches_file_type(path, file_type)
+        {
+            continue;
+        }
+        if let Some(ref glob) = glob_filter
+            && !matches_glob(path, glob)
+        {
+            continue;
+        }
+        search_file_fallback(path, &regex, args, &mut out, &mut total_matches);
+        if out.len() > MAX_OUTPUT_BYTES + 1024 {
+            break;
+        }
+    }
+
+    Ok((out, total_matches))
 }
 
 #[cfg(test)]
@@ -417,5 +724,72 @@ mod tests {
         assert!(args_vec.contains(&"2".into()));
         assert!(args_vec.contains(&"-A".into()));
         assert!(args_vec.contains(&"5".into()));
+    }
+
+    #[tokio::test]
+    async fn test_fallback_when_rg_binary_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("main.rs"),
+            "fn alpha() {}\nfn beta_target() {\n    let x = 1;\n}\nfn gamma() {}\n",
+        )
+        .unwrap();
+        fs::write(src_dir.join("notes.txt"), "beta_target in text file\n").unwrap();
+        fs::write(dir.path().join(".hidden.rs"), "beta_target hidden\n").unwrap();
+
+        let tool = RgTool::new()
+            .with_root(dir.path())
+            .with_program("__nonexistent_rg_binary_for_test__");
+
+        // Basic search with file_type filter and context
+        let result = tool
+            .execute(serde_json::json!({
+                "pattern": "beta_target",
+                "type": "rust",
+                "context": 1
+            }))
+            .await
+            .unwrap();
+        assert!(result.success);
+        let parsed: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(parsed["success"], true);
+        assert_eq!(parsed["match_count"], 1);
+        let out = parsed["output"].as_str().unwrap();
+        assert!(out.contains("main.rs:2:fn beta_target() {"), "{out}");
+        assert!(out.contains("main.rs:1-fn alpha() {}"), "{out}");
+        assert!(out.contains("main.rs:3-    let x = 1;"), "{out}");
+        assert!(!out.contains("notes.txt"), "{out}");
+        assert!(!out.contains(".hidden.rs"), "{out}");
+
+        // Hidden search enabled + case insensitive + glob
+        let hidden_res = tool
+            .execute(serde_json::json!({
+                "pattern": "BETA_TARGET",
+                "case_insensitive": true,
+                "glob": "*.rs",
+                "hidden": true
+            }))
+            .await
+            .unwrap();
+        let parsed_hidden: Value = serde_json::from_str(&hidden_res.output).unwrap();
+        assert_eq!(parsed_hidden["match_count"], 2);
+        let hidden_out = parsed_hidden["output"].as_str().unwrap();
+        assert!(
+            hidden_out.contains(".hidden.rs:1:beta_target hidden"),
+            "{hidden_out}"
+        );
+
+        // No matches returns success with "No matches found."
+        let empty_res = tool
+            .execute(serde_json::json!({
+                "pattern": "does_not_exist_anywhere"
+            }))
+            .await
+            .unwrap();
+        let parsed_empty: Value = serde_json::from_str(&empty_res.output).unwrap();
+        assert_eq!(parsed_empty["match_count"], 0);
+        assert_eq!(parsed_empty["output"], "No matches found.");
     }
 }

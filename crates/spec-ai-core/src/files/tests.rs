@@ -226,6 +226,72 @@ async fn file_edit_counts_matches() {
 }
 
 #[tokio::test]
+async fn file_edit_mismatch_provides_actionable_diagnostics() {
+    let h = harness();
+    fs::write(
+        h.root.join("sample.rs"),
+        "fn first() {\n    let value = 42;\n    println!(\"{value}\");\n}\n",
+    )
+    .unwrap();
+    assert!(h.read("sample.rs", "s").await.success);
+    let p = h.path("sample.rs");
+
+    // 1. Indentation / whitespace mismatch gives trimmed-whitespace match lines.
+    let ws_err = h
+        .edit(
+            json!({
+                "path": p,
+                "old_string": "  let value = 42;\n  println!(\"{value}\");",
+                "new_string": "    let value = 99;"
+            }),
+            "s",
+            "r",
+        )
+        .await;
+    let ws_msg = error(&ws_err);
+    assert!(ws_msg.contains("0 matches"), "{ws_msg}");
+    assert!(ws_msg.contains("4 line(s)"), "{ws_msg}");
+    assert!(ws_msg.contains("trimmed-whitespace match"), "{ws_msg}");
+    assert!(ws_msg.contains("lines 2-3"), "{ws_msg}");
+    assert!(ws_msg.contains("L2:     let value = 42;"), "{ws_msg}");
+
+    // 2. Slight content typo gives closest matching line with surrounding context.
+    let near_err = h
+        .edit(
+            json!({
+                "path": p,
+                "old_string": "    let value = 43;",
+                "new_string": "    let value = 99;"
+            }),
+            "s",
+            "r",
+        )
+        .await;
+    let near_msg = error(&near_err);
+    assert!(near_msg.contains("0 matches"), "{near_msg}");
+    assert!(near_msg.contains("Closest match near line 2"), "{near_msg}");
+    assert!(near_msg.contains("L2:     let value = 42;"), "{near_msg}");
+
+    // 3. CRLF vs LF mismatch is called out explicitly.
+    fs::write(h.root.join("crlf.txt"), "alpha\r\nbeta\r\n").unwrap();
+    assert!(h.read("crlf.txt", "s").await.success);
+    let crlf_err = h
+        .edit(
+            json!({
+                "path": h.path("crlf.txt"),
+                "old_string": "alpha\nbeta",
+                "new_string": "gamma"
+            }),
+            "s",
+            "r",
+        )
+        .await;
+    let crlf_msg = error(&crlf_err);
+    assert!(crlf_msg.contains("0 matches"), "{crlf_msg}");
+    assert!(crlf_msg.contains("CRLF/LF"), "{crlf_msg}");
+}
+
+#[tokio::test]
 async fn injected_replace_failure_leaves_the_original_intact() {
     let h = harness();
     fs::write(h.root.join("a.txt"), "original").unwrap();

@@ -521,17 +521,19 @@ impl AgentCore {
                 Ok(response) => response,
                 Err(error) => {
                     #[cfg(feature = "openai")]
-                    if tool_validation_retries < 2 && Self::is_tool_validation_error(&error) {
+                    if tool_validation_retries < Self::MAX_TOOL_USE_RETRIES
+                        && Self::is_tool_validation_error(&error)
+                    {
                         tool_validation_retries += 1;
+                        warn!(
+                            retry = tool_validation_retries,
+                            max_retries = Self::MAX_TOOL_USE_RETRIES,
+                            error = %error,
+                            "Provider returned tool_use_failed; retrying with format-repair nudge"
+                        );
                         // Never parse or execute the provider's failed_generation.
                         // A fresh call uses the same approval and safety checks.
-                        prompt.push_str(
-                            "\n\nTOOL_VALIDATION_ERROR: The provider rejected your tool call. \
-                                 No tools from that response were executed. Use only the exact \
-                                 function names and argument schemas in request.tools. Do not \
-                                 invent tools, namespaces, or dotted method names. Correct the \
-                                 call and continue the user's task.",
-                        );
+                        prompt.push_str(Self::TOOL_USE_FAILED_NUDGE);
                         continue;
                     }
                     let mut cortex_outcome = state.cortex_outcome;
@@ -991,16 +993,30 @@ impl AgentCore {
     }
 
     #[cfg(feature = "openai")]
+    const MAX_TOOL_USE_RETRIES: usize = 2;
+
+    #[cfg(feature = "openai")]
+    const TOOL_USE_FAILED_NUDGE: &'static str = "\n\nTOOL_VALIDATION_ERROR: The provider rejected \
+        your tool call (tool_use_failed). No tools from that response were executed. Use only the \
+        exact function names and argument schemas in request.tools, and ensure tool arguments are \
+        valid, properly escaped JSON (for large edits, prefer file_write instead of a large \
+        file_edit payload). Do not invent tools, namespaces, or dotted method names. Correct the \
+        call and continue the user's task.";
+
+    #[cfg(feature = "openai")]
     fn is_tool_validation_error(error: &anyhow::Error) -> bool {
         use async_openai::error::OpenAIError;
-        matches!(
-            error.downcast_ref::<OpenAIError>(),
-            Some(OpenAIError::ApiError(response))
-                if response.status_code.as_u16() == 400
-                    && response.api_error.code.as_deref() == Some("tool_use_failed")
-                    && response.api_error.message.to_ascii_lowercase()
-                        .contains("tool call validation failed")
-        )
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<OpenAIError>())
+            .is_some_and(|openai_err| {
+                matches!(
+                    openai_err,
+                    OpenAIError::ApiError(response)
+                        if response.status_code.as_u16() == 400
+                            && response.api_error.code.as_deref() == Some("tool_use_failed")
+                )
+            })
     }
 
     async fn generate_interactive_response(
@@ -1126,49 +1142,75 @@ impl AgentCore {
         let recalled_messages = recall_result.messages;
 
         // Step 2: Build prompt with context
+        #[cfg(feature = "openai")]
+        let mut prompt = self.build_prompt(input, &recalled_messages).await?;
+        #[cfg(not(feature = "openai"))]
         let prompt = self.build_prompt(input, &recalled_messages).await?;
 
         // Step 3: Start streaming from the provider. Do this before mutating
         // conversation state so callers can safely fall back to non-streaming
         // generation if the provider cannot start a stream.
         let generation_config = safety.clamp_generation_config(&self.build_generation_config());
-        if let Err(hit) = safety.record_model_call(&prompt) {
-            let user_message_id = self
-                .store_message_with_embedding(MessageRole::User, input, None, embedding.as_deref())
-                .await?;
-            self.conversation_history.push(Message {
-                id: user_message_id,
-                session_id: self.session_id.clone(),
-                role: MessageRole::User,
-                content: input.to_string(),
-                created_at: Utc::now(),
-            });
+        #[cfg(feature = "openai")]
+        let mut tool_validation_retries = 0;
+        let stream = loop {
+            if let Err(hit) = safety.record_model_call(&prompt) {
+                let user_message_id = self
+                    .store_message_with_embedding(
+                        MessageRole::User,
+                        input,
+                        None,
+                        embedding.as_deref(),
+                    )
+                    .await?;
+                self.conversation_history.push(Message {
+                    id: user_message_id,
+                    session_id: self.session_id.clone(),
+                    role: MessageRole::User,
+                    content: input.to_string(),
+                    created_at: Utc::now(),
+                });
 
-            let response = RunSafetyBudget::safety_response(&hit);
-            let stream = futures::stream::iter(vec![
-                Ok(ModelStreamItem::Content(response)),
-                Ok(ModelStreamItem::FinishReason(hit.finish_reason())),
-            ]);
-            return Ok(Box::pin(stream));
-        }
+                let response = RunSafetyBudget::safety_response(&hit);
+                let stream = futures::stream::iter(vec![
+                    Ok(ModelStreamItem::Content(response)),
+                    Ok(ModelStreamItem::FinishReason(hit.finish_reason())),
+                ]);
+                return Ok(Box::pin(stream));
+            }
 
-        let stream = match self
-            .provider
-            .stream_with_attachments(&prompt, attachments, &generation_config)
-            .await
-        {
-            Ok(stream) => stream,
-            Err(error) => {
-                self.finish_cortex_turn(
-                    cortex::TurnOutcome {
-                        provider_error: true,
-                        ..Default::default()
-                    },
-                    "main",
-                )
-                .await;
-                return Err(error).context("Failed to start streaming response from model");
-            },
+            match self
+                .provider
+                .stream_with_attachments(&prompt, attachments, &generation_config)
+                .await
+            {
+                Ok(stream) => break stream,
+                Err(error) => {
+                    #[cfg(feature = "openai")]
+                    if tool_validation_retries < Self::MAX_TOOL_USE_RETRIES
+                        && Self::is_tool_validation_error(&error)
+                    {
+                        tool_validation_retries += 1;
+                        warn!(
+                            retry = tool_validation_retries,
+                            max_retries = Self::MAX_TOOL_USE_RETRIES,
+                            error = %error,
+                            "Provider returned tool_use_failed starting stream; retrying with format-repair nudge"
+                        );
+                        prompt.push_str(Self::TOOL_USE_FAILED_NUDGE);
+                        continue;
+                    }
+                    self.finish_cortex_turn(
+                        cortex::TurnOutcome {
+                            provider_error: true,
+                            ..Default::default()
+                        },
+                        "main",
+                    )
+                    .await;
+                    return Err(error).context("Failed to start streaming response from model");
+                },
+            }
         };
 
         self.streaming_prompt = Some(prompt);

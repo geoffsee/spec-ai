@@ -162,6 +162,134 @@ async fn corrected_tool_call_still_requires_explicit_approval() {
     }
 }
 
+#[cfg(feature = "openai")]
+struct GroqToolUseFailureProvider {
+    calls: std::sync::atomic::AtomicUsize,
+    failures: usize,
+    wrap_context: bool,
+}
+
+#[cfg(feature = "openai")]
+impl GroqToolUseFailureProvider {
+    fn tool_use_failed_error(&self) -> anyhow::Error {
+        let err: anyhow::Error = async_openai::error::OpenAIError::ApiError(
+            async_openai::error::ApiErrorResponse {
+                status_code: "400".parse().unwrap(),
+                api_error: async_openai::error::ApiError {
+                    message: "Failed to call a function. Please adjust your prompt. See 'failed_generation' for more details.".into(),
+                    r#type: Some("invalid_request_error".into()),
+                    param: None,
+                    code: Some("tool_use_failed".into()),
+                },
+            },
+        )
+        .into();
+        if self.wrap_context {
+            err.context("OpenAI API error")
+        } else {
+            err
+        }
+    }
+}
+
+#[cfg(feature = "openai")]
+#[async_trait]
+impl ModelProvider for GroqToolUseFailureProvider {
+    async fn generate(&self, prompt: &str, _: &GenerationConfig) -> Result<ModelResponse> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if call < self.failures {
+            return Err(self.tool_use_failed_error());
+        }
+        if self.failures > 0 {
+            assert!(prompt.contains("TOOL_VALIDATION_ERROR"), "{prompt}");
+            assert!(prompt.contains("valid, properly escaped JSON"), "{prompt}");
+            assert!(prompt.contains("file_write"), "{prompt}");
+        }
+        Ok(ModelResponse {
+            content: "Recovered.".into(),
+            model: "openai/gpt-oss-120b".into(),
+            usage: None,
+            reasoning: None,
+            finish_reason: Some("stop".into()),
+            tool_calls: None,
+        })
+    }
+
+    async fn stream(
+        &self,
+        prompt: &str,
+        _: &GenerationConfig,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ModelStreamItem>> + Send>>> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if call < self.failures {
+            return Err(self.tool_use_failed_error());
+        }
+        if self.failures > 0 {
+            assert!(prompt.contains("TOOL_VALIDATION_ERROR"), "{prompt}");
+            assert!(prompt.contains("valid, properly escaped JSON"), "{prompt}");
+        }
+        Ok(Box::pin(stream::iter(vec![
+            Ok(ModelStreamItem::Content("Stream recovered.".into())),
+            Ok(ModelStreamItem::FinishReason("stop".into())),
+        ])))
+    }
+
+    fn metadata(&self) -> ProviderMetadata {
+        MultiStepProvider.metadata()
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::OpenAI
+    }
+}
+
+#[cfg(feature = "openai")]
+#[tokio::test]
+async fn groq_tool_use_failed_retries_non_streaming_and_streaming_paths() {
+    use futures::StreamExt;
+
+    // Non-streaming with wrapped context and Groq's "Failed to call a function" message.
+    let (mut agent, _dir) = create_test_agent("groq-non-stream-retry");
+    let provider = Arc::new(GroqToolUseFailureProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        failures: 2,
+        wrap_context: true,
+    });
+    agent.provider = provider.clone();
+    let output = agent.run_step("Edit file").await.unwrap();
+    assert_eq!(output.response, "Recovered.");
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    // Streaming path recovers within the 2-retry bound.
+    let (mut agent, _dir) = create_test_agent("groq-stream-retry-ok");
+    let provider = Arc::new(GroqToolUseFailureProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        failures: 2,
+        wrap_context: true,
+    });
+    agent.provider = provider.clone();
+    let mut stream = agent.run_step_streaming("Edit file").await.unwrap();
+    let mut text = String::new();
+    while let Some(item) = stream.next().await {
+        if let Ok(ModelStreamItem::Content(chunk)) = item {
+            text.push_str(&chunk);
+        }
+    }
+    assert_eq!(text, "Stream recovered.");
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    // Streaming path stops retrying after 2 retries (3 total attempts).
+    let (mut agent, _dir) = create_test_agent("groq-stream-retry-exhausted");
+    let provider = Arc::new(GroqToolUseFailureProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        failures: 5,
+        wrap_context: false,
+    });
+    agent.provider = provider.clone();
+    assert!(agent.run_step_streaming("Edit file").await.is_err());
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
 #[async_trait]
 impl ModelProvider for MultiStepProvider {
     async fn generate(&self, prompt: &str, _: &GenerationConfig) -> Result<ModelResponse> {

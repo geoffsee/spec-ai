@@ -341,15 +341,16 @@ cargo test-doc
 ```
 
 Use `cargo fmt-check` to check formatting and `cargo fmt --all` to apply it.
-`cargo test-ci` runs the workspace's all-feature, all-target nextest suite
+`cargo test-ci` runs the workspace's default-feature, all-target nextest suite
 without interactive progress or input handling. It does not stop at the first
 failure or retry failed tests. JUnit results are written to
 `target/nextest/ci/results.xml`. Doctests run separately because nextest does
 not support them. Tests marked ignored still require their documented
 terminal, model, or other external resources.
 
-All-feature checks build bundled DuckDB and optional native integrations.
-You need a C/C++ toolchain; on Linux, audio and ZeroMQ integrations may also
+Workspace checks link system DuckDB by default (`bundled` DuckDB is opt-in via
+`--features bundled` for standalone release and SDK artifacts). You need a
+C/C++ toolchain; on Linux, audio and ZeroMQ integrations may also
 require development packages (for example, `libasound2-dev`, `libzmq3-dev`,
 and `pkg-config`). macOS speech support builds its Metal-backed dependency.
 The shared Cargo configuration requests downloaded ONNX Runtime binaries.

@@ -1,11 +1,11 @@
 # Cargo build configuration
 [alias]
-lint = "clippy --locked --workspace --all-targets --all-features -- -D warnings"
+lint = "clippy --locked --workspace --all-targets -- -D warnings"
 fmt-check = "fmt --all -- --check"
-test-all = "test --workspace --all-targets --all-features"
-test-ci = "nextest run --locked --workspace --all-targets --all-features --profile ci --no-capture --hide-progress-bar --no-input-handler --no-pager"
-test-doc = "test --locked --workspace --doc --all-features"
-doc-all = "doc --workspace --all-features --no-deps"
+test-all = "test --workspace --all-targets"
+test-ci = "nextest run --locked --workspace --all-targets --profile ci --no-capture --hide-progress-bar --no-input-handler --no-pager"
+test-doc = "test --locked --workspace --doc"
+doc-all = "doc --workspace --no-deps"
 
 [env]
 # Configure ort-sys to download ONNX Runtime instead of expecting system libraries

@@ -47,7 +47,7 @@ fun main() {
 Build the native library and generate Kotlin sources into `sdk/jvm/src/generated/kotlin`:
 
 ```sh
-cargo build -p spec-ai-sdk --lib --bin uniffi-bindgen
+cargo build -p spec-ai-sdk --features bundled --lib --bin uniffi-bindgen
 ./target/debug/uniffi-bindgen generate \
   --library target/debug/libspec_ai_sdk.dylib \
   --language kotlin \

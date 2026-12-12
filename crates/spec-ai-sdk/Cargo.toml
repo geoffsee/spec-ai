@@ -14,10 +14,13 @@ crate-type = ["cdylib", "rlib"]
 name = "uniffi-bindgen"
 path = "src/bin/uniffi_bindgen.rs"
 
+[features]
+default = []
+bundled = ["spec-ai-core/bundled"]
+
 [dependencies]
 anon-telemetry = { workspace = true }
 spec-ai-core = { workspace = true, default-features = false, features = [
-    "bundled",
     "speech",
     "openai",
     "anthropic",

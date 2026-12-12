@@ -216,8 +216,16 @@ impl CortexSidecar {
         let snapshot = config
             .snapshot_dir
             .as_ref()
+            .map(|dir| dir.join(format!("{safe_name}.cortex.zst")));
+        let legacy_snapshot = config
+            .snapshot_dir
+            .as_ref()
             .map(|dir| dir.join(format!("{safe_name}.cortex.json")));
-        let observer = if let Some(path) = snapshot.as_ref().filter(|p| p.exists()) {
+        let load_path = snapshot
+            .as_ref()
+            .filter(|p| p.exists())
+            .or_else(|| legacy_snapshot.as_ref().filter(|p| p.exists()));
+        let observer = if let Some(path) = load_path {
             match CortexObserver::load(path) {
                 Ok(observer) if observer.config() == &config.observer => observer,
                 result => {
@@ -720,7 +728,7 @@ mod tests {
         let mut sidecar =
             CortexSidecar::new(CortexMode::Observe, config.clone(), "profile").unwrap();
         sidecar.save_snapshot().await;
-        let path = dir.path().join("profile.cortex.json");
+        let path = dir.path().join("profile.cortex.zst");
         assert!(path.exists());
         assert!(CortexSidecar::new(CortexMode::Observe, config.clone(), "profile").is_ok());
         std::fs::write(&path, "invalid snapshot").unwrap();
@@ -728,6 +736,29 @@ mod tests {
         let mut changed = config;
         changed.observer.seed += 1;
         assert!(CortexSidecar::new(CortexMode::Observe, changed, "profile").is_ok());
+    }
+
+    #[tokio::test]
+    async fn snapshot_migrates_from_legacy_json_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("profile.cortex.json");
+        let zst_path = dir.path().join("profile.cortex.zst");
+
+        let config = CortexConfig {
+            snapshot_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        // Save a valid snapshot at the legacy `.cortex.json` path to verify
+        // fallback loading and migration to `.cortex.zst` on the next save.
+        let observer = CortexObserver::new(config.observer.clone()).unwrap();
+        observer.save(&legacy_path).unwrap();
+        assert!(legacy_path.exists());
+        assert!(!zst_path.exists());
+
+        let mut sidecar =
+            CortexSidecar::new(CortexMode::Observe, config.clone(), "profile").unwrap();
+        sidecar.save_snapshot().await;
+        assert!(zst_path.exists());
     }
     use crate::config::agent::{CortexConfig, CortexMode, CortexOutcomeWeights};
     use spec_ai_neocortex::CortexSignals;

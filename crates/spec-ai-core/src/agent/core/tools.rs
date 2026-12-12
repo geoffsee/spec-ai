@@ -371,14 +371,78 @@ impl AgentCore {
             .await
     }
 
+    fn resolve_tool_args_for_working_dir<'a>(
+        &self,
+        tool_name: &str,
+        args: &'a Value,
+    ) -> std::borrow::Cow<'a, Value> {
+        let Some(cwd) = self.working_dir.as_deref() else {
+            return std::borrow::Cow::Borrowed(args);
+        };
+        let Some(obj) = args.as_object() else {
+            return std::borrow::Cow::Borrowed(args);
+        };
+
+        let rewrite_key = |key: &str, default_to_cwd: bool| -> Option<Value> {
+            match obj.get(key).and_then(Value::as_str) {
+                Some(raw) if !raw.trim().is_empty() => {
+                    let candidate = std::path::Path::new(raw);
+                    if candidate.is_absolute() {
+                        None
+                    } else {
+                        let mut cloned = obj.clone();
+                        cloned.insert(
+                            key.to_string(),
+                            Value::String(cwd.join(candidate).to_string_lossy().into_owned()),
+                        );
+                        Some(Value::Object(cloned))
+                    }
+                },
+                _ if default_to_cwd => {
+                    let mut cloned = obj.clone();
+                    cloned.insert(
+                        key.to_string(),
+                        Value::String(cwd.to_string_lossy().into_owned()),
+                    );
+                    Some(Value::Object(cloned))
+                },
+                _ => None,
+            }
+        };
+
+        let updated = match tool_name {
+            "file_read" | "file_write" | "file_edit" | "file_extract" => {
+                if obj.contains_key("path") {
+                    rewrite_key("path", false)
+                } else if obj.contains_key("file_path") {
+                    rewrite_key("file_path", false)
+                } else {
+                    None
+                }
+            },
+            "grep" | "rg" => rewrite_key("path", true),
+            "search" => rewrite_key("root", true),
+            "shell" | "bash" => rewrite_key("working_dir", true),
+            _ => None,
+        };
+
+        match updated {
+            Some(val) => std::borrow::Cow::Owned(val),
+            None => std::borrow::Cow::Borrowed(args),
+        }
+    }
+
     pub(super) async fn execute_tool_key(
         &self,
         run_id: &str,
         tool_name: &str,
-        args: &Value,
+        raw_args: &Value,
         safety: Option<RunSafetyBudget>,
         invocation: Option<&str>,
     ) -> Result<ToolResult> {
+        let resolved_args = self.resolve_tool_args_for_working_dir(tool_name, raw_args);
+        let args = resolved_args.as_ref();
+
         self.emit_event(RunEvent::ToolCall {
             run_id: run_id.to_string(),
             tool_name: tool_name.to_string(),
@@ -444,7 +508,12 @@ impl AgentCore {
                     )),
                     output_sink,
                     session_id: Some(self.session_id.clone()),
-                    file_root: None,
+                    file_root: self.working_dir.as_ref().map(|cwd| {
+                        self.persistence
+                            .project_root()
+                            .map(std::path::Path::to_path_buf)
+                            .unwrap_or_else(|| cwd.clone())
+                    }),
                 },
             )
             .await;

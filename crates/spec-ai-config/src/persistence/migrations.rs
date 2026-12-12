@@ -93,6 +93,11 @@ const MIGRATIONS: &[Migration] = &[
         filename: "0017_create_a2a_tasks.sql",
         sql: include_str!("migrations/0017_create_a2a_tasks.sql"),
     },
+    Migration {
+        version: 18,
+        filename: "0018_add_session_cwd.sql",
+        sql: include_str!("migrations/0018_add_session_cwd.sql"),
+    },
 ];
 
 pub fn run(conn: &Connection) -> Result<()> {

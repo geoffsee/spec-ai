@@ -125,13 +125,14 @@ struct SessionEntry {
     engine: AsyncMutex<Box<dyn AgentEngine>>,
     active_turn: SyncMutex<Option<Arc<TurnCancellation>>>,
     remembered_permissions: SyncMutex<HashMap<String, bool>>,
+    epoch: u64,
     next_sequence: AtomicU64,
 }
 
 impl SessionEntry {
     fn next_id(&self, prefix: &str) -> String {
         let seq = self.next_sequence.fetch_add(1, Ordering::Relaxed) + 1;
-        format!("{prefix}-{seq}")
+        format!("{prefix}-{}-{seq}", self.epoch)
     }
 
     fn install_turn_cancellation(&self) -> Arc<TurnCancellation> {
@@ -165,6 +166,8 @@ struct ServerState {
     layout: StorageLayout,
     projects: AsyncMutex<HashMap<PathBuf, Arc<SharedProject>>>,
     sessions: SyncMutex<HashMap<String, Arc<SessionEntry>>>,
+    session_ops: SyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    next_entry_epoch: AtomicU64,
 }
 
 impl ServerState {
@@ -175,7 +178,48 @@ impl ServerState {
             layout,
             projects: AsyncMutex::new(HashMap::new()),
             sessions: SyncMutex::new(HashMap::new()),
+            session_ops: SyncMutex::new(HashMap::new()),
+            next_entry_epoch: AtomicU64::new(1),
         })
+    }
+
+    fn next_epoch(&self) -> u64 {
+        self.next_entry_epoch.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn acquire_session_op_gate(&self, session_id: &str) -> Arc<AsyncMutex<()>> {
+        self.session_ops
+            .lock()
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    fn cleanup_session_op_gate(&self, session_id: &str, gate: Arc<AsyncMutex<()>>) {
+        let mut ops = self.session_ops.lock();
+        drop(gate);
+        if ops
+            .get(session_id)
+            .is_some_and(|existing| Arc::strong_count(existing) == 1)
+        {
+            ops.remove(session_id);
+        }
+    }
+
+    async fn maybe_release_project(&self, root: &Path) {
+        let mut projects = self.projects.lock().await;
+        let has_session = self
+            .sessions
+            .lock()
+            .values()
+            .any(|entry| entry.project.root == root);
+        if !has_session
+            && projects
+                .get(root)
+                .is_some_and(|proj| Arc::strong_count(proj) == 1)
+        {
+            projects.remove(root);
+        }
     }
 
     fn validate_cwd(cwd: &Path, require_existing_dir: bool) -> Result<PathBuf, Error> {
@@ -346,16 +390,23 @@ impl ServerState {
         session_id: &str,
         cwd: &Path,
         mcp_servers: &[v1::McpServer],
+        is_new_session: bool,
     ) -> Result<Box<dyn AgentEngine>, Error> {
         let (agent_name, profile) = self
             .select_agent_profile(&project.persistence, cwd)
             .map_err(|err| Error::internal_error().data(format!("{err:#}")))?;
 
-        let record = project
+        let existing_record = project
             .persistence
             .ensure_session(session_id, Some(&agent_name))
             .map_err(|err| Error::internal_error().data(format!("{err:#}")))?;
-        let _ = project.store.publish_session(&record);
+
+        let rollback_on_err = |err: Error| -> Error {
+            if is_new_session {
+                let _ = project.persistence.delete_session_record(session_id);
+            }
+            err
+        };
 
         let mut config = self.options.config.clone();
         config.audio.speak_responses = false;
@@ -380,23 +431,33 @@ impl ServerState {
 
         let mut engine = builder
             .build()
-            .map_err(|err| Error::internal_error().data(format!("{err:#}")))?;
+            .map_err(|err| rollback_on_err(Error::internal_error().data(format!("{err:#}"))))?;
 
         engine
             .configure_jobs(config.clone(), project.jobs.clone())
-            .map_err(|err| Error::internal_error().data(format!("{err:#}")))?;
+            .map_err(|err| rollback_on_err(Error::internal_error().data(format!("{err:#}"))))?;
         engine.set_speak_responses(false);
         engine.set_safety_config(config.safety.clone());
         engine.set_approval_config(config.approval.clone());
         engine.set_approval_override(self.options.approval_override);
         engine.set_usage_purpose(UsagePurpose::Acp);
+        engine.set_working_dir(Some(cwd.to_path_buf()));
 
         let mcp_config = self.build_mcp_config(project, mcp_servers);
         if mcp_config.enabled && !mcp_config.servers.is_empty() {
-            engine
-                .load_mcp(&mcp_config)
-                .await
-                .map_err(|err| Error::internal_error().data(format!("loading MCP: {err:#}")))?;
+            engine.load_mcp(&mcp_config).await.map_err(|err| {
+                rollback_on_err(Error::internal_error().data(format!("loading MCP: {err:#}")))
+            })?;
+        }
+
+        if is_new_session || existing_record.cwd.is_none() {
+            let cwd_str = cwd.to_string_lossy();
+            let _ = project
+                .persistence
+                .set_session_cwd(session_id, Some(cwd_str.as_ref()));
+        }
+        if let Ok(Some(record)) = project.persistence.get_session(session_id) {
+            let _ = project.store.publish_session(&record);
         }
 
         Ok(engine)
@@ -426,10 +487,19 @@ impl ServerState {
     ) -> Result<v1::NewSessionResponse, Error> {
         let cwd = Self::validate_cwd(&request.cwd, true)?;
         let project = self.open_or_get_project(&cwd).await?;
+        let project_root = project.root.clone();
         let session_id = new_session_id();
-        let engine = self
-            .build_engine(&project, &session_id, &cwd, &request.mcp_servers)
-            .await?;
+        let engine = match self
+            .build_engine(&project, &session_id, &cwd, &request.mcp_servers, true)
+            .await
+        {
+            Ok(engine) => engine,
+            Err(err) => {
+                drop(project);
+                self.maybe_release_project(&project_root).await;
+                return Err(err);
+            },
+        };
 
         let entry = Arc::new(SessionEntry {
             session_id: session_id.clone(),
@@ -438,6 +508,7 @@ impl ServerState {
             engine: AsyncMutex::new(engine),
             active_turn: SyncMutex::new(None),
             remembered_permissions: SyncMutex::new(HashMap::new()),
+            epoch: self.next_epoch(),
             next_sequence: AtomicU64::new(0),
         });
         self.sessions.lock().insert(session_id.clone(), entry);
@@ -450,40 +521,58 @@ impl ServerState {
         session_id_wire: &v1::SessionId,
         cwd_raw: &Path,
         mcp_servers: &[v1::McpServer],
-    ) -> Result<(Arc<SessionEntry>, Vec<(MessageRole, i64, String)>), Error> {
+    ) -> Result<Arc<SessionEntry>, Error> {
         let cwd = Self::validate_cwd(cwd_raw, true)?;
         let session_id = session_id_wire.0.as_ref();
         validate_session_id(session_id)
             .map_err(|err| Error::invalid_params().data(format!("{err:#}")))?;
 
         let project = self.open_or_get_project(&cwd).await?;
-        let exists = project
-            .persistence
-            .get_session(session_id)
-            .map_err(|err| Error::internal_error().data(format!("{err:#}")))?
-            .is_some();
+        let project_root = project.root.clone();
+        let exists = match project.persistence.get_session(session_id) {
+            Ok(opt) => opt.is_some(),
+            Err(err) => {
+                drop(project);
+                self.maybe_release_project(&project_root).await;
+                return Err(Error::internal_error().data(format!("{err:#}")));
+            },
+        };
         if !exists {
+            drop(project);
+            self.maybe_release_project(&project_root).await;
             return Err(v1::Error::session_not_found(session_id_wire.clone()).into());
         }
 
-        let mut engine = self
-            .build_engine(&project, session_id, &cwd, mcp_servers)
-            .await?;
-        engine
-            .load_history(HISTORY_REPLAY_LIMIT)
-            .map_err(|err| Error::internal_error().data(format!("{err:#}")))?;
+        let mut engine = match self
+            .build_engine(&project, session_id, &cwd, mcp_servers, false)
+            .await
+        {
+            Ok(engine) => engine,
+            Err(err) => {
+                drop(project);
+                self.maybe_release_project(&project_root).await;
+                return Err(err);
+            },
+        };
 
-        let replay: Vec<(MessageRole, i64, String)> = engine
-            .conversation_history()
-            .iter()
-            .filter(|m| {
-                matches!(
-                    m.role,
-                    MessageRole::User | MessageRole::Assistant | MessageRole::Agent(_)
-                )
-            })
-            .map(|m| (m.role.clone(), m.id, m.content.clone()))
-            .collect();
+        // Cancel and drain any replaced entry's active turn before reading history
+        // so a concurrently finalizing turn cannot commit after `load_history`.
+        let prev_entry = self.sessions.lock().get(session_id).cloned();
+        if let Some(prev) = &prev_entry {
+            prev.cancel_active_turn();
+        }
+        let prev_engine_guard = match &prev_entry {
+            Some(prev) => Some(prev.engine.lock().await),
+            None => None,
+        };
+
+        if let Err(err) = engine.load_history(HISTORY_REPLAY_LIMIT) {
+            drop(prev_engine_guard);
+            drop(prev_entry);
+            drop(project);
+            self.maybe_release_project(&project_root).await;
+            return Err(Error::internal_error().data(format!("{err:#}")));
+        }
 
         let entry = Arc::new(SessionEntry {
             session_id: session_id.to_string(),
@@ -492,6 +581,7 @@ impl ServerState {
             engine: AsyncMutex::new(engine),
             active_turn: SyncMutex::new(None),
             remembered_permissions: SyncMutex::new(HashMap::new()),
+            epoch: self.next_epoch(),
             next_sequence: AtomicU64::new(0),
         });
         if let Some(prev) = self
@@ -501,8 +591,10 @@ impl ServerState {
         {
             prev.cancel_active_turn();
         }
+        drop(prev_engine_guard);
+        drop(prev_entry);
 
-        Ok((entry, replay))
+        Ok(entry)
     }
 
     async fn handle_load_session(
@@ -510,15 +602,21 @@ impl ServerState {
         request: v1::LoadSessionRequest,
         cx: &ConnectionTo<Client>,
     ) -> Result<v1::LoadSessionResponse, Error> {
-        let (_entry, replay) = self
+        let entry = self
             .restore_session_entry(&request.session_id, &request.cwd, &request.mcp_servers)
             .await?;
 
-        for (role, id, content) in replay {
+        let transcript = entry
+            .project
+            .persistence
+            .list_messages(&entry.session_id, i64::MAX)
+            .map_err(|err| Error::internal_error().data(format!("{err:#}")))?;
+
+        for msg in transcript {
             let chunk =
-                v1::ContentChunk::new(v1::ContentBlock::Text(v1::TextContent::new(content)))
-                    .message_id(v1::MessageId::new(format!("history-{id}")));
-            let update = match role {
+                v1::ContentChunk::new(v1::ContentBlock::Text(v1::TextContent::new(msg.content)))
+                    .message_id(v1::MessageId::new(format!("history-{}", msg.id)));
+            let update = match msg.role {
                 MessageRole::User => v1::SessionUpdate::UserMessageChunk(chunk),
                 MessageRole::Assistant | MessageRole::Agent(_) => {
                     v1::SessionUpdate::AgentMessageChunk(chunk)
@@ -538,7 +636,7 @@ impl ServerState {
         &self,
         request: v1::ResumeSessionRequest,
     ) -> Result<v1::ResumeSessionResponse, Error> {
-        let (_entry, _replay) = self
+        let _entry = self
             .restore_session_entry(&request.session_id, &request.cwd, &request.mcp_servers)
             .await?;
         Ok(v1::ResumeSessionResponse::new())
@@ -553,7 +651,10 @@ impl ServerState {
             return Ok(Vec::new());
         }
 
-        let root = resolve_project_root(filter_cwd)
+        let canonical_filter = filter_cwd
+            .canonicalize()
+            .map_err(|err| Error::invalid_params().data(format!("{err:#}")))?;
+        let root = resolve_project_root(&canonical_filter)
             .map_err(|err| Error::invalid_params().data(format!("{err:#}")))?;
         let open_project = { self.projects.lock().await.get(&root).cloned() };
         if let Some(project) = open_project {
@@ -564,13 +665,19 @@ impl ServerState {
             let project_root = project.root.clone();
             return Ok(records
                 .into_iter()
-                .map(|record| {
-                    build_session_info(
-                        record.session_id,
-                        project_root.clone(),
-                        record.title,
-                        record.updated_at_ms,
-                    )
+                .filter_map(|record| {
+                    let session_cwd = record
+                        .cwd
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| project_root.clone());
+                    matches_cwd_filter(&session_cwd, &canonical_filter).then(|| {
+                        build_session_info(
+                            record.session_id,
+                            session_cwd,
+                            record.title,
+                            record.updated_at_ms,
+                        )
+                    })
                 })
                 .collect());
         }
@@ -591,13 +698,16 @@ impl ServerState {
             .map_err(|err| Error::internal_error().data(format!("{err:#}")))?;
         Ok(lookups
             .into_iter()
-            .map(|lookup| {
-                build_session_info(
-                    lookup.session_id,
-                    lookup.project.root,
-                    lookup.title,
-                    lookup.updated_at_ms,
-                )
+            .filter_map(|lookup| {
+                let session_cwd = lookup.cwd.unwrap_or(lookup.project.root);
+                matches_cwd_filter(&session_cwd, &canonical_filter).then(|| {
+                    build_session_info(
+                        lookup.session_id,
+                        session_cwd,
+                        lookup.title,
+                        lookup.updated_at_ms,
+                    )
+                })
             })
             .collect())
     }
@@ -633,7 +743,7 @@ impl ServerState {
                 .map(|lookup| {
                     build_session_info(
                         lookup.session_id,
-                        lookup.project.root,
+                        lookup.cwd.unwrap_or(lookup.project.root),
                         lookup.title,
                         lookup.updated_at_ms,
                     )
@@ -680,21 +790,33 @@ impl ServerState {
         let found = locate_session(&self.layout, session_id)
             .map_err(|_| Error::from(v1::Error::session_not_found(request.session_id.clone())))?;
         let project = self.open_or_get_project(&found.project.root).await?;
-        if project
-            .persistence
-            .get_session(session_id)
-            .map_err(|err| Error::internal_error().data(format!("{err:#}")))?
-            .is_none()
-        {
+        let project_root = project.root.clone();
+        let exists = match project.persistence.get_session(session_id) {
+            Ok(opt) => opt.is_some(),
+            Err(err) => {
+                drop(project);
+                self.maybe_release_project(&project_root).await;
+                return Err(Error::internal_error().data(format!("{err:#}")));
+            },
+        };
+        if !exists {
+            drop(project);
+            self.maybe_release_project(&project_root).await;
             return Err(v1::Error::session_not_found(request.session_id).into());
         }
-        project
+        if let Err(err) = project
             .persistence
             .set_session_title(session_id, Some(&normalized))
-            .map_err(|err| Error::internal_error().data(format!("{err:#}")))?;
+        {
+            drop(project);
+            self.maybe_release_project(&project_root).await;
+            return Err(Error::internal_error().data(format!("{err:#}")));
+        }
         if let Ok(Some(record)) = project.persistence.get_session(session_id) {
             let _ = project.store.publish_session(&record);
         }
+        drop(project);
+        self.maybe_release_project(&project_root).await;
         Ok(v1::SetSessionTitleResponse::new(normalized))
     }
 
@@ -710,49 +832,73 @@ impl ServerState {
         let Some(entry) = removed else {
             return Err(v1::Error::session_not_found(request.session_id).into());
         };
+        let project_root = entry.project.root.clone();
         entry.cancel_active_turn();
         let _ = entry.project.persistence.mark_session_exit(session_id);
         if let Ok(Some(record)) = entry.project.persistence.get_session(session_id) {
             let _ = entry.project.store.publish_session(&record);
         }
         let _ = entry.project.persistence.checkpoint();
+        drop(entry);
+        self.maybe_release_project(&project_root).await;
         Ok(v1::CloseSessionResponse::new())
     }
 
     fn dispatch_prompt_request(
-        &self,
+        self: &Arc<Self>,
         request: v1::PromptRequest,
         responder: Responder<v1::PromptResponse>,
         cx: ConnectionTo<Client>,
     ) -> Result<(), Error> {
         let session_id_str = request.session_id.0.as_ref();
-        validate_session_id(session_id_str)
-            .map_err(|err| Error::invalid_params().data(format!("{err:#}")))?;
-
-        let Some(entry) = self.sessions.lock().get(session_id_str).cloned() else {
-            return responder
-                .respond_with_error(v1::Error::session_not_found(request.session_id).into());
-        };
+        if let Err(err) = validate_session_id(session_id_str) {
+            return responder.respond_with_error(Error::invalid_params().data(format!("{err:#}")));
+        }
 
         let converted = match extract_prompt_input(&request.prompt) {
             Ok(prompt) => prompt,
             Err(err) => return responder.respond_with_error(err),
         };
 
-        // Install the cancellation token synchronously inside the dispatch loop
-        // before spawning, so a subsequent `session/cancel` notification cannot race.
-        let turn_cancel = entry.install_turn_cancellation();
+        // Fast path: if the session is already registered, install the cancellation token
+        // synchronously inside the dispatch loop so an immediate `session/cancel` cannot race.
+        // If a pipelined `session/load` or `session/resume` for this session_id is still
+        // initializing in the background, await its per-session op gate in the spawned task.
+        let ready = self
+            .sessions
+            .lock()
+            .get(session_id_str)
+            .cloned()
+            .map(|entry| {
+                let token = entry.install_turn_cancellation();
+                (entry, token)
+            });
+        let pending_gate = if ready.is_none() {
+            Some(self.acquire_session_op_gate(session_id_str))
+        } else {
+            None
+        };
+
+        let state = self.clone();
         let session_id_wire = request.session_id;
         let spawned_cx = cx.clone();
 
         cx.spawn(run_spawned_prompt_turn(
-            entry,
+            state,
+            ready,
+            pending_gate,
             session_id_wire,
             converted,
-            turn_cancel,
             responder,
             spawned_cx,
         ))
+    }
+}
+
+fn matches_cwd_filter(session_cwd: &Path, canonical_filter: &Path) -> bool {
+    match session_cwd.canonicalize() {
+        Ok(canonical) => canonical == canonical_filter,
+        Err(_) => session_cwd == canonical_filter,
     }
 }
 
@@ -768,13 +914,39 @@ fn build_session_info(
 }
 
 async fn run_spawned_prompt_turn(
-    entry: Arc<SessionEntry>,
+    state: Arc<ServerState>,
+    ready: Option<(Arc<SessionEntry>, Arc<TurnCancellation>)>,
+    pending_gate: Option<Arc<AsyncMutex<()>>>,
     session_id_wire: v1::SessionId,
     converted: ConvertedPrompt,
-    turn_cancel: Arc<TurnCancellation>,
     responder: Responder<v1::PromptResponse>,
     cx: ConnectionTo<Client>,
 ) -> Result<(), Error> {
+    let (entry, turn_cancel) = match ready {
+        Some(pair) => pair,
+        None => {
+            let resolved = if let Some(gate) = pending_gate {
+                let guard = gate.lock().await;
+                let sid = session_id_wire.0.as_ref();
+                let found = state.sessions.lock().get(sid).cloned().map(|e| {
+                    let tok = e.install_turn_cancellation();
+                    (e, tok)
+                });
+                drop(guard);
+                state.cleanup_session_op_gate(sid, gate);
+                found
+            } else {
+                None
+            };
+            let Some(pair) = resolved else {
+                return responder
+                    .respond_with_error(v1::Error::session_not_found(session_id_wire).into());
+            };
+            pair
+        },
+    };
+
+    let project_root = entry.project.root.clone();
     let req_cancel = responder.cancellation();
     let execution = execute_prompt_turn(
         &entry,
@@ -786,6 +958,8 @@ async fn run_spawned_prompt_turn(
     )
     .await;
     entry.clear_turn_cancellation(&turn_cancel);
+    drop(entry);
+    state.maybe_release_project(&project_root).await;
 
     match execution {
         Ok(TurnExecution::Completed(stop_reason)) => {
@@ -799,20 +973,12 @@ async fn run_spawned_prompt_turn(
 }
 
 fn should_use_stream_step(engine: &dyn AgentEngine) -> bool {
-    if !engine.supports_streaming() {
-        return false;
-    }
-    if engine
-        .profile()
-        .allowed_tools
-        .as_ref()
-        .is_some_and(Vec::is_empty)
-    {
-        return true;
-    }
-    engine
-        .model_provider()
-        .is_some_and(|provider| matches!(provider.kind().as_str(), "mock" | "ollama"))
+    engine.supports_streaming()
+        && engine
+            .profile()
+            .allowed_tools
+            .as_ref()
+            .is_some_and(Vec::is_empty)
 }
 
 fn maybe_auto_title_session(entry: &SessionEntry, prompt_text: &str) {
@@ -866,6 +1032,17 @@ async fn execute_prompt_turn(
         () = req_cancel.cancelled() => return Ok(TurnExecution::Cancelled),
         guard = entry.engine.lock() => guard,
     };
+
+    if !prompt.images.is_empty() {
+        let supports_images = engine
+            .model_provider()
+            .is_some_and(|provider| provider.supports_images());
+        if !supports_images {
+            return Err(Error::invalid_params().data(
+                "image attachments are not supported by the active model provider or engine",
+            ));
+        }
+    }
 
     maybe_auto_title_session(entry, &prompt.text);
 
@@ -995,15 +1172,32 @@ async fn try_execute_streaming_step(
         return StreamingAttempt::Finished(Ok(TurnExecution::Cancelled));
     }
 
+    let is_cancelled = || turn_cancel.is_cancelled() || req_cancel.is_cancelled();
+    let wait_cancel = async {
+        tokio::select! {
+            biased;
+            () = turn_cancel.cancelled() => {},
+            () = req_cancel.cancelled() => {},
+        }
+    };
+    tokio::pin!(wait_cancel);
+
     match engine
-        .finalize_streaming_step(&accumulated, token_usage, finish_reason)
+        .finalize_streaming_step_with_cancel(
+            &accumulated,
+            token_usage,
+            finish_reason,
+            &is_cancelled,
+            wait_cancel,
+        )
         .await
     {
-        Ok(output) => StreamingAttempt::Finished(Ok(TurnExecution::Completed(map_stop_reason(
-            output.finish_reason.as_deref(),
-        )))),
+        Ok(Some(output)) => StreamingAttempt::Finished(Ok(TurnExecution::Completed(
+            map_stop_reason(output.finish_reason.as_deref()),
+        ))),
+        Ok(None) => StreamingAttempt::Finished(Ok(TurnExecution::Cancelled)),
         Err(err) => {
-            if turn_cancel.is_cancelled() || req_cancel.is_cancelled() {
+            if is_cancelled() {
                 StreamingAttempt::Finished(Ok(TurnExecution::Cancelled))
             } else {
                 StreamingAttempt::Finished(Err(Error::internal_error().data(format!("{err:#}"))))
@@ -1436,57 +1630,101 @@ impl AcpServer {
             .v1()
             .name("spec-ai")
             .on_receive_request(
-                async move |initialize: v1::InitializeRequest, responder, _cx| {
+                async move |_initialize: v1::InitializeRequest, responder, _cx| {
                     let _ = &init_state;
-                    let response = v1::InitializeResponse::new(initialize.protocol_version)
-                        .agent_info(
-                            v1::Implementation::new("spec-ai", env!("CARGO_PKG_VERSION"))
-                                .title("SpecAI"),
-                        )
-                        .agent_capabilities(ServerState::capabilities());
+                    let response = v1::InitializeResponse::new(
+                        agent_client_protocol::schema::ProtocolVersion::V1,
+                    )
+                    .agent_info(
+                        v1::Implementation::new("spec-ai", env!("CARGO_PKG_VERSION"))
+                            .title("SpecAI"),
+                    )
+                    .agent_capabilities(ServerState::capabilities());
                     responder.respond(response)
                 },
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |request: v1::NewSessionRequest, responder, _cx| {
-                    let result = new_session_state.handle_new_session(request).await;
-                    responder.respond_with_result(result)
+                async move |request: v1::NewSessionRequest, responder, cx| {
+                    let state = new_session_state.clone();
+                    cx.spawn(async move {
+                        let result = state.handle_new_session(request).await;
+                        responder.respond_with_result(result)
+                    })
                 },
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
                 async move |request: v1::LoadSessionRequest, responder, cx| {
-                    let result = load_session_state.handle_load_session(request, &cx).await;
-                    responder.respond_with_result(result)
+                    let state = load_session_state.clone();
+                    let sid = request.session_id.0.to_string();
+                    let gate = state.acquire_session_op_gate(&sid);
+                    let spawned_cx = cx.clone();
+                    cx.spawn(async move {
+                        let guard = gate.lock().await;
+                        let result = state.handle_load_session(request, &spawned_cx).await;
+                        drop(guard);
+                        state.cleanup_session_op_gate(&sid, gate);
+                        responder.respond_with_result(result)
+                    })
                 },
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |request: v1::ResumeSessionRequest, responder, _cx| {
-                    let result = resume_session_state.handle_resume_session(request).await;
-                    responder.respond_with_result(result)
+                async move |request: v1::ResumeSessionRequest, responder, cx| {
+                    let state = resume_session_state.clone();
+                    let sid = request.session_id.0.to_string();
+                    let gate = state.acquire_session_op_gate(&sid);
+                    cx.spawn(async move {
+                        let guard = gate.lock().await;
+                        let result = state.handle_resume_session(request).await;
+                        drop(guard);
+                        state.cleanup_session_op_gate(&sid, gate);
+                        responder.respond_with_result(result)
+                    })
                 },
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |request: v1::ListSessionsRequest, responder, _cx| {
-                    let result = list_sessions_state.handle_list_sessions(request).await;
-                    responder.respond_with_result(result)
+                async move |request: v1::ListSessionsRequest, responder, cx| {
+                    let state = list_sessions_state.clone();
+                    cx.spawn(async move {
+                        let result = state.handle_list_sessions(request).await;
+                        responder.respond_with_result(result)
+                    })
                 },
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |request: v1::SetSessionTitleRequest, responder, _cx| {
-                    let result = set_title_state.handle_set_session_title(request).await;
-                    responder.respond_with_result(result)
+                async move |request: v1::SetSessionTitleRequest, responder, cx| {
+                    let state = set_title_state.clone();
+                    let sid = request.session_id.0.to_string();
+                    let gate = state.acquire_session_op_gate(&sid);
+                    cx.spawn(async move {
+                        let guard = gate.lock().await;
+                        let result = state.handle_set_session_title(request).await;
+                        drop(guard);
+                        state.cleanup_session_op_gate(&sid, gate);
+                        responder.respond_with_result(result)
+                    })
                 },
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |request: v1::CloseSessionRequest, responder, _cx| {
-                    let result = close_session_state.handle_close_session(request).await;
-                    responder.respond_with_result(result)
+                async move |request: v1::CloseSessionRequest, responder, cx| {
+                    let state = close_session_state.clone();
+                    let sid = request.session_id.0.to_string();
+                    if let Some(entry) = state.sessions.lock().get(&sid).cloned() {
+                        entry.cancel_active_turn();
+                    }
+                    let gate = state.acquire_session_op_gate(&sid);
+                    cx.spawn(async move {
+                        let guard = gate.lock().await;
+                        let result = state.handle_close_session(request).await;
+                        drop(guard);
+                        state.cleanup_session_op_gate(&sid, gate);
+                        responder.respond_with_result(result)
+                    })
                 },
                 agent_client_protocol::on_receive_request!(),
             )

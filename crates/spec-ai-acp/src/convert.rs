@@ -161,6 +161,7 @@ pub fn extract_tool_locations(
     let Some(raw_path) = args
         .get("path")
         .or_else(|| args.get("file_path"))
+        .or_else(|| args.get("root"))
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.trim().is_empty())
     else {
@@ -173,13 +174,16 @@ pub fn extract_tool_locations(
         cwd.join(candidate)
     };
     let mut loc = v1::ToolCallLocation::new(abs);
-    if let Some(line) = args
-        .get("offset")
-        .or_else(|| args.get("line"))
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|&n| n > 0)
-    {
+    let one_based_line =
+        if let Some(offset) = args.get("offset").and_then(serde_json::Value::as_u64) {
+            offset.checked_add(1).and_then(|n| u32::try_from(n).ok())
+        } else {
+            args.get("line")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+        };
+    if let Some(line) = one_based_line {
         loc = loc.line(line);
     }
     vec![loc]
@@ -286,6 +290,16 @@ mod tests {
             format_tool_title("file_read", &args),
             "file_read: src/main.rs"
         );
+
+        let zero_offset = serde_json::json!({ "path": "src/main.rs", "offset": 0, "limit": 20 });
+        let zero_locs =
+            extract_tool_locations("file_read", &zero_offset, Path::new("/workspace/app"));
+        assert_eq!(zero_locs[0].line, Some(1));
+
+        let nonzero_offset = serde_json::json!({ "path": "src/main.rs", "offset": 41, "limit": 1 });
+        let nonzero_locs =
+            extract_tool_locations("file_read", &nonzero_offset, Path::new("/workspace/app"));
+        assert_eq!(nonzero_locs[0].line, Some(42));
 
         assert_eq!(map_stop_reason(Some("stop")), v1::StopReason::EndTurn);
         assert_eq!(map_stop_reason(Some("length")), v1::StopReason::MaxTokens);

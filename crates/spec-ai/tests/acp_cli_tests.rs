@@ -141,15 +141,22 @@ cortex_mode = "off"
     );
 
     drop(stdin);
-    let output = child.wait_with_output().expect("wait for spec-ai acp exit");
-    assert!(output.status.success(), "{output:?}");
-    // Any remaining stdout bytes before EOF must also be valid JSON-RPC lines.
-    for rest_line in String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-    {
-        let parsed: Value = serde_json::from_str(rest_line)
+    // Drain any remaining stdout bytes through the existing BufReader before EOF
+    // and assert every trailing line is a valid JSON-RPC 2.0 frame.
+    loop {
+        let mut rest_line = String::new();
+        let n = reader.read_line(&mut rest_line).unwrap();
+        if n == 0 {
+            break;
+        }
+        let trimmed = rest_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed: Value = serde_json::from_str(trimmed)
             .unwrap_or_else(|err| panic!("trailing non-JSON-RPC stdout: {rest_line:?} ({err})"));
         assert_eq!(parsed["jsonrpc"], "2.0");
     }
+    let output = child.wait_with_output().expect("wait for spec-ai acp exit");
+    assert!(output.status.success(), "{output:?}");
 }

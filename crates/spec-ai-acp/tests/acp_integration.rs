@@ -714,6 +714,32 @@ struct SlowCancellableMockProvider {
 
 #[async_trait]
 impl ModelProvider for SlowCancellableMockProvider {
+    async fn generate_with_deltas(
+        &self,
+        prompt: &str,
+        _attachments: &[spec_ai_core::agent::ImageAttachment],
+        config: &GenerationConfig,
+        deltas: tokio::sync::mpsc::Sender<String>,
+    ) -> anyhow::Result<ModelResponse> {
+        use futures::StreamExt as _;
+        let mut stream = self.stream(prompt, config).await?;
+        let mut content = String::new();
+        while let Some(item) = stream.next().await {
+            if let ModelStreamItem::Content(chunk) = item? {
+                content.push_str(&chunk);
+                let _ = deltas.send(chunk).await;
+            }
+        }
+        Ok(ModelResponse {
+            content,
+            model: "slow-mock".to_string(),
+            usage: None,
+            finish_reason: Some("stop".to_string()),
+            tool_calls: None,
+            reasoning: None,
+        })
+    }
+
     async fn generate(
         &self,
         _prompt: &str,
@@ -1046,4 +1072,470 @@ async fn allow_always_remembers_tool_decision_and_cancel_interrupts_pending_perm
     .expect("allow_always and cancel-during-permission test timed out");
 
     server_task.abort();
+}
+
+/// Provider that advertises image support and echoes how many image bytes it received.
+struct VisionEchoProvider;
+
+#[async_trait]
+impl ModelProvider for VisionEchoProvider {
+    fn supports_images(&self) -> bool {
+        true
+    }
+
+    async fn generate(
+        &self,
+        prompt: &str,
+        config: &GenerationConfig,
+    ) -> anyhow::Result<ModelResponse> {
+        self.generate_with_attachments(prompt, &[], config).await
+    }
+
+    async fn generate_with_attachments(
+        &self,
+        _prompt: &str,
+        attachments: &[spec_ai_core::agent::ImageAttachment],
+        _config: &GenerationConfig,
+    ) -> anyhow::Result<ModelResponse> {
+        let total_bytes: usize = attachments.iter().map(|a| a.data.len()).sum();
+        Ok(ModelResponse {
+            content: format!("vision_images={} bytes={total_bytes}", attachments.len()),
+            model: "vision-mock".to_string(),
+            usage: None,
+            finish_reason: Some("stop".to_string()),
+            tool_calls: None,
+            reasoning: None,
+        })
+    }
+
+    async fn stream(
+        &self,
+        _prompt: &str,
+        _config: &GenerationConfig,
+    ) -> anyhow::Result<Pin<Box<dyn Stream<Item = anyhow::Result<ModelStreamItem>> + Send>>> {
+        anyhow::bail!("vision mock uses generate")
+    }
+
+    fn metadata(&self) -> ProviderMetadata {
+        ProviderMetadata {
+            name: "VisionEchoProvider".to_string(),
+            supported_models: vec!["vision-mock".to_string()],
+            supports_streaming: false,
+        }
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
+/// Provider that always invokes `file_read` on a relative `"notes.txt"` path on the first step
+/// of each turn and returns the read contents as the assistant reply.
+fn collect_session_text_and_tool_ids(
+    notifications: &[v1::SessionNotification],
+    sid: &v1::SessionId,
+) -> (String, Vec<String>) {
+    let mut text = String::new();
+    let mut ids = Vec::new();
+    for n in notifications.iter().filter(|n| &n.session_id == sid) {
+        if let v1::SessionUpdate::AgentMessageChunk(c) = &n.update
+            && let v1::ContentBlock::Text(t) = &c.content
+        {
+            text.push_str(&t.text);
+        } else if let v1::SessionUpdate::ToolCall(tc) = &n.update {
+            ids.push(tc.tool_call_id.0.to_string());
+        }
+    }
+    (text, ids)
+}
+
+struct RelativeFileReadProvider;
+
+#[async_trait]
+impl ModelProvider for RelativeFileReadProvider {
+    async fn generate(
+        &self,
+        prompt: &str,
+        _config: &GenerationConfig,
+    ) -> anyhow::Result<ModelResponse> {
+        let marker = "TOOL_RESULT from file_read:";
+        let last_segment = prompt.rsplit("User:").next().unwrap_or(prompt);
+        if let Some(idx) = last_segment.find(marker) {
+            let after = &last_segment[idx + marker.len()..];
+            return Ok(ModelResponse {
+                content: format!("Read content: {after}"),
+                model: "read-mock".to_string(),
+                usage: None,
+                finish_reason: Some("stop".to_string()),
+                tool_calls: None,
+                reasoning: None,
+            });
+        }
+        Ok(ModelResponse {
+            content: String::new(),
+            model: "read-mock".to_string(),
+            usage: None,
+            finish_reason: Some("tool_calls".to_string()),
+            tool_calls: Some(vec![CoreToolCall {
+                id: "read-rel".to_string(),
+                function_name: "file_read".to_string(),
+                arguments: json!({ "path": "notes.txt" }),
+            }]),
+            reasoning: None,
+        })
+    }
+
+    async fn stream(
+        &self,
+        _prompt: &str,
+        _config: &GenerationConfig,
+    ) -> anyhow::Result<Pin<Box<dyn Stream<Item = anyhow::Result<ModelStreamItem>> + Send>>> {
+        anyhow::bail!("read mock uses generate")
+    }
+
+    fn metadata(&self) -> ProviderMetadata {
+        ProviderMetadata {
+            name: "RelativeFileReadProvider".to_string(),
+            supported_models: vec!["read-mock".to_string()],
+            supports_streaming: false,
+        }
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
+#[tokio::test]
+async fn close_releases_project_lock_and_failed_new_session_rolls_back() {
+    let storage_dir = TempDir::new().unwrap();
+    let project_dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(project_dir.path().join(".git")).unwrap();
+    let cwd = project_dir.path().canonicalize().unwrap();
+    let app_cfg = test_app_config(storage_dir.path());
+    let layout =
+        spec_ai_config::persistence::storage::StorageLayout::from_config(&app_cfg.database)
+            .unwrap();
+
+    // 1. A failed `session/new` (non-existent agent_name) must neither leak a phantom session
+    //    into `session/list` nor retain `owner.lock`.
+    let bad_options = AcpServerOptions {
+        config: app_cfg.clone(),
+        agent_name: Some("nonexistent_profile".to_string()),
+        provider_override: Some(Arc::new(MockProvider::default())),
+        ..Default::default()
+    };
+    let (bad_transport, bad_task) = spawn_duplex_server(bad_options);
+    let cwd_bad = cwd.clone();
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        Client
+            .v1()
+            .connect_with(bad_transport, |cx: ConnectionTo<Agent>| async move {
+                // Negotiate with future protocol version 2 -> server must respond V1.
+                let v2: ProtocolVersion = serde_json::from_value(json!(2)).unwrap();
+                let init = cx
+                    .send_request(v1::InitializeRequest::new(v2))
+                    .block_task()
+                    .await?;
+                assert_eq!(init.protocol_version, ProtocolVersion::V1);
+
+                assert!(
+                    cx.send_request(v1::NewSessionRequest::new(cwd_bad.clone()))
+                        .block_task()
+                        .await
+                        .is_err()
+                );
+                let listed = cx
+                    .send_request(v1::ListSessionsRequest::new().cwd(cwd_bad))
+                    .block_task()
+                    .await?;
+                assert!(
+                    listed.sessions.is_empty(),
+                    "failed session/new must not publish phantom session: {:?}",
+                    listed.sessions
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+
+    // While `bad_task` is still alive, external `open_project` must succeed because failed setup released the lock.
+    {
+        let (_store, _persistence) =
+            spec_ai_config::persistence::storage::open_project(&layout, &cwd)
+                .expect("failed session/new must release project lock");
+    }
+    bad_task.abort();
+
+    // 2. Normal `session/new` followed by `session/close` releases `owner.lock` while connection stays open.
+    let ok_options = AcpServerOptions {
+        config: app_cfg,
+        provider_override: Some(Arc::new(MockProvider::default())),
+        ..Default::default()
+    };
+    let (ok_transport, ok_task) = spawn_duplex_server(ok_options);
+    let layout_check = layout.clone();
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        Client
+            .v1()
+            .connect_with(ok_transport, |cx: ConnectionTo<Agent>| async move {
+                cx.send_request(v1::InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let s = cx
+                    .send_request(v1::NewSessionRequest::new(cwd.clone()))
+                    .block_task()
+                    .await?;
+                // While open, external `open_project` must see ProjectInUse.
+                assert!(
+                    spec_ai_config::persistence::storage::open_project(&layout_check, &cwd)
+                        .is_err()
+                );
+                cx.send_request(v1::CloseSessionRequest::new(s.session_id))
+                    .block_task()
+                    .await?;
+                // After closing the last session, external `open_project` must succeed even while ACP stays connected.
+                let (_store, _persistence) =
+                    spec_ai_config::persistence::storage::open_project(&layout_check, &cwd)
+                        .expect("session/close must release project owner.lock");
+                Ok(())
+            })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    ok_task.abort();
+}
+
+#[tokio::test]
+async fn subdirectory_sessions_preserve_distinct_cwds_for_tools_and_listing_and_unique_tool_ids_on_resume()
+ {
+    let storage_dir = TempDir::new().unwrap();
+    let repo_dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(repo_dir.path().join(".git")).unwrap();
+    let api_dir = repo_dir.path().join("api");
+    let ui_dir = repo_dir.path().join("ui");
+    std::fs::create_dir_all(&api_dir).unwrap();
+    std::fs::create_dir_all(&ui_dir).unwrap();
+    std::fs::write(api_dir.join("notes.txt"), "API_SECRET_MARKER").unwrap();
+    std::fs::write(ui_dir.join("notes.txt"), "UI_SECRET_MARKER").unwrap();
+    let api_cwd = api_dir.canonicalize().unwrap();
+    let ui_cwd = ui_dir.canonicalize().unwrap();
+
+    let options = AcpServerOptions {
+        config: test_app_config(storage_dir.path()),
+        approval_override: Some(ApprovalMode::AllowAll),
+        provider_override: Some(Arc::new(RelativeFileReadProvider)),
+        ..Default::default()
+    };
+
+    let (transport, server_task) = spawn_duplex_server(options);
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let updates_sink = updates.clone();
+
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        Client
+            .v1()
+            .on_receive_notification(
+                async move |n: v1::SessionNotification, _cx| {
+                    updates_sink.lock().unwrap().push(n);
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(transport, |cx: ConnectionTo<Agent>| async move {
+                cx.send_request(v1::InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let api_session = cx
+                    .send_request(v1::NewSessionRequest::new(api_cwd.clone()))
+                    .block_task()
+                    .await?;
+                let ui_session = cx
+                    .send_request(v1::NewSessionRequest::new(ui_cwd.clone()))
+                    .block_task()
+                    .await?;
+
+                // Relative `file_read("notes.txt")` in each session reads its own subdirectory file
+                // even though process current_dir is completely different!
+                cx.send_request(v1::PromptRequest::new(
+                    api_session.session_id.clone(),
+                    vec![v1::ContentBlock::Text(v1::TextContent::new("read notes"))],
+                ))
+                .block_task()
+                .await?;
+                cx.send_request(v1::PromptRequest::new(
+                    ui_session.session_id.clone(),
+                    vec![v1::ContentBlock::Text(v1::TextContent::new("read notes"))],
+                ))
+                .block_task()
+                .await?;
+
+                let snapshot_before = updates.lock().unwrap().clone();
+                let (api_text, api_tool_ids_before) =
+                    collect_session_text_and_tool_ids(&snapshot_before, &api_session.session_id);
+                let (ui_text, _) =
+                    collect_session_text_and_tool_ids(&snapshot_before, &ui_session.session_id);
+                assert!(api_text.contains("API_SECRET_MARKER"), "got {api_text}");
+                assert!(ui_text.contains("UI_SECRET_MARKER"), "got {ui_text}");
+                assert_eq!(api_tool_ids_before.len(), 1);
+
+                // Listing filtered to `api_cwd` returns ONLY `api_session` with `cwd == api_cwd`.
+                let api_listed = cx
+                    .send_request(v1::ListSessionsRequest::new().cwd(api_cwd.clone()))
+                    .block_task()
+                    .await?;
+                assert_eq!(api_listed.sessions.len(), 1);
+                assert_eq!(api_listed.sessions[0].session_id, api_session.session_id);
+                assert_eq!(api_listed.sessions[0].cwd, api_cwd);
+
+                // Close and resume `api_session`, run another tool turn, and verify ToolCallId is distinct!
+                cx.send_request(v1::CloseSessionRequest::new(api_session.session_id.clone()))
+                    .block_task()
+                    .await?;
+                cx.send_request(v1::ResumeSessionRequest::new(
+                    api_session.session_id.clone(),
+                    api_cwd.clone(),
+                ))
+                .block_task()
+                .await?;
+                cx.send_request(v1::PromptRequest::new(
+                    api_session.session_id.clone(),
+                    vec![v1::ContentBlock::Text(v1::TextContent::new(
+                        "read notes again",
+                    ))],
+                ))
+                .block_task()
+                .await?;
+
+                let snapshot_after = updates.lock().unwrap().clone();
+                let (_, api_tool_ids_after) =
+                    collect_session_text_and_tool_ids(&snapshot_after, &api_session.session_id);
+                assert_eq!(api_tool_ids_after.len(), 2);
+                assert_ne!(
+                    api_tool_ids_after[0], api_tool_ids_after[1],
+                    "tool call IDs must remain unique after close + resume"
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn rejects_images_for_non_vision_provider_and_forwards_bytes_for_vision_provider() {
+    use base64::Engine as _;
+    let png_b64 = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\n");
+
+    let storage_dir = TempDir::new().unwrap();
+    let project_dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(project_dir.path().join(".git")).unwrap();
+    let cwd = project_dir.path().canonicalize().unwrap();
+
+    // 1. Non-vision provider (MockProvider::supports_images() == false) rejects image prompt.
+    let non_vision_opts = AcpServerOptions {
+        config: test_app_config(storage_dir.path()),
+        provider_override: Some(Arc::new(MockProvider::default())),
+        ..Default::default()
+    };
+    let (t1, task1) = spawn_duplex_server(non_vision_opts);
+    let cwd1 = cwd.clone();
+    let png1 = png_b64.clone();
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        Client
+            .v1()
+            .on_receive_notification(
+                async move |_n: v1::SessionNotification, _cx| Ok(()),
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(t1, |cx: ConnectionTo<Agent>| async move {
+                cx.send_request(v1::InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let s = cx
+                    .send_request(v1::NewSessionRequest::new(cwd1))
+                    .block_task()
+                    .await?;
+                let err = cx
+                    .send_request(v1::PromptRequest::new(
+                        s.session_id,
+                        vec![v1::ContentBlock::Image(v1::ImageContent::new(
+                            png1,
+                            "image/png",
+                        ))],
+                    ))
+                    .block_task()
+                    .await
+                    .expect_err("non-vision provider must reject image content blocks");
+                assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    task1.abort();
+
+    // 2. Vision provider (`supports_images() == true`) receives the decoded image bytes.
+    let storage_dir2 = TempDir::new().unwrap();
+    let vision_opts = AcpServerOptions {
+        config: test_app_config(storage_dir2.path()),
+        provider_override: Some(Arc::new(VisionEchoProvider)),
+        ..Default::default()
+    };
+    let (t2, task2) = spawn_duplex_server(vision_opts);
+    let chunks = Arc::new(Mutex::new(String::new()));
+    let chunks_sink = chunks.clone();
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        Client
+            .v1()
+            .on_receive_notification(
+                async move |n: v1::SessionNotification, _cx| {
+                    if let v1::SessionUpdate::AgentMessageChunk(c) = n.update
+                        && let v1::ContentBlock::Text(t) = c.content
+                    {
+                        chunks_sink.lock().unwrap().push_str(&t.text);
+                    }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(t2, |cx: ConnectionTo<Agent>| async move {
+                cx.send_request(v1::InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let s = cx
+                    .send_request(v1::NewSessionRequest::new(cwd))
+                    .block_task()
+                    .await?;
+                let resp = cx
+                    .send_request(v1::PromptRequest::new(
+                        s.session_id,
+                        vec![v1::ContentBlock::Image(v1::ImageContent::new(
+                            png_b64,
+                            "image/png",
+                        ))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(resp.stop_reason, v1::StopReason::EndTurn);
+                assert_eq!(*chunks.lock().unwrap(), "vision_images=1 bytes=8");
+                Ok(())
+            })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    task2.abort();
 }

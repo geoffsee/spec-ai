@@ -6,6 +6,7 @@ on:
       - main
       - ci
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read

@@ -55,6 +55,7 @@ pub trait AgentEngine: Send + Sync {
         None
     }
     fn set_usage_purpose(&mut self, _purpose: crate::persistence::usage::UsagePurpose) {}
+    fn set_working_dir(&mut self, _cwd: Option<std::path::PathBuf>) {}
     async fn compact(&mut self, _instructions: Option<&str>) -> Result<String> {
         anyhow::bail!("This engine does not support context compaction")
     }
@@ -164,6 +165,26 @@ pub trait AgentEngine: Send + Sync {
         _finish_reason: Option<String>,
     ) -> Result<AgentOutput> {
         anyhow::bail!("The selected agent engine does not support streaming")
+    }
+
+    /// Persist a completed streaming response while observing cancellation during
+    /// interruptible pre-commit work (such as reasoning summarization).
+    ///
+    /// Returns `Ok(None)` when cancelled prior to the storage commit point.
+    async fn finalize_streaming_step_with_cancel(
+        &mut self,
+        content: &str,
+        token_usage: Option<TokenUsage>,
+        finish_reason: Option<String>,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+        _wait_cancel: Pin<&mut (dyn std::future::Future<Output = ()> + Send)>,
+    ) -> Result<Option<AgentOutput>> {
+        if is_cancelled() {
+            return Ok(None);
+        }
+        self.finalize_streaming_step(content, token_usage, finish_reason)
+            .await
+            .map(Some)
     }
 }
 
@@ -301,6 +322,9 @@ impl AgentEngine for AgentCoreEngine {
     }
     fn set_usage_purpose(&mut self, purpose: crate::persistence::usage::UsagePurpose) {
         self.inner.set_usage_purpose(purpose);
+    }
+    fn set_working_dir(&mut self, cwd: Option<std::path::PathBuf>) {
+        self.inner.set_working_dir(cwd);
     }
     async fn compact(&mut self, instructions: Option<&str>) -> Result<String> {
         self.inner.compact(instructions).await
@@ -443,6 +467,25 @@ impl AgentEngine for AgentCoreEngine {
     ) -> Result<AgentOutput> {
         self.inner
             .finalize_streaming_step(content, token_usage, finish_reason)
+            .await
+    }
+
+    async fn finalize_streaming_step_with_cancel(
+        &mut self,
+        content: &str,
+        token_usage: Option<TokenUsage>,
+        finish_reason: Option<String>,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+        wait_cancel: Pin<&mut (dyn std::future::Future<Output = ()> + Send)>,
+    ) -> Result<Option<AgentOutput>> {
+        self.inner
+            .finalize_streaming_step_with_cancel(
+                content,
+                token_usage,
+                finish_reason,
+                is_cancelled,
+                wait_cancel,
+            )
             .await
     }
 }

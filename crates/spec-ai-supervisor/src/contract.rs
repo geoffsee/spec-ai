@@ -262,6 +262,9 @@ pub struct JobSubmission {
     /// Whether the session's overall outcome depends on this job.
     #[serde(default = "default_true")]
     pub required: bool,
+    /// Effective working root captured when the job was admitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_root: Option<std::path::PathBuf>,
 }
 
 fn default_true() -> bool {
@@ -279,12 +282,19 @@ impl JobSubmission {
             depends_on: Vec::new(),
             limits: JobLimits::default(),
             required: true,
+            working_root: None,
         }
     }
 
     /// Digest of everything that defines the job (excluding the key itself),
     /// used to detect key reuse with a different payload.
     pub fn payload_digest(&self) -> String {
+        self.payload_digest_with_root(self.working_root.as_deref())
+    }
+
+    /// Like [`payload_digest`](Self::payload_digest), substituting an inherited
+    /// working root when a retry omits `working_root`.
+    pub fn payload_digest_with_root(&self, working_root: Option<&std::path::Path>) -> String {
         #[derive(Serialize)]
         struct Canonical<'a> {
             parent_job: &'a Option<JobId>,
@@ -293,6 +303,8 @@ impl JobSubmission {
             depends_on: &'a [Dependency],
             limits: &'a JobLimits,
             required: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            working_root: Option<&'a std::path::Path>,
         }
         let canonical = Canonical {
             parent_job: &self.owner.parent_job,
@@ -301,6 +313,7 @@ impl JobSubmission {
             depends_on: &self.depends_on,
             limits: &self.limits,
             required: self.required,
+            working_root,
         };
         let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
         blake3::hash(&bytes).to_hex().to_string()
@@ -562,6 +575,9 @@ pub struct JobRecord {
     /// Stable invocation identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocation_key: Option<String>,
+    /// Effective working root captured at job admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_root: Option<std::path::PathBuf>,
     /// Digest of the submission.
     pub payload_digest: String,
 }

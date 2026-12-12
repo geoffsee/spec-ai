@@ -113,6 +113,7 @@ pub struct SessionLookup {
     pub project: ProjectEntry,
     pub title: Option<String>,
     pub agent: Option<String>,
+    pub cwd: Option<PathBuf>,
     pub updated_at_ms: i64,
 }
 
@@ -266,7 +267,7 @@ impl Catalog {
 }
 
 const SELECT_LOOKUP: &str =
-    "SELECT s.session_id, p.project_id, p.root, p.db_path, s.title, s.agent, s.updated_at_ms
+    "SELECT s.session_id, p.project_id, p.root, p.db_path, s.title, s.agent, s.updated_at_ms, s.cwd
      FROM catalog_sessions s JOIN catalog_projects p ON p.project_id = s.project_id";
 
 fn read_project(row: &duckdb::Row<'_>) -> duckdb::Result<ProjectEntry> {
@@ -288,6 +289,7 @@ fn read_lookup(row: &duckdb::Row<'_>) -> duckdb::Result<SessionLookup> {
         title: row.get(4)?,
         agent: row.get(5)?,
         updated_at_ms: row.get(6)?,
+        cwd: row.get::<_, Option<String>>(7)?.map(PathBuf::from),
     })
 }
 
@@ -312,17 +314,18 @@ fn upsert_session_tx(
     s: &SessionRecord,
 ) -> Result<()> {
     tx.execute(
-        "INSERT INTO catalog_sessions (project_id, session_id, title, agent, created_at_ms, updated_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?)
+        "INSERT INTO catalog_sessions (project_id, session_id, title, agent, created_at_ms, updated_at_ms, cwd)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (project_id, session_id) DO UPDATE SET title = excluded.title,
-            agent = excluded.agent, updated_at_ms = excluded.updated_at_ms",
+            agent = excluded.agent, updated_at_ms = excluded.updated_at_ms, cwd = excluded.cwd",
         duckdb::params![
             project_id,
             s.session_id,
             s.title,
             s.agent,
             s.created_at_ms,
-            s.updated_at_ms
+            s.updated_at_ms,
+            s.cwd
         ],
     )?;
     Ok(())
@@ -358,8 +361,10 @@ fn ensure_catalog_schema(conn: &Connection, path: &Path) -> Result<()> {
              agent TEXT,
              created_at_ms BIGINT,
              updated_at_ms BIGINT,
+             cwd TEXT,
              PRIMARY KEY (project_id, session_id)
-         );",
+         );
+         ALTER TABLE catalog_sessions ADD COLUMN IF NOT EXISTS cwd TEXT;",
     )
     .context("initializing session catalog schema")
 }

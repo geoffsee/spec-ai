@@ -112,13 +112,24 @@ impl JobTable {
         self.config
     }
 
+    /// Working root captured on an already-admitted keyed submission, if any.
+    pub fn existing_working_root(&self, session_id: &str, key: &str) -> Option<&std::path::Path> {
+        let (_, id) = self.keys.get(&(session_id.to_string(), key.to_string()))?;
+        self.jobs.get(id)?.working_root.as_deref()
+    }
+
     /// Returns the existing job for an identical keyed submission, fails on a
     /// conflicting reuse, or returns `None` for a fresh key.
     pub fn check_key(&self, sub: &JobSubmission) -> Result<Option<JobRecord>, SupervisorError> {
         let Some(key) = &sub.invocation_key else {
             return Ok(None);
         };
-        self.check_key_with(&sub.owner.session_id, key, &sub.payload_digest())
+        let effective_root = sub
+            .working_root
+            .as_deref()
+            .or_else(|| self.existing_working_root(&sub.owner.session_id, key));
+        let digest = sub.payload_digest_with_root(effective_root);
+        self.check_key_with(&sub.owner.session_id, key, &digest)
     }
 
     /// Like [`check_key`](Self::check_key) with an explicit digest (graph
@@ -325,6 +336,7 @@ impl JobTable {
             result: None,
             cleanup_complete: false,
             invocation_key: sub.invocation_key.clone(),
+            working_root: sub.working_root.clone(),
             payload_digest: digest.clone(),
         };
         let event = JobEvent {
@@ -616,6 +628,33 @@ mod tests {
         let mut other = sub;
         other.owner.session_id = "s2".into();
         assert!(t.check_key(&other).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_idempotent_resubmission_checks_working_root() {
+        let mut t = JobTable::new(AdmissionConfig::default());
+        let mut sub = proc_sub("s1", "true");
+        sub.invocation_key = Some("run:root-check".into());
+        sub.working_root = Some("/workspace/sub-a".into());
+        let first = admit(&mut t, sub.clone());
+
+        // Identical explicit root replays cleanly.
+        assert_eq!(t.check_key(&sub).unwrap().unwrap().id, first.id);
+
+        // Retry omitting working_root retains the original captured root.
+        let mut omitted_root = sub.clone();
+        omitted_root.working_root = None;
+        assert_eq!(t.check_key(&omitted_root).unwrap().unwrap().id, first.id);
+
+        // Conflicting explicit working_root fails with IdempotencyConflict.
+        let mut other_root = sub;
+        other_root.working_root = Some("/workspace/sub-b".into());
+        assert_eq!(
+            t.check_key(&other_root),
+            Err(SupervisorError::IdempotencyConflict(
+                "run:root-check".into()
+            ))
+        );
     }
 
     #[test]

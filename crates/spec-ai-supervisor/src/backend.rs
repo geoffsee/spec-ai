@@ -1042,10 +1042,18 @@ struct Finish {
     truncated: bool,
 }
 
-fn graph_node_digest(node: &crate::graph::JobGraphNode) -> String {
+fn graph_node_digest(
+    node: &crate::graph::JobGraphNode,
+    inherited_root: Option<&std::path::Path>,
+) -> String {
     let edges = serde_json::to_vec(&node.after).unwrap_or_default();
+    let effective_root = node.submission.working_root.as_deref().or(inherited_root);
     let mut hasher = blake3::Hasher::new();
-    hasher.update(node.submission.payload_digest().as_bytes());
+    hasher.update(
+        node.submission
+            .payload_digest_with_root(effective_root)
+            .as_bytes(),
+    );
     hasher.update(&edges);
     hasher.finalize().to_hex().to_string()
 }
@@ -1121,7 +1129,18 @@ impl JobBackend for LocalJobBackend {
                     "every node of a graph must belong to the same session".into(),
                 ));
             }
-            let digests: Vec<String> = graph.nodes.iter().map(graph_node_digest).collect();
+            let digests: Vec<String> = graph
+                .nodes
+                .iter()
+                .map(|node| {
+                    let inherited = node
+                        .submission
+                        .invocation_key
+                        .as_deref()
+                        .and_then(|key| table.existing_working_root(&session, key));
+                    graph_node_digest(node, inherited)
+                })
+                .collect();
             let mut existing = Vec::new();
             for (node, digest) in graph.nodes.iter().zip(&digests) {
                 if let Some(key) = &node.submission.invocation_key {

@@ -218,6 +218,7 @@ mod tests {
             result: None,
             cleanup_complete: false,
             invocation_key: None,
+            working_root: None,
             payload_digest: String::new(),
         }
     }

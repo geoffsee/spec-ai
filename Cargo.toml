@@ -9,6 +9,7 @@ members = [
     "crates/spec-ai-policy",
     "crates/spec-ai-api",
     "crates/spec-ai-a2a",
+    "crates/spec-ai-acp",
     "crates/spec-ai-cli",
     "crates/spec-ai-plugin",
     "crates/spec-ai-collective",
@@ -68,6 +69,7 @@ items_after_test_module = "allow"
 
 [workspace.dependencies]
 abi_stable = "0.11"
+agent-client-protocol = { version = "5.9.0", features = ["stdio"] }
 anyhow = "1.0.102"
 async-openai = { version = "0.40.3", features = ["chat-completion", "embedding", "byot"] }
 async-stream = "0.3"
@@ -111,6 +113,7 @@ time = { version = "0.3", features = ["formatting"] }
 thiserror = "1.0"
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util", "io-std", "sync", "process"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 toml = "0.8"
 tower-http = { version = "0.5", features = ["cors", "trace"] }
 tracing = "0.1"
@@ -130,6 +133,7 @@ fastrand = "2"
 anon-telemetry = { path = "crates/anon-telemetry" }
 spec-ai-api = { path = "crates/spec-ai-api" }
 spec-ai-a2a = { path = "crates/spec-ai-a2a" }
+spec-ai-acp = { path = "crates/spec-ai-acp" }
 spec-ai-config = { path = "crates/spec-ai-config" }
 spec-ai-core = { path = "crates/spec-ai-core" }
 spec-ai-neocortex = { path = "crates/spec-ai-neocortex" }

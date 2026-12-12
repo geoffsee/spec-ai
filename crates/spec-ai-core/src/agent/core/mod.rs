@@ -138,6 +138,7 @@ pub struct AgentCore {
     effort: Option<crate::config::Effort>,
     current_run_id: Option<String>,
     usage_purpose: crate::persistence::usage::UsagePurpose,
+    working_dir: Option<std::path::PathBuf>,
     /// Available Agent Skills (https://agentskills.io)
     available_skills: Vec<crate::agent::skills::SkillMetadata>,
     job_services: Option<Arc<crate::jobs::ParentServices>>,
@@ -228,6 +229,7 @@ impl AgentCore {
             effort: None,
             current_run_id: None,
             usage_purpose: crate::persistence::usage::UsagePurpose::Main,
+            working_dir: None,
             available_skills,
             job_services: None,
             job_runtime: None,
@@ -431,6 +433,7 @@ impl AgentCore {
             event_sender: std::sync::RwLock::new(self.event_sender.clone()),
         });
         runtime.bind(services.clone())?;
+        runtime.set_session_working_dir(&self.session_id, self.working_dir.clone());
         self.job_services = Some(services);
         self.job_runtime = Some(runtime);
         Ok(())
@@ -478,6 +481,13 @@ impl AgentCore {
 
     pub fn set_usage_purpose(&mut self, purpose: crate::persistence::usage::UsagePurpose) {
         self.usage_purpose = purpose;
+    }
+
+    pub fn set_working_dir(&mut self, cwd: Option<std::path::PathBuf>) {
+        if let Some(runtime) = &self.job_runtime {
+            runtime.set_session_working_dir(&self.session_id, cwd.clone());
+        }
+        self.working_dir = cwd;
     }
 
     fn record_response(

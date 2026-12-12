@@ -62,6 +62,14 @@ pub enum Commands {
         #[command(subcommand)]
         command: A2aCommands,
     },
+    /// Start the Agent Client Protocol (ACP) server over stdio
+    Acp {
+        /// Agent profile to serve (defaults to `default_agent` or active profile)
+        #[arg(long, value_name = "AGENT")]
+        agent: Option<String>,
+        #[command(subcommand)]
+        command: Option<AcpCommands>,
+    },
     /// Run one or more spec files
     Run {
         /// Spec files or directories to run. If not provided, uses examples/spec/smoke.spec
@@ -125,6 +133,12 @@ pub enum Commands {
 #[derive(Debug, Subcommand)]
 pub enum A2aCommands {
     /// Serve the configured local agent (disabled unless enabled in config)
+    Serve,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Subcommand)]
+pub enum AcpCommands {
+    /// Serve the configured local agent over stdio (default when omitted)
     Serve,
 }
 

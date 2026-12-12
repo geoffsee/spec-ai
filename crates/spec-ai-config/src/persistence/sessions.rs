@@ -20,6 +20,8 @@ pub struct SessionRecord {
     pub branch_message_id: Option<i64>,
     #[serde(default)]
     pub effort: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub last_exit_at_ms: Option<i64>,
@@ -38,6 +40,7 @@ impl SessionRecord {
             parent_session_id: None,
             branch_message_id: None,
             effort: None,
+            cwd: None,
             created_at_ms: now,
             updated_at_ms: now,
             last_exit_at_ms: None,
@@ -93,12 +96,13 @@ fn read_record(row: &duckdb::Row<'_>) -> duckdb::Result<SessionRecord> {
         last_exit_at_ms: row.get(7)?,
         message_count: row.get(8)?,
         effort: row.get(9)?,
+        cwd: row.get(10)?,
     })
 }
 
 const SELECT_SESSIONS: &str = "SELECT s.session_id, s.title, s.agent, s.parent_session_id,
         s.branch_message_id, s.created_at_ms, s.updated_at_ms, s.last_exit_at_ms,
-        (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.session_id) AS message_count, s.effort
+        (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.session_id) AS message_count, s.effort, s.cwd
      FROM sessions s";
 
 impl Persistence {
@@ -108,8 +112,8 @@ impl Persistence {
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO sessions (session_id, title, agent, parent_session_id,
-                    branch_message_id, created_at_ms, updated_at_ms, last_exit_at_ms, effort)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (session_id) DO NOTHING",
+                    branch_message_id, created_at_ms, updated_at_ms, last_exit_at_ms, effort, cwd)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (session_id) DO NOTHING",
                 duckdb::params![
                     record.session_id,
                     record.title,
@@ -120,6 +124,7 @@ impl Persistence {
                     record.updated_at_ms,
                     record.last_exit_at_ms,
                     record.effort,
+                    record.cwd,
                 ],
             )
             .context("creating session record")?;
@@ -199,6 +204,24 @@ impl Persistence {
                 "UPDATE sessions SET effort = ?, updated_at_ms = ? WHERE session_id = ?",
                 duckdb::params![effort, now_ms(), session_id],
             )?;
+            Ok(())
+        })
+    }
+
+    pub fn set_session_cwd(&self, session_id: &str, cwd: Option<&str>) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET cwd = ?, updated_at_ms = ? WHERE session_id = ?",
+                duckdb::params![cwd, now_ms(), session_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Delete a provisional session record (used to roll back failed new-session setup).
+    pub fn delete_session_record(&self, session_id: &str) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM sessions WHERE session_id = ?", [session_id])?;
             Ok(())
         })
     }

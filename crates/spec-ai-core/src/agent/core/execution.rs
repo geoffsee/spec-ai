@@ -1199,23 +1199,66 @@ impl AgentCore {
         token_usage: Option<TokenUsage>,
         finish_reason: Option<String>,
     ) -> Result<AgentOutput> {
+        let pending = std::pin::pin!(std::future::pending::<()>());
+        let pending_dyn: std::pin::Pin<&mut (dyn std::future::Future<Output = ()> + Send)> =
+            pending;
+        self.finalize_streaming_step_with_cancel(
+            content,
+            token_usage,
+            finish_reason,
+            &|| false,
+            pending_dyn,
+        )
+        .await
+        .map(|opt| opt.expect("unbounded finalize_streaming_step cannot cancel"))
+    }
+
+    /// Finalize a streaming step while observing cancellation during interruptible
+    /// pre-commit work (e.g. reasoning summarization). Once the storage commit point
+    /// is reached, the assistant message and usage record commit atomically.
+    pub async fn finalize_streaming_step_with_cancel(
+        &mut self,
+        content: &str,
+        token_usage: Option<TokenUsage>,
+        finish_reason: Option<String>,
+        is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+        mut wait_cancel: std::pin::Pin<&mut (dyn std::future::Future<Output = ()> + Send)>,
+    ) -> Result<Option<AgentOutput>> {
         let run_id = self
             .current_run_id
             .clone()
             .unwrap_or_else(|| format!("run-{}", Utc::now().timestamp_micros()));
         if let Some(prompt) = self.streaming_prompt.take() {
+            let purpose = if self.usage_purpose == crate::persistence::usage::UsagePurpose::Main {
+                crate::persistence::usage::UsagePurpose::Streaming
+            } else {
+                self.usage_purpose
+            };
             crate::agent::usage::record(
                 &self.persistence,
                 &self.session_id,
                 Some(&run_id),
                 self.provider.as_ref(),
-                crate::persistence::usage::UsagePurpose::Streaming,
+                purpose,
                 &prompt,
                 content,
                 None,
                 token_usage.as_ref(),
             );
         }
+        if let Some(usage) = &token_usage {
+            crate::agent::telemetry::record_llm_tokens(
+                self.provider.kind().as_str(),
+                usage.prompt_tokens as u64,
+                usage.completion_tokens as u64,
+            );
+        }
+
+        if is_cancelled() {
+            let _ = self.streaming_safety.take();
+            return Ok(None);
+        }
+
         let finalize_timer = Instant::now();
         let safety = self
             .streaming_safety
@@ -1225,16 +1268,11 @@ impl AgentCore {
         let mut effective_content = content.to_string();
         let mut effective_finish_reason = finish_reason;
 
-        if let Some(usage) = &accumulated_usage {
-            crate::agent::telemetry::record_llm_tokens(
-                self.provider.kind().as_str(),
-                usage.prompt_tokens as u64,
-                usage.completion_tokens as u64,
-            );
-            if let Err(hit) = safety.record_token_usage(usage) {
-                effective_content = RunSafetyBudget::safety_response(&hit);
-                effective_finish_reason = Some(hit.finish_reason());
-            }
+        if let Some(usage) = &accumulated_usage
+            && let Err(hit) = safety.record_token_usage(usage)
+        {
+            effective_content = RunSafetyBudget::safety_response(&hit);
+            effective_finish_reason = Some(hit.finish_reason());
         }
 
         // Parse reasoning if present in the final content
@@ -1242,7 +1280,14 @@ impl AgentCore {
         let mut reasoning_summary = None;
 
         if let Some(reasoning_text) = &reasoning {
-            let (summary, summary_usage) = self.summarize_reasoning(&safety, reasoning_text).await;
+            let (summary, summary_usage) = tokio::select! {
+                biased;
+                () = wait_cancel.as_mut() => return Ok(None),
+                res = self.summarize_reasoning(&safety, reasoning_text) => res,
+            };
+            if is_cancelled() {
+                return Ok(None);
+            }
             reasoning_summary = summary;
             if let Some(hit) = safety.limit_hit() {
                 final_content = RunSafetyBudget::safety_response(&hit);
@@ -1259,6 +1304,10 @@ impl AgentCore {
                     accumulated_usage = Some(u);
                 }
             }
+        }
+
+        if is_cancelled() {
+            return Ok(None);
         }
 
         // Store the assistant message
@@ -1293,7 +1342,7 @@ impl AgentCore {
         )
         .await;
 
-        Ok(AgentOutput {
+        Ok(Some(AgentOutput {
             response: final_content,
             response_message_id: Some(message_id),
             token_usage: accumulated_usage,
@@ -1307,7 +1356,7 @@ impl AgentCore {
             graph_debug,
             safety: safety.stats(),
             cortex: self.cortex_record().cloned(),
-        })
+        }))
     }
 
     fn snapshot_graph_debug_info(&self) -> Result<GraphDebugInfo> {

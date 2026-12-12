@@ -153,8 +153,27 @@ struct GitOutput {
     stderr: String,
 }
 
+const LOCAL_GIT_ENV_VARS: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
+
 async fn git(root: &Path, args: &[&str]) -> Result<GitOutput> {
-    let output = tokio::process::Command::new("git")
+    let mut cmd = tokio::process::Command::new("git");
+    for var in LOCAL_GIT_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    let output = cmd
         .arg("-C")
         .arg(root)
         .arg("--no-pager")

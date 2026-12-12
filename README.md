@@ -238,6 +238,38 @@ auth = "env:SPEC_AI_A2A_PEER_TOKEN"  # sent as Bearer, or in api_key_header
 - Plan mode refuses `/a2a send`, `/a2a cancel`, and remote delegation.
 - Saved remote tasks that were not finished are polled with `GetTask` and never resent.
 
+## Agent Client Protocol (ACP)
+
+spec-ai implements the [Agent Client Protocol (ACP) v1](https://agentclientprotocol.com/) over `stdio` in the `spec-ai-acp` crate so code editors and IDEs (such as Zed, JetBrains, and VS Code) can drive local Spec-AI sessions directly over JSON-RPC 2.0.
+
+Start the stdio ACP agent:
+
+```bash
+spec-ai acp
+spec-ai acp --config ./spec-ai.config.toml --agent default
+```
+
+Example Zed editor configuration (`~/.config/zed/settings.json`):
+
+```json
+{
+  "agent_servers": {
+    "spec-ai": {
+      "command": "spec-ai",
+      "args": ["acp", "--config", "/path/to/spec-ai.config.toml"],
+      "env": {
+        "OPENAI_API_KEY": "your-api-key"
+      }
+    }
+  }
+}
+```
+
+- **Protocol surface:** `initialize`, `session/new`, `session/prompt`, `session/cancel`, `session/load` (with historical message replay), `session/resume`, `session/list`, `session/set_title`, and `session/close`.
+- **Streaming & tool updates:** model deltas and tool execution progress stream to the editor as `session/update` notifications (`agent_message_chunk`, `tool_call`, `tool_call_update`).
+- **Tool approvals:** ask-mode tool calls bridge to the editor's native permission UI via `session/request_permission` (`allow_once`, `allow_always`, `reject_once`, `reject_always`), while `allow`, `allow_all`, `auto`, and `deny` policies are enforced directly without prompting.
+- **Stdio isolation:** protocol frames are the only bytes written to `stdout`; diagnostics and tracing are routed to `stderr`.
+
 ## Sessions and storage
 
 Sessions are saved per project, using the nearest ancestor with a `.git` entry,
@@ -406,7 +438,7 @@ Spec-AI sends minimal, anonymous runtime and license-compliance events to
 
 - **What is sent:** `app_id` (`"spec-ai"`), a randomly generated locally
   persisted UUIDv4 `instance_id`, `app_version`, OS `platform` and CPU `arch`,
-  active `surface` (`cli`, `tui`, `a2a_server`, `api_server`, `sdk`, `monitor`,
+  active `surface` (`cli`, `tui`, `a2a_server`, `acp_server`, `api_server`, `sdk`, `monitor`,
   `otel_relay`), subcommand name, `license` identifier, model `provider` type,
   and boolean environment flags (`ci`, `container`, `loopback`).
 - **What is never sent:** prompts, model responses, source code, file paths,

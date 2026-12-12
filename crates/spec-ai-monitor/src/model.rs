@@ -105,7 +105,7 @@ pub enum ViewerEvent {
     Traces(Vec<Span>),
     Logs(Vec<LogEntry>),
     Metrics(Vec<Metric>),
-    BehaviorCapture(BehaviorCapture),
+    BehaviorCapture(Box<BehaviorCapture>),
 }
 
 #[derive(Debug, Clone)]
@@ -334,7 +334,9 @@ impl AppState {
             }
         };
         if running {
-            let _ = self.json_tx.send(ViewerEvent::BehaviorCapture(capture));
+            let _ = self
+                .json_tx
+                .send(ViewerEvent::BehaviorCapture(Box::new(capture)));
             self.notify_html();
         }
     }

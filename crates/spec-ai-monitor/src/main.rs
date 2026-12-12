@@ -189,7 +189,7 @@ async fn json_events(cx: &Cx) -> Result<Sse<impl Stream<Item = Result<Event>> + 
 
     let mut initial_items = vec![ViewerEvent::Status(state.status())];
     if let Some(cap) = state.latest_capture() {
-        initial_items.push(ViewerEvent::BehaviorCapture(cap));
+        initial_items.push(ViewerEvent::BehaviorCapture(Box::new(cap)));
     }
     let initial = stream::iter(initial_items.into_iter().map(|ev| {
         let data = serde_json::to_string(&ev).unwrap_or_default();

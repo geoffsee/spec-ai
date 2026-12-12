@@ -68,6 +68,23 @@ impl ModelProvider for MockProvider {
     fn model_name(&self) -> Option<String> {
         Some(self.model_name.clone())
     }
+
+    async fn generate_with_deltas(
+        &self,
+        prompt: &str,
+        _attachments: &[crate::agent::model::ImageAttachment],
+        config: &GenerationConfig,
+        deltas: tokio::sync::mpsc::Sender<String>,
+    ) -> Result<ModelResponse> {
+        let response = self.generate(prompt, config).await?;
+        for chunk in response.content.split_inclusive(char::is_whitespace) {
+            if !chunk.is_empty() {
+                let _ = deltas.send(chunk.to_string()).await;
+            }
+        }
+        Ok(response)
+    }
+
     async fn generate(&self, _prompt: &str, _config: &GenerationConfig) -> Result<ModelResponse> {
         let content = self.next_response();
         let prompt_tokens = 10; // Mock values

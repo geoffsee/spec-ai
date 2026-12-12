@@ -4,6 +4,7 @@
 //! submodules for spec execution, one-shot mode, the API server, and the REPL.
 
 mod a2a;
+mod acp;
 mod args;
 mod one_shot;
 mod repl;
@@ -14,7 +15,9 @@ mod specs;
 mod storage;
 mod update;
 
-pub use args::{Cli, CliEngine, Commands, OneShotOutputFormat, StorageCommands, TuiMode};
+pub use args::{
+    AcpCommands, Cli, CliEngine, Commands, OneShotOutputFormat, StorageCommands, TuiMode,
+};
 
 use anyhow::Result;
 use clap::Parser;
@@ -49,6 +52,7 @@ pub async fn run() -> Result<()> {
     } else {
         match &cli.command {
             Some(Commands::A2a { .. }) => ("a2a_server", "a2a_serve"),
+            Some(Commands::Acp { .. }) => ("acp_server", "acp_serve"),
             Some(Commands::Run { .. }) => ("cli", "run"),
             Some(Commands::Server { .. }) => ("api_server", "api_serve"),
             Some(Commands::Experiment { .. }) => ("cli", "experiment"),
@@ -104,6 +108,9 @@ pub async fn run() -> Result<()> {
 
     match cli.command {
         Some(Commands::A2a { .. }) => a2a::serve(cli.config).await,
+        Some(Commands::Acp { agent, .. }) => {
+            acp::serve(cli.config, agent, engine, approval_override).await
+        },
         Some(Commands::Run { specs }) => {
             let exit_code = run_specs_command(cli.config, specs, engine, approval_override).await?;
             crate::telemetry::flush_before_exit(exit_code);
@@ -339,6 +346,45 @@ mod tests {
                 command: StorageCommands::Reset { yes: false, .. }
             })
         ));
+    }
+
+    #[test]
+    fn parses_acp_subcommand_and_flags() {
+        let bare = Cli::try_parse_from(["spec-ai", "acp"]).unwrap();
+        assert!(bare.instruction.is_none());
+        assert!(matches!(
+            bare.command,
+            Some(Commands::Acp {
+                agent: None,
+                command: None,
+            })
+        ));
+
+        let with_serve = Cli::try_parse_from([
+            "spec-ai",
+            "acp",
+            "--config",
+            "/tmp/spec-ai.toml",
+            "--agent",
+            "coder",
+            "serve",
+        ])
+        .unwrap();
+        assert_eq!(
+            with_serve.config,
+            Some(std::path::PathBuf::from("/tmp/spec-ai.toml"))
+        );
+        assert!(matches!(
+            with_serve.command,
+            Some(Commands::Acp {
+                agent: Some(ref name),
+                command: Some(AcpCommands::Serve),
+            }) if name == "coder"
+        ));
+
+        let with_auto = Cli::try_parse_from(["spec-ai", "acp", "--auto"]).unwrap();
+        assert!(with_auto.auto);
+        assert!(matches!(with_auto.command, Some(Commands::Acp { .. })));
     }
 
     #[test]

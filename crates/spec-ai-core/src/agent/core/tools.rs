@@ -291,6 +291,7 @@ impl AgentCore {
                     tool_name: tool_name.into(),
                     description: tool_description,
                     arguments: args.clone(),
+                    cacheable: true,
                     response,
                 })
                 .is_err()
@@ -371,14 +372,68 @@ impl AgentCore {
             .await
     }
 
+    fn resolve_tool_args_for_working_dir<'a>(
+        &self,
+        tool_name: &str,
+        args: &'a Value,
+    ) -> std::borrow::Cow<'a, Value> {
+        let Some(cwd) = self.working_dir.as_deref() else {
+            return std::borrow::Cow::Borrowed(args);
+        };
+        let Some(obj) = args.as_object() else {
+            return std::borrow::Cow::Borrowed(args);
+        };
+
+        let rewrite_key = |key: &str, default_to_cwd: bool, trim_str: bool| -> Option<Value> {
+            let new_val =
+                compute_rewritten_path_value(cwd, obj.get(key), default_to_cwd, trim_str)?;
+            let mut cloned = obj.clone();
+            cloned.insert(key.to_string(), Value::String(new_val));
+            Some(Value::Object(cloned))
+        };
+
+        let updated = match tool_name {
+            "file_read" | "file_write" | "file_edit" => {
+                if obj.contains_key("path") {
+                    rewrite_key("path", false, false)
+                } else if obj.contains_key("file_path") {
+                    rewrite_key("file_path", false, false)
+                } else {
+                    None
+                }
+            },
+            "file_extract" => {
+                if obj.contains_key("path") {
+                    rewrite_key("path", false, true)
+                } else if obj.contains_key("file_path") {
+                    rewrite_key("file_path", false, true)
+                } else {
+                    None
+                }
+            },
+            "grep" | "rg" => rewrite_key("path", true, false),
+            "search" => rewrite_key("root", true, false),
+            "shell" | "bash" => rewrite_key("working_dir", true, false),
+            _ => None,
+        };
+
+        match updated {
+            Some(val) => std::borrow::Cow::Owned(val),
+            None => std::borrow::Cow::Borrowed(args),
+        }
+    }
+
     pub(super) async fn execute_tool_key(
         &self,
         run_id: &str,
         tool_name: &str,
-        args: &Value,
+        raw_args: &Value,
         safety: Option<RunSafetyBudget>,
         invocation: Option<&str>,
     ) -> Result<ToolResult> {
+        let resolved_args = self.resolve_tool_args_for_working_dir(tool_name, raw_args);
+        let args = resolved_args.as_ref();
+
         self.emit_event(RunEvent::ToolCall {
             run_id: run_id.to_string(),
             tool_name: tool_name.to_string(),
@@ -444,7 +499,12 @@ impl AgentCore {
                     )),
                     output_sink,
                     session_id: Some(self.session_id.clone()),
-                    file_root: None,
+                    file_root: self.working_dir.as_ref().map(|cwd| {
+                        self.persistence
+                            .project_root()
+                            .map(std::path::Path::to_path_buf)
+                            .unwrap_or_else(|| cwd.clone())
+                    }),
                 },
             )
             .await;
@@ -697,5 +757,29 @@ impl AgentCore {
                 None
             },
         }
+    }
+}
+
+fn compute_rewritten_path_value(
+    cwd: &std::path::Path,
+    existing: Option<&Value>,
+    default_to_cwd: bool,
+    trim_str: bool,
+) -> Option<String> {
+    match existing {
+        None | Some(Value::Null) => default_to_cwd.then(|| cwd.to_string_lossy().into_owned()),
+        Some(Value::String(raw)) => {
+            let normalized = if trim_str { raw.trim() } else { raw.as_str() };
+            if normalized.trim().is_empty() {
+                return default_to_cwd.then(|| cwd.to_string_lossy().into_owned());
+            }
+            let candidate = std::path::Path::new(normalized);
+            if candidate.is_absolute() {
+                return (trim_str && normalized != raw).then(|| normalized.to_string());
+            }
+            Some(cwd.join(candidate).to_string_lossy().into_owned())
+        },
+        // Leave non-string values untouched so the tool argument parser rejects them.
+        Some(_) => None,
     }
 }

@@ -785,8 +785,8 @@ impl JobRuntime {
             "artifact application denied"
         );
         let paths = self.backend.paths(&services.session_id, id)?;
-        let outcome =
-            workspace::apply_artifact(&paths.workspace, entry, &self.working_root, force)?;
+        let target_root = self.working_root_for(&services.session_id);
+        let outcome = workspace::apply_artifact(&paths.workspace, entry, &target_root, force)?;
         Ok(json!({"path":outcome.path,"action":outcome.action,"bytes":outcome.bytes}))
     }
 
@@ -1034,7 +1034,8 @@ impl LaunchPreparer for DeferredPorts {
                 JobPayload::Process(task) => ProcessPreparer { working_root: runtime.working_root_for(&record.owner.session_id) }.plan(task).map_err(|e| anyhow!(e)),
                 JobPayload::Agent(task) => {
                     let grant = runtime.grant(record)?;
-                    let manifest = workspace::stage_inputs(&runtime.working_root, &task.inputs, &paths.workspace, WorkspaceLimits::default(), grant.sensitive_approved)?;
+                    let session_root = runtime.working_root_for(&record.owner.session_id);
+                    let manifest = workspace::stage_inputs(&session_root, &task.inputs, &paths.workspace, WorkspaceLimits::default(), grant.sensitive_approved)?;
                     let file = spec_ai_supervisor::output::create_private_file(&paths.dir.join("inputs.json"))?;
                     serde_json::to_writer(file, &manifest)?;
                     *grant.staged.lock().unwrap() = manifest;

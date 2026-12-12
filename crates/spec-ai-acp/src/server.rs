@@ -598,34 +598,23 @@ impl ServerState {
 
         let project = self.open_or_get_project(&cwd).await?;
         let project_root = project.root.clone();
-        let exists = match project.persistence.get_session(session_id) {
-            Ok(opt) => opt.is_some(),
+        let existing_record = match project.persistence.get_session(session_id) {
+            Ok(Some(rec)) => rec,
+            Ok(None) => {
+                drop(project);
+                self.maybe_release_project(&project_root).await;
+                return Err(v1::Error::session_not_found(session_id_wire.clone()).into());
+            },
             Err(err) => {
                 drop(project);
                 self.maybe_release_project(&project_root).await;
                 return Err(Error::internal_error().data(format!("{err:#}")));
             },
         };
-        if !exists {
-            drop(project);
-            self.maybe_release_project(&project_root).await;
-            return Err(v1::Error::session_not_found(session_id_wire.clone()).into());
-        }
 
-        let mut engine = match self
-            .build_engine(&project, session_id, &cwd, mcp_servers, false)
-            .await
-        {
-            Ok(engine) => engine,
-            Err(err) => {
-                drop(project);
-                self.maybe_release_project(&project_root).await;
-                return Err(err);
-            },
-        };
-
-        // Cancel and drain any replaced entry's active turn before reading history
-        // so a concurrently finalizing turn cannot commit after `load_history`.
+        // Cancel and drain any replaced entry's active turn BEFORE building the replacement
+        // engine so shared per-session job working directories and persisted `cwd` are not
+        // mutated while the previous turn can still launch tools or finalize messages.
         let prev_entry = self.sessions.lock().get(session_id).cloned();
         if let Some(prev) = &prev_entry {
             prev.cancel_active_turn();
@@ -634,8 +623,37 @@ impl ServerState {
             Some(prev) => Some(prev.engine.lock().await),
             None => None,
         };
+        let prior_job_cwd = prev_entry.as_ref().map(|prev| prev.cwd.clone());
+        let prior_stored_cwd = existing_record.cwd.clone();
+
+        let restore_prior_cwd = |proj: &SharedProject| {
+            proj.jobs
+                .set_session_working_dir(session_id, prior_job_cwd.clone());
+            let _ = proj
+                .persistence
+                .set_session_cwd(session_id, prior_stored_cwd.as_deref());
+            if let Ok(Some(rec)) = proj.persistence.get_session(session_id) {
+                let _ = proj.store.publish_session(&rec);
+            }
+        };
+
+        let mut engine = match self
+            .build_engine(&project, session_id, &cwd, mcp_servers, false)
+            .await
+        {
+            Ok(engine) => engine,
+            Err(err) => {
+                restore_prior_cwd(&project);
+                drop(prev_engine_guard);
+                drop(prev_entry);
+                drop(project);
+                self.maybe_release_project(&project_root).await;
+                return Err(err);
+            },
+        };
 
         if let Err(err) = engine.load_history(HISTORY_REPLAY_LIMIT) {
+            restore_prior_cwd(&project);
             drop(prev_engine_guard);
             drop(prev_entry);
             drop(project);
@@ -1226,7 +1244,6 @@ async fn try_execute_streaming_step(
     let message_id = v1::MessageId::new(entry.next_id("msg"));
     let mut accumulated = String::new();
     let mut streamed_text = String::new();
-    let mut buffering_think_prefix = false;
     let mut token_usage = None;
     let mut finish_reason = None;
 
@@ -1250,7 +1267,6 @@ async fn try_execute_streaming_step(
                     &message_id,
                     &mut accumulated,
                     &mut streamed_text,
-                    &mut buffering_think_prefix,
                     chunk,
                 ) {
                     return StreamingAttempt::Finished(Err(err));
@@ -1336,25 +1352,34 @@ struct TrackedToolCall {
     raw_input: serde_json::Value,
 }
 
+const THINK_OPEN_TAG: &str = "<think>";
+
+fn should_buffer_for_thinking_prefix(accumulated: &str) -> bool {
+    let trimmed = accumulated.trim_start();
+    trimmed.is_empty() || THINK_OPEN_TAG.starts_with(trimmed) || trimmed.starts_with(THINK_OPEN_TAG)
+}
+
 fn emit_incremental_stream_chunk(
     cx: &ConnectionTo<Client>,
     session_id_wire: &v1::SessionId,
     message_id: &v1::MessageId,
     accumulated: &mut String,
     streamed_text: &mut String,
-    buffering_think_prefix: &mut bool,
     chunk: String,
 ) -> Result<(), Error> {
     accumulated.push_str(&chunk);
-    if streamed_text.is_empty() && accumulated.trim_start().starts_with('<') {
-        *buffering_think_prefix = true;
-    }
-    if *buffering_think_prefix {
-        return Ok(());
-    }
-    streamed_text.push_str(&chunk);
-    let content_chunk = v1::ContentChunk::new(v1::ContentBlock::Text(v1::TextContent::new(chunk)))
-        .message_id(message_id.clone());
+    let payload = if streamed_text.is_empty() {
+        if should_buffer_for_thinking_prefix(accumulated) {
+            return Ok(());
+        }
+        accumulated.clone()
+    } else {
+        chunk
+    };
+    streamed_text.push_str(&payload);
+    let content_chunk =
+        v1::ContentChunk::new(v1::ContentBlock::Text(v1::TextContent::new(payload)))
+            .message_id(message_id.clone());
     cx.send_notification(v1::SessionNotification::new(
         session_id_wire.clone(),
         v1::SessionUpdate::AgentMessageChunk(content_chunk),
@@ -1415,7 +1440,6 @@ struct RunEventTracker<'a> {
     current_message_id: v1::MessageId,
     raw_accumulated_in_current_message: String,
     streamed_text_in_current_message: String,
-    buffering_think_prefix: bool,
     pending_tools: VecDeque<TrackedToolCall>,
 }
 
@@ -1432,7 +1456,6 @@ impl<'a> RunEventTracker<'a> {
             cx,
             raw_accumulated_in_current_message: String::new(),
             streamed_text_in_current_message: String::new(),
-            buffering_think_prefix: false,
             pending_tools: VecDeque::new(),
         }
     }
@@ -1443,32 +1466,18 @@ impl<'a> RunEventTracker<'a> {
                 self.current_message_id = v1::MessageId::new(self.entry.next_id("msg"));
                 self.raw_accumulated_in_current_message.clear();
                 self.streamed_text_in_current_message.clear();
-                self.buffering_think_prefix = false;
             },
-            RunEvent::MessageDelta { content, .. } => {
-                if !content.is_empty() {
-                    self.raw_accumulated_in_current_message.push_str(&content);
-                    if self.streamed_text_in_current_message.is_empty()
-                        && self
-                            .raw_accumulated_in_current_message
-                            .trim_start()
-                            .starts_with('<')
-                    {
-                        self.buffering_think_prefix = true;
-                    }
-                    if !self.buffering_think_prefix {
-                        self.streamed_text_in_current_message.push_str(&content);
-                        let chunk = v1::ContentChunk::new(v1::ContentBlock::Text(
-                            v1::TextContent::new(content),
-                        ))
-                        .message_id(self.current_message_id.clone());
-                        self.cx.send_notification(v1::SessionNotification::new(
-                            self.session_id_wire.clone(),
-                            v1::SessionUpdate::AgentMessageChunk(chunk),
-                        ))?;
-                    }
-                }
+            RunEvent::MessageDelta { content, .. } if !content.is_empty() => {
+                emit_incremental_stream_chunk(
+                    self.cx,
+                    self.session_id_wire,
+                    &self.current_message_id,
+                    &mut self.raw_accumulated_in_current_message,
+                    &mut self.streamed_text_in_current_message,
+                    content,
+                )?;
             },
+            RunEvent::MessageDelta { .. } => {},
             RunEvent::ToolCall {
                 tool_name,
                 arguments,

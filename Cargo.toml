@@ -29,7 +29,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2024"
-version = "1.1.1"
+version = "1.2.0"
 license = "AGPL-3.0-only"
 repository = "https://github.com/geoffsee/spec-ai"
 documentation = "https://docs.rs/spec-ai"

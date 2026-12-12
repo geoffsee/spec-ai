@@ -2248,6 +2248,192 @@ async fn tool_loop_prunes_stale_and_superseded_file_read_outputs_in_live_loop() 
 }
 
 #[tokio::test]
+async fn tool_loop_deduplicates_redundant_file_read_and_invalidates_on_edit_and_bash() {
+    struct DedupFileReadProvider {
+        prompts: std::sync::Mutex<Vec<String>>,
+        sample_path: std::path::PathBuf,
+    }
+
+    #[async_trait]
+    impl ModelProvider for DedupFileReadProvider {
+        async fn generate(&self, prompt: &str, _: &GenerationConfig) -> Result<ModelResponse> {
+            let step = {
+                let mut guard = self.prompts.lock().unwrap();
+                let idx = guard.len();
+                guard.push(prompt.to_string());
+                idx
+            };
+
+            let path = self.sample_path.to_string_lossy().to_string();
+            let (tool_calls, finish_reason, content) = match step {
+                0 => (
+                    Some(vec![ToolCall {
+                        id: "call-read-1".into(),
+                        function_name: "file_read".into(),
+                        arguments: json!({"path": path}),
+                    }]),
+                    "tool_calls",
+                    "",
+                ),
+                1 => (
+                    // Redundant identical read while call-read-1 is still unpruned in context.
+                    Some(vec![ToolCall {
+                        id: "call-read-2".into(),
+                        function_name: "file_read".into(),
+                        arguments: json!({"path": path}),
+                    }]),
+                    "tool_calls",
+                    "",
+                ),
+                2 => (
+                    Some(vec![ToolCall {
+                        id: "call-edit-1".into(),
+                        function_name: "file_edit".into(),
+                        arguments: json!({
+                            "path": path,
+                            "old_string": "ALPHA_CONTENT",
+                            "new_string": "BETA_CONTENT"
+                        }),
+                    }]),
+                    "tool_calls",
+                    "",
+                ),
+                3 => (
+                    // Read after file_edit must return fresh contents.
+                    Some(vec![ToolCall {
+                        id: "call-read-3".into(),
+                        function_name: "file_read".into(),
+                        arguments: json!({"path": path}),
+                    }]),
+                    "tool_calls",
+                    "",
+                ),
+                4 => (
+                    Some(vec![ToolCall {
+                        id: "call-bash-1".into(),
+                        function_name: "bash".into(),
+                        arguments: json!({"command": "true"}),
+                    }]),
+                    "tool_calls",
+                    "",
+                ),
+                5 => (
+                    // Read after bash must also return fresh contents.
+                    Some(vec![ToolCall {
+                        id: "call-read-4".into(),
+                        function_name: "file_read".into(),
+                        arguments: json!({"path": path}),
+                    }]),
+                    "tool_calls",
+                    "",
+                ),
+                _ => (None, "stop", "Done."),
+            };
+
+            Ok(ModelResponse {
+                content: content.into(),
+                model: "dedup-file-read-test".into(),
+                usage: None,
+                reasoning: None,
+                finish_reason: Some(finish_reason.into()),
+                tool_calls,
+            })
+        }
+
+        async fn stream(
+            &self,
+            _: &str,
+            _: &GenerationConfig,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<ModelStreamItem>> + Send>>> {
+            anyhow::bail!("not used")
+        }
+
+        fn metadata(&self) -> ProviderMetadata {
+            MultiStepProvider.metadata()
+        }
+
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+    }
+
+    let (mut agent, dir) = create_test_agent("dedup-file-read-live");
+    let root = dir.path().canonicalize().unwrap();
+    let db_path = root.join("dedup.duckdb");
+    let persistence = Persistence::new(&db_path).unwrap();
+    agent.persistence = persistence.clone();
+    agent.tool_registry = Arc::new(crate::tools::ToolRegistry::with_builtin_tools(
+        Some(Arc::new(persistence)),
+        None,
+        None,
+        Vec::new(),
+    ));
+
+    let sample_path = root.join("sample.rs");
+    std::fs::write(&sample_path, "fn main() { /* ALPHA_CONTENT */ }\n").unwrap();
+
+    let provider = Arc::new(DedupFileReadProvider {
+        prompts: std::sync::Mutex::new(Vec::new()),
+        sample_path: sample_path.clone(),
+    });
+    agent.provider = provider.clone();
+    agent.set_working_dir(Some(root));
+    agent.set_approval_override(Some(ApprovalMode::AllowAll));
+    agent.set_safety_config(SafetyConfig {
+        max_model_calls_per_run: 10,
+        max_tool_calls_per_run: 10,
+        max_tool_loop_iterations: 10,
+        max_repeated_tool_calls: 10,
+        recent_tool_results_to_keep: 6,
+        stale_tool_result_max_chars: 600,
+        ..SafetyConfig::default()
+    });
+
+    let output = agent
+        .run_step("Inspect and update sample.rs")
+        .await
+        .expect("run_step should succeed");
+    assert_eq!(output.response, "Done.");
+
+    // Invocation 0: real read, Invocation 1: deduplicated hint, Invocation 3 & 5: fresh reads.
+    assert_eq!(output.tool_invocations.len(), 6);
+    assert!(
+        output.tool_invocations[0]
+            .output
+            .as_deref()
+            .unwrap_or("")
+            .contains("ALPHA_CONTENT")
+    );
+    assert_eq!(
+        output.tool_invocations[1].output.as_deref(),
+        Some(
+            "File unchanged since tool call call-read-1; reuse the contents already in context or specify a different line range."
+        )
+    );
+    assert!(
+        output.tool_invocations[3]
+            .output
+            .as_deref()
+            .unwrap_or("")
+            .contains("BETA_CONTENT")
+    );
+    assert!(
+        output.tool_invocations[5]
+            .output
+            .as_deref()
+            .unwrap_or("")
+            .contains("BETA_CONTENT")
+    );
+
+    // On step 2 (immediately after the deduplicated read), `call-read-1`'s contents
+    // must still be visible verbatim and NOT superseded by `call-read-2`.
+    let prompts = provider.prompts.lock().unwrap();
+    assert!(prompts[2].contains("ALPHA_CONTENT"));
+    assert!(prompts[2].contains("File unchanged since tool call call-read-1"));
+    assert!(!prompts[2].contains("[pruned superseded tool result:"));
+}
+
+#[tokio::test]
 async fn load_history_auto_compacts_large_resumed_session_and_bounds_next_prompt() {
     let (mut agent, _dir) = create_test_agent("resume-auto-compact");
     let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));

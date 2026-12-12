@@ -372,7 +372,7 @@ impl AgentCore {
             .await
     }
 
-    fn resolve_tool_args_for_working_dir<'a>(
+    pub(super) fn resolve_tool_args_for_working_dir<'a>(
         &self,
         tool_name: &str,
         args: &'a Value,
@@ -545,7 +545,7 @@ impl AgentCore {
         }
     }
 
-    fn log_tool_result(
+    pub(super) fn log_tool_result(
         &self,
         run_id: &str,
         tool_name: &str,
@@ -571,7 +571,7 @@ impl AgentCore {
         Ok(())
     }
 
-    fn emit_tool_result(&self, run_id: &str, tool_name: &str, result: &ToolResult) {
+    pub(super) fn emit_tool_result(&self, run_id: &str, tool_name: &str, result: &ToolResult) {
         // A22: tool result success/failure by tool.
         crate::agent::telemetry::record_tool_result(result.success);
         self.emit_event(RunEvent::ToolResult {

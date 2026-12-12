@@ -28,6 +28,44 @@ impl SafetyLimitHit {
         }
     }
 
+    fn with_token_breakdown(
+        limit: impl Into<String>,
+        configured: u64,
+        observed: u64,
+        stats: &SafetyStats,
+        cached_weight: Option<f64>,
+    ) -> Self {
+        let limit = limit.into();
+        let breakdown = match cached_weight {
+            Some(weight) => format!(
+                "tokens: input={}, cached={}, uncached={}, output={}, total={}, cached_weight={}",
+                stats.input_tokens,
+                stats.cached_tokens,
+                stats.uncached_tokens,
+                stats.output_tokens,
+                stats.total_tokens,
+                weight
+            ),
+            None => format!(
+                "tokens: input={}, cached={}, uncached={}, output={}, total={}",
+                stats.input_tokens,
+                stats.cached_tokens,
+                stats.uncached_tokens,
+                stats.output_tokens,
+                stats.total_tokens
+            ),
+        };
+        Self {
+            message: format!(
+                "Stopped because recursion/cost safety limit was reached: {} (configured {}, observed {}; {}).",
+                limit, configured, observed, breakdown
+            ),
+            limit,
+            configured,
+            observed,
+        }
+    }
+
     pub fn finish_reason(&self) -> String {
         format!("safety_limit:{}", self.limit)
     }
@@ -43,9 +81,37 @@ pub struct SafetyStats {
     pub repeated_tool_calls: usize,
     pub prompt_bytes: usize,
     pub tool_output_bytes: usize,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default)]
+    pub uncached_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
     pub total_tokens: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit_hit: Option<SafetyLimitHit>,
+}
+
+impl SafetyStats {
+    /// Effective total tokens after applying an optional weight in `[0.0, 1.0]`
+    /// to cached input tokens. When `cached_token_budget_weight` is `None`,
+    /// returns raw `total_tokens` (1:1 backwards-compatible behavior).
+    pub fn effective_total_tokens(&self, cached_token_budget_weight: Option<f64>) -> u64 {
+        let Some(weight) = cached_token_budget_weight else {
+            return self.total_tokens;
+        };
+        let weight = if weight.is_finite() {
+            weight.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let effective_cached = self.cached_tokens.min(self.total_tokens);
+        let weighted_cached = ((effective_cached as f64) * weight).round() as u64;
+        let discount = effective_cached.saturating_sub(weighted_cached);
+        self.total_tokens.saturating_sub(discount)
+    }
 }
 
 #[derive(Debug)]
@@ -187,22 +253,47 @@ impl RunSafetyBudget {
             return Ok(());
         }
 
+        let input_tokens = usage.prompt_tokens as u64;
+        let cached_tokens = usage.cached_tokens as u64;
+        let output_tokens = usage.completion_tokens as u64;
+        let uncached_tokens = input_tokens
+            .saturating_sub(cached_tokens)
+            .saturating_add(output_tokens);
+
+        state.stats.input_tokens = state.stats.input_tokens.saturating_add(input_tokens);
+        state.stats.cached_tokens = state.stats.cached_tokens.saturating_add(cached_tokens);
+        state.stats.uncached_tokens = state.stats.uncached_tokens.saturating_add(uncached_tokens);
+        state.stats.output_tokens = state.stats.output_tokens.saturating_add(output_tokens);
         state.stats.total_tokens = state
             .stats
             .total_tokens
             .saturating_add(usage.total_tokens as u64);
-        let total_tokens = state
-            .stats
-            .total_tokens
-            .saturating_add(state.reserved.total_tokens);
+
         crate::agent::telemetry::record_safety_usage("tokens", usage.total_tokens as u64);
+
+        if let Some(configured_uncached) = state.config.max_uncached_tokens_per_run {
+            let observed_uncached = state.stats.uncached_tokens;
+            if observed_uncached > configured_uncached {
+                return Err(Self::set_hit(
+                    &mut state,
+                    "max_uncached_tokens_per_run",
+                    configured_uncached,
+                    observed_uncached,
+                ));
+            }
+        }
+
+        let effective_total_tokens = state
+            .stats
+            .effective_total_tokens(state.config.cached_token_budget_weight)
+            .saturating_add(state.reserved.total_tokens);
         let configured = state.config.max_total_tokens_per_run;
-        if total_tokens > configured {
+        if effective_total_tokens > configured {
             return Err(Self::set_hit(
                 &mut state,
                 "max_total_tokens_per_run",
                 configured,
-                total_tokens,
+                effective_total_tokens,
             ));
         }
 
@@ -320,7 +411,8 @@ impl RunSafetyBudget {
             (
                 "max_total_tokens_per_run",
                 s.config.max_total_tokens_per_run,
-                s.stats.total_tokens,
+                s.stats
+                    .effective_total_tokens(s.config.cached_token_budget_weight),
                 s.reserved.total_tokens,
                 allowance.total_tokens,
             ),
@@ -355,7 +447,24 @@ impl RunSafetyBudget {
         configured: u64,
         observed: u64,
     ) -> SafetyLimitHit {
-        let hit = SafetyLimitHit::new(limit, configured, observed);
+        let is_token_limit =
+            limit == "max_total_tokens_per_run" || limit == "max_uncached_tokens_per_run";
+        let hit = if is_token_limit || state.stats.total_tokens > 0 {
+            let cached_weight = if limit == "max_total_tokens_per_run" {
+                state.config.cached_token_budget_weight
+            } else {
+                None
+            };
+            SafetyLimitHit::with_token_breakdown(
+                limit,
+                configured,
+                observed,
+                &state.stats,
+                cached_weight,
+            )
+        } else {
+            SafetyLimitHit::new(limit, configured, observed)
+        };
         if state.stats.limit_hit.is_none() {
             state.stats.limit_hit = Some(hit.clone());
         }
@@ -456,4 +565,144 @@ fn tool_fingerprint(tool_name: &str, args: &Value) -> String {
     let args_json = serde_json::to_string(args).unwrap_or_else(|_| args.to_string());
     let hash = blake3::hash(args_json.as_bytes()).to_hex().to_string();
     format!("{}:{}", tool_name, hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usage(prompt: u32, cached: u32, completion: u32) -> TokenUsage {
+        TokenUsage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt + completion,
+            cached_tokens: cached,
+        }
+    }
+
+    #[test]
+    fn raw_max_total_tokens_enforces_backwards_compatible_budget_and_reports_breakdown() {
+        let budget = RunSafetyBudget::new(SafetyConfig {
+            max_total_tokens_per_run: 500_000,
+            ..SafetyConfig::default()
+        });
+
+        // 400k input (300k cached) + 50k output = 450k total -> within 500k raw limit.
+        budget
+            .record_token_usage(&usage(400_000, 300_000, 50_000))
+            .unwrap();
+        let stats = budget.stats();
+        assert_eq!(stats.input_tokens, 400_000);
+        assert_eq!(stats.cached_tokens, 300_000);
+        assert_eq!(stats.uncached_tokens, 150_000);
+        assert_eq!(stats.output_tokens, 50_000);
+        assert_eq!(stats.total_tokens, 450_000);
+
+        // Next call pushes raw total to 550k -> exceeds 500k even though uncached is only 180k.
+        let hit = budget
+            .record_token_usage(&usage(80_000, 70_000, 20_000))
+            .unwrap_err();
+        assert_eq!(hit.limit, "max_total_tokens_per_run");
+        assert_eq!(hit.configured, 500_000);
+        assert_eq!(hit.observed, 550_000);
+        assert_eq!(hit.finish_reason(), "safety_limit:max_total_tokens_per_run");
+        assert!(hit.message.contains("input=480000"));
+        assert!(hit.message.contains("cached=370000"));
+        assert!(hit.message.contains("uncached=180000"));
+        assert!(hit.message.contains("output=70000"));
+        assert!(hit.message.contains("total=550000"));
+    }
+
+    #[test]
+    fn max_uncached_tokens_allows_high_cached_input_and_stops_when_uncached_exceeded() {
+        let budget = RunSafetyBudget::new(SafetyConfig {
+            max_total_tokens_per_run: 2_000_000,
+            max_uncached_tokens_per_run: Some(300_000),
+            ..SafetyConfig::default()
+        });
+
+        // Benchmark Turn 1: 733,307 input (491,520 cached) + 40,974 output = 282,761 uncached.
+        budget
+            .record_token_usage(&usage(733_307, 491_520, 40_974))
+            .unwrap();
+        let stats = budget.stats();
+        assert_eq!(stats.input_tokens, 733_307);
+        assert_eq!(stats.cached_tokens, 491_520);
+        assert_eq!(stats.uncached_tokens, 282_761);
+        assert_eq!(stats.output_tokens, 40_974);
+        assert_eq!(stats.total_tokens, 774_281);
+
+        // Another heavily cached call adding 20,000 uncached (10k uncached input + 10k output)
+        // pushes uncached to 302,761 > 300,000 while raw total is still well below 2,000,000.
+        let hit = budget
+            .record_token_usage(&usage(110_000, 100_000, 10_000))
+            .unwrap_err();
+        assert_eq!(hit.limit, "max_uncached_tokens_per_run");
+        assert_eq!(hit.configured, 300_000);
+        assert_eq!(hit.observed, 302_761);
+        assert_eq!(
+            hit.finish_reason(),
+            "safety_limit:max_uncached_tokens_per_run"
+        );
+        assert!(hit.message.contains("input=843307"));
+        assert!(hit.message.contains("cached=591520"));
+        assert!(hit.message.contains("uncached=302761"));
+        assert!(hit.message.contains("output=50974"));
+        assert!(hit.message.contains("total=894281"));
+    }
+
+    #[test]
+    fn cached_token_budget_weight_discounts_cached_tokens_against_max_total_tokens() {
+        // Weight = 0.1: benchmark turn has 282,761 uncached + 49,152 (10% of 491,520) = 331,913 effective.
+        let generous = RunSafetyBudget::new(SafetyConfig {
+            max_total_tokens_per_run: 400_000,
+            cached_token_budget_weight: Some(0.1),
+            ..SafetyConfig::default()
+        });
+        generous
+            .record_token_usage(&usage(733_307, 491_520, 40_974))
+            .unwrap();
+        assert_eq!(generous.stats().effective_total_tokens(Some(0.1)), 331_913);
+
+        let tighter = RunSafetyBudget::new(SafetyConfig {
+            max_total_tokens_per_run: 300_000,
+            cached_token_budget_weight: Some(0.1),
+            ..SafetyConfig::default()
+        });
+        let hit = tighter
+            .record_token_usage(&usage(733_307, 491_520, 40_974))
+            .unwrap_err();
+        assert_eq!(hit.limit, "max_total_tokens_per_run");
+        assert_eq!(hit.configured, 300_000);
+        assert_eq!(hit.observed, 331_913);
+        assert!(hit.message.contains("input=733307"));
+        assert!(hit.message.contains("cached=491520"));
+        assert!(hit.message.contains("uncached=282761"));
+        assert!(hit.message.contains("output=40974"));
+        assert!(hit.message.contains("total=774281"));
+        assert!(hit.message.contains("cached_weight=0.1"));
+
+        // Weight = 0.0 treats cached tokens as free (effective == uncached).
+        assert_eq!(generous.stats().effective_total_tokens(Some(0.0)), 282_761);
+        // Weight = 1.0 matches raw total tokens.
+        assert_eq!(generous.stats().effective_total_tokens(Some(1.0)), 774_281);
+    }
+
+    #[test]
+    fn uncached_tokens_saturates_when_cached_exceeds_prompt() {
+        let budget = RunSafetyBudget::new(SafetyConfig {
+            max_total_tokens_per_run: 100_000,
+            max_uncached_tokens_per_run: Some(10_000),
+            ..SafetyConfig::default()
+        });
+
+        budget
+            .record_token_usage(&usage(1_000, 1_500, 500))
+            .unwrap();
+        let stats = budget.stats();
+        assert_eq!(stats.uncached_tokens, 500);
+        assert_eq!(stats.input_tokens, 1_000);
+        assert_eq!(stats.cached_tokens, 1_500);
+        assert_eq!(stats.output_tokens, 500);
+    }
 }

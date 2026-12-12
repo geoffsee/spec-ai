@@ -18,7 +18,14 @@ jobs:
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
+      used_pat: ${{ steps.token-mode.outputs.used_pat }}
     steps:
+      - name: Detect release token mode
+        id: token-mode
+        env:
+          HAS_PAT: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
+        run: echo "used_pat=${HAS_PAT}" >> "$GITHUB_OUTPUT"
+
       - name: Run release-please
         id: release
         uses: googleapis/release-please-action@v4
@@ -59,7 +66,7 @@ jobs:
   run-release:
     name: Build & Publish Release
     needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
+    if: needs.release-please.outputs.release_created == 'true' && needs.release-please.outputs.used_pat != 'true'
     permissions:
       contents: write
       packages: write

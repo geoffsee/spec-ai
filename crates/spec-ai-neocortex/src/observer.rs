@@ -14,7 +14,7 @@ use crate::discrete_memory::{DiscreteMemorySnapshot, DiscreteSequenceMemory, SDR
 use crate::encoding::{SparseProjection, drive_to_sdr_indices};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::time::Instant;
 
@@ -32,6 +32,25 @@ const NOVELTY_COLUMNS: usize = 512;
 
 /// Active bits per novelty SDR.
 const NOVELTY_ACTIVE_BITS: usize = 20;
+
+/// Dimension of the fixed-size projected signature stored in the familiarity trace.
+const FAMILIARITY_DIM: usize = 256;
+
+/// Maximum number of distinct recent patterns retained in the familiarity trace.
+const FAMILIARITY_CAPACITY: usize = 512;
+
+/// Cosine similarity floor below which a projected pattern is treated as novel.
+/// Absorbs random-projection noise between orthogonal inputs even at full capacity.
+const FAMILIARITY_SIMILARITY_FLOOR: f32 = 0.25;
+
+/// Similarity threshold above which an incoming pattern refreshes an existing
+/// trace entry instead of occupying a new slot.
+const FAMILIARITY_DEDUP_THRESHOLD: f32 = 0.999;
+
+/// Weight of HTM temporal sequence anomaly relative to static pattern familiarity.
+/// Keeps exact repeats low on the first repetition while still rewarding learned
+/// temporal transitions.
+const SEQUENCE_NOVELTY_WEIGHT: f32 = 0.15;
 
 /// Norm of the excitatory window-count vector seen by the readout.
 const FEATURE_NORM: f32 = 8.0;
@@ -165,6 +184,8 @@ struct ObserverSnapshot {
     readout_bias: Vec<f32>,
     dopamine: f32,
     observations: u64,
+    #[serde(default)]
+    familiarity_trace: VecDeque<Vec<f32>>,
 }
 
 /// Runs the cortex for observation and learning.
@@ -174,6 +195,8 @@ pub struct CortexObserver {
     discrete: DiscreteSequenceMemory,
     projection: SparseProjection,
     context_projection: SparseProjection,
+    familiarity_projection: SparseProjection,
+    familiarity_trace: VecDeque<Vec<f32>>,
     readout: OnlineDecoder,
     feature_indices: Vec<usize>,
     last_features: Vec<f32>,
@@ -215,6 +238,8 @@ impl CortexObserver {
             config.input_sparsity,
             config.context_drive_ns,
         );
+        let familiarity_projection =
+            SparseProjection::new(FAMILIARITY_DIM, config.seed ^ 0xFA_0001);
         let readout = OnlineDecoder::with_seed(
             config.num_routes.max(1),
             feature_indices.clone(),
@@ -231,6 +256,8 @@ impl CortexObserver {
             discrete,
             projection,
             context_projection,
+            familiarity_projection,
+            familiarity_trace: VecDeque::new(),
             readout,
             feature_indices,
             last_features: features,
@@ -349,7 +376,7 @@ impl CortexObserver {
         };
         self.last_features = features;
 
-        let novelty = self.observe_novelty(&drive);
+        let novelty = self.observe_novelty(input, &drive);
 
         CortexSignals {
             healthy,
@@ -373,17 +400,76 @@ impl CortexObserver {
         features
     }
 
-    /// Feed the encoded input to the discrete sequence memory and report its
-    /// anomaly score: low for an input the memory already predicts, high for
-    /// one it does not.
-    fn observe_novelty(&mut self, drive: &[f32]) -> f32 {
+    /// Estimate novelty by combining HTM temporal sequence anomaly with static
+    /// pattern familiarity against the recent projected-input trace.
+    ///
+    /// HTM temporal memory predicts *transitions* (`A -> B`), so an exact repeat
+    /// (`X -> A -> A`) or non-consecutive repeat (`A -> B -> A`) has never seen
+    /// that transition before and scores `sequence_anomaly = 1.0`. Blending with
+    /// a bounded cosine-similarity familiarity trace ensures exact repeats and
+    /// close paraphrases score reliably lower than unseen orthogonal inputs
+    /// while still rewarding learned sequences.
+    fn observe_novelty(&mut self, input: &[f32], drive: &[f32]) -> f32 {
         let dimensions = self.discrete.config().sdr_dimensions;
         let bits = drive_to_sdr_indices(drive, dimensions, self.discrete.config().active_bits);
-        if bits.is_empty() {
+        let sequence_anomaly = if bits.is_empty() {
+            1.0
+        } else {
+            let sdr = SDR::new(bits, dimensions);
+            self.discrete.tick(&sdr).anomaly_score.clamp(0.0, 1.0)
+        };
+        let familiarity_novelty = self.observe_familiarity(input);
+        (SEQUENCE_NOVELTY_WEIGHT * sequence_anomaly
+            + (1.0 - SEQUENCE_NOVELTY_WEIGHT) * familiarity_novelty)
+            .clamp(0.0, 1.0)
+    }
+
+    /// Score `input` against the recent familiarity trace (0 = exact repeat,
+    /// 1 = unseen/orthogonal) and record its normalized signature afterward.
+    fn observe_familiarity(&mut self, input: &[f32]) -> f32 {
+        let mut sig = self.familiarity_projection.project(input);
+        let norm = sig.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if norm <= 0.0 || !norm.is_finite() {
             return 1.0;
         }
-        let sdr = SDR::new(bits, dimensions);
-        self.discrete.tick(&sdr).anomaly_score.clamp(0.0, 1.0)
+        for v in &mut sig {
+            *v /= norm;
+        }
+
+        let mut best_idx: Option<usize> = None;
+        let mut max_sim = f32::NEG_INFINITY;
+        for (idx, prev) in self.familiarity_trace.iter().enumerate() {
+            if prev.len() != sig.len() {
+                continue;
+            }
+            let sim: f32 = sig.iter().zip(prev).map(|(a, b)| a * b).sum();
+            if sim > max_sim {
+                max_sim = sim;
+                best_idx = Some(idx);
+            }
+        }
+
+        let familiarity = if best_idx.is_some() {
+            ((max_sim - FAMILIARITY_SIMILARITY_FLOOR) / (1.0 - FAMILIARITY_SIMILARITY_FLOOR))
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        if let Some(idx) = best_idx
+            && max_sim >= FAMILIARITY_DEDUP_THRESHOLD
+        {
+            if let Some(entry) = self.familiarity_trace.remove(idx) {
+                self.familiarity_trace.push_back(entry);
+            }
+        } else {
+            if self.familiarity_trace.len() >= FAMILIARITY_CAPACITY {
+                self.familiarity_trace.pop_front();
+            }
+            self.familiarity_trace.push_back(sig);
+        }
+
+        1.0 - familiarity
     }
 
     /// Supervised label for the most recent observation.
@@ -413,6 +499,7 @@ impl CortexObserver {
             readout_bias: self.readout.bias().to_vec(),
             dopamine: self.network.dopamine,
             observations: self.observations,
+            familiarity_trace: self.familiarity_trace.clone(),
         }
     }
 
@@ -479,6 +566,11 @@ impl CortexObserver {
             .readout
             .set_weights(snapshot.readout_weights, snapshot.readout_bias);
         observer.observations = snapshot.observations;
+        let mut trace = snapshot.familiarity_trace;
+        while trace.len() > FAMILIARITY_CAPACITY {
+            trace.pop_front();
+        }
+        observer.familiarity_trace = trace;
         Ok(observer)
     }
 }
@@ -983,5 +1075,149 @@ mod tests {
         };
         let observer = CortexObserver::new(smaller).unwrap();
         assert_eq!(observer.last_features().len(), 64 + 128 + 64);
+    }
+
+    /// Construct a unit vector with an exact cosine similarity `target_cos` to `base`.
+    fn paraphrase_with_cosine(base: &[f32], noise_seed: u64, target_cos: f32) -> Vec<f32> {
+        let norm_base = base.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let u: Vec<f32> = base.iter().map(|v| v / norm_base).collect();
+        let raw = vector(noise_seed, base.len());
+        let dot: f32 = raw.iter().zip(&u).map(|(a, b)| a * b).sum();
+        let mut ortho: Vec<f32> = raw.iter().zip(&u).map(|(r, ui)| r - dot * ui).collect();
+        let norm_ortho = ortho.iter().map(|v| v * v).sum::<f32>().sqrt();
+        for v in &mut ortho {
+            *v /= norm_ortho;
+        }
+        let sin = (1.0 - target_cos * target_cos).max(0.0).sqrt();
+        u.iter()
+            .zip(&ortho)
+            .map(|(ui, oi)| target_cos * ui + sin * oi)
+            .collect()
+    }
+
+    #[test]
+    fn test_novel_orthogonal_inputs_report_high_novelty() {
+        let mut observer = CortexObserver::new(ObserverConfig::default()).unwrap();
+        // Construct pairwise-orthogonal unit basis blocks in 384 dims.
+        for i in 0..8usize {
+            let mut input = vec![0.0f32; 384];
+            for slot in &mut input[i * 48..(i + 1) * 48] {
+                *slot = 1.0;
+            }
+            let signals = observer.observe(&input);
+            assert!(signals.healthy, "orthogonal input {i} unhealthy");
+            assert!(
+                signals.novelty > 0.7,
+                "orthogonal input {i} novelty too low: {}",
+                signals.novelty
+            );
+        }
+    }
+
+    #[test]
+    fn test_exact_consecutive_and_non_consecutive_repeats_report_low_novelty() {
+        let mut observer = CortexObserver::new(ObserverConfig::default()).unwrap();
+        let prompt_a = vector(201, 384);
+        let prompt_b = vector(202, 384);
+        let prompt_c = vector(203, 384);
+
+        // Turn 1 (A), Turn 2 (B): both unseen.
+        let turn1 = observer.observe(&prompt_a).novelty;
+        let turn2 = observer.observe(&prompt_b).novelty;
+        assert!(turn1 > 0.7, "first observation novelty {turn1}");
+        assert!(turn2 > 0.7, "second distinct observation novelty {turn2}");
+
+        // Turn 3: exact consecutive repeat of Turn 2 (the v1.3.0 regression scenario).
+        let consecutive_repeat = observer.observe(&prompt_b).novelty;
+        assert!(
+            consecutive_repeat < 0.3,
+            "consecutive repeat novelty stayed high: {consecutive_repeat}"
+        );
+
+        // Turn 4: novel prompt C.
+        let turn4 = observer.observe(&prompt_c).novelty;
+        assert!(turn4 > 0.7, "novel prompt C novelty {turn4}");
+
+        // Turn 5: non-consecutive exact repeat of Turn 1 (A).
+        let non_consecutive_repeat = observer.observe(&prompt_a).novelty;
+        assert!(
+            non_consecutive_repeat < 0.3,
+            "non-consecutive repeat novelty stayed high: {non_consecutive_repeat}"
+        );
+    }
+
+    #[test]
+    fn test_close_paraphrases_score_lower_than_novel_inputs() {
+        let mut observer = CortexObserver::new(ObserverConfig::default()).unwrap();
+        let anchor = vector(301, 384);
+        let para_95 = paraphrase_with_cosine(&anchor, 302, 0.95);
+        let para_88 = paraphrase_with_cosine(&anchor, 303, 0.88);
+        let novel = vector(304, 384);
+
+        let initial = observer.observe(&anchor).novelty;
+        assert!(initial > 0.7, "anchor initial novelty {initial}");
+
+        let exact = observer.observe(&anchor).novelty;
+        let novel_score = observer.observe(&novel).novelty;
+
+        // Evaluate paraphrases on fresh clones of the post-anchor state so
+        // earlier paraphrases do not bias later ones.
+        let mut obs_95 = CortexObserver::new(ObserverConfig::default()).unwrap();
+        obs_95.observe(&anchor);
+        let score_95 = obs_95.observe(&para_95).novelty;
+
+        let mut obs_88 = CortexObserver::new(ObserverConfig::default()).unwrap();
+        obs_88.observe(&anchor);
+        let score_88 = obs_88.observe(&para_88).novelty;
+
+        assert!(exact < 0.3, "exact repeat novelty {exact}");
+        assert!(novel_score > 0.7, "novel input novelty {novel_score}");
+        assert!(
+            exact < score_95 && score_95 < novel_score,
+            "expected exact ({exact}) < para_95 ({score_95}) < novel ({novel_score})"
+        );
+        assert!(
+            score_95 < score_88 && score_88 < novel_score,
+            "expected para_95 ({score_95}) < para_88 ({score_88}) < novel ({novel_score})"
+        );
+    }
+
+    #[test]
+    fn test_snapshot_preserves_familiarity_and_loads_legacy_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("familiarity.json");
+
+        let seen = vector(401, 384);
+        let unseen = vector(402, 384);
+
+        let mut observer = CortexObserver::new(ObserverConfig::default()).unwrap();
+        let first = observer.observe(&seen).novelty;
+        assert!(first > 0.7, "initial novelty {first}");
+        observer.save(&path).unwrap();
+
+        // Reloading must remember `seen` as familiar and `unseen` as novel.
+        let mut restored = CortexObserver::load(&path).unwrap();
+        let repeat_after_load = restored.observe(&seen).novelty;
+        let novel_after_load = restored.observe(&unseen).novelty;
+        assert!(
+            repeat_after_load < 0.3,
+            "repeat after load lost familiarity: {repeat_after_load}"
+        );
+        assert!(
+            novel_after_load > 0.7,
+            "novel after load scored too low: {novel_after_load}"
+        );
+
+        // Legacy v2 snapshot without `familiarity_trace` must still load cleanly.
+        let mut value: serde_json::Value = serde_json::to_value(observer.snapshot()).unwrap();
+        let removed = value.as_object_mut().unwrap().remove("familiarity_trace");
+        assert!(
+            removed.is_some(),
+            "snapshot should include familiarity_trace"
+        );
+        let legacy_path = dir.path().join("legacy_v2.json");
+        std::fs::write(&legacy_path, serde_json::to_string(&value).unwrap()).unwrap();
+        let mut legacy = CortexObserver::load(&legacy_path).unwrap();
+        assert!(legacy.observe(&unseen).healthy);
     }
 }

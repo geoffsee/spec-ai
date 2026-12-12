@@ -15,8 +15,9 @@ pub use a2a::{A2aConfig, A2aPushConfig, A2aRemoteConfig, A2aServerConfig};
 pub use agent::AgentProfile;
 pub use agent_config::{
     AppConfig, ApprovalConfig, ApprovalMode, AudioConfig, AuthConfig, DatabaseConfig, Effort,
-    GoalsConfig, LoggingConfig, McpConfig, McpServerConfig, MeshConfig, ModelConfig, Osc52Mode,
-    PluginConfig, SafetyConfig, SkillsConfig, SyncConfig, SyncNamespace, TtsConfig, UiConfig,
+    EmbeddingsConfig, GoalsConfig, LoggingConfig, McpConfig, McpServerConfig, MeshConfig,
+    ModelConfig, Osc52Mode, PluginConfig, SafetyConfig, SkillsConfig, SyncConfig, SyncNamespace,
+    TtsConfig, UiConfig,
 };
 pub use registry::AgentRegistry;
 pub use telemetry::{

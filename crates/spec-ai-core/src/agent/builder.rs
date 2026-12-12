@@ -15,13 +15,11 @@ use crate::agent::providers::MLXProvider;
 #[cfg(feature = "openai")]
 use crate::agent::providers::openai::OpenAIProvider;
 use crate::config::{AgentProfile, AgentRegistry, AppConfig, ModelConfig};
-use crate::embeddings::EmbeddingsClient;
+use crate::embeddings::{EmbeddingsClient, create_embeddings_client_from_config};
 use crate::persistence::Persistence;
 use crate::policy::PolicyEngine;
 use crate::tools::ToolRegistry;
 use anyhow::{Context, Result, anyhow};
-#[cfg(any(feature = "mlx", feature = "lmstudio"))]
-use async_openai::config::OpenAIConfig;
 use std::sync::Arc;
 use tracing::{info, warn};
 
@@ -602,70 +600,6 @@ fn load_registry_plugins(registry: &mut ToolRegistry, config: Option<&AppConfig>
     Ok(())
 }
 
-fn create_embeddings_client_from_config(config: &AppConfig) -> Result<Option<EmbeddingsClient>> {
-    let model = &config.model;
-    let Some(model_name) = &model.embeddings_model else {
-        return Ok(None);
-    };
-
-    #[cfg(feature = "mlx")]
-    {
-        if ProviderKind::from_str(&model.provider) == Some(ProviderKind::MLX) {
-            return Ok(Some(build_mlx_embeddings_client(model_name)));
-        }
-    }
-
-    #[cfg(feature = "lmstudio")]
-    {
-        if ProviderKind::from_str(&model.provider) == Some(ProviderKind::LMStudio) {
-            return Ok(Some(build_lmstudio_embeddings_client(model_name)));
-        }
-    }
-
-    let client = if let Some(source) = &model.api_key_source {
-        let api_key = resolve_api_key(source)?;
-        EmbeddingsClient::with_api_key(model_name.clone(), api_key)
-    } else {
-        EmbeddingsClient::new(model_name.clone())
-    };
-
-    Ok(Some(client))
-}
-
-#[cfg(feature = "mlx")]
-fn build_mlx_embeddings_client(model_name: &str) -> EmbeddingsClient {
-    let endpoint =
-        std::env::var("MLX_ENDPOINT").unwrap_or_else(|_| "http://localhost:10240".to_string());
-    let api_base = if endpoint.ends_with("/v1") {
-        endpoint
-    } else {
-        format!("{}/v1", endpoint)
-    };
-
-    let config = OpenAIConfig::new()
-        .with_api_base(api_base)
-        .with_api_key("mlx-key");
-
-    EmbeddingsClient::with_config(model_name.to_string(), config)
-}
-
-#[cfg(feature = "lmstudio")]
-fn build_lmstudio_embeddings_client(model_name: &str) -> EmbeddingsClient {
-    let endpoint =
-        std::env::var("LMSTUDIO_ENDPOINT").unwrap_or_else(|_| "http://localhost:1234".to_string());
-    let api_base = if endpoint.ends_with("/v1") {
-        endpoint
-    } else {
-        format!("{}/v1", endpoint)
-    };
-
-    let config = OpenAIConfig::new()
-        .with_api_base(api_base)
-        .with_api_key("lmstudio-key");
-
-    EmbeddingsClient::with_config(model_name.to_string(), config)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,6 +627,7 @@ mod tests {
                 default_effort: None,
                 effort_routes: Default::default(),
             },
+            embeddings: None,
             ui: UiConfig {
                 prompt: "> ".to_string(),
                 theme: "default".to_string(),

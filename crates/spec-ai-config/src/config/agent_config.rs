@@ -47,6 +47,9 @@ pub struct AppConfig {
     /// Model provider configuration
     #[serde(default)]
     pub model: ModelConfig,
+    /// Decoupled embeddings provider configuration (overrides legacy `model.embeddings_model`)
+    #[serde(default)]
+    pub embeddings: Option<EmbeddingsConfig>,
     /// UI configuration
     #[serde(default)]
     pub ui: UiConfig,
@@ -223,6 +226,10 @@ impl AppConfig {
         self.safety.validate()?;
         self.approval.validate()?;
         self.a2a.validate()?;
+
+        if let Some(ref embeddings) = self.embeddings {
+            embeddings.validate()?;
+        }
 
         // Validate log level
         match self.logging.level.as_str() {
@@ -533,6 +540,76 @@ pub struct ModelConfig {
     /// Per-effort model name routes used instead of native effort controls.
     #[serde(default)]
     pub effort_routes: std::collections::BTreeMap<Effort, String>,
+}
+
+/// Decoupled embeddings provider configuration (`[embeddings]` TOML section).
+///
+/// When present, this takes precedence over the legacy `model.embeddings_model`
+/// field and keeps embeddings credentials/provider independent from the chat
+/// model provider.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct EmbeddingsConfig {
+    /// Embeddings provider (`"openai"`, `"mlx"`, `"lmstudio"`, `"model2vec"`, `"ort"`).
+    pub provider: String,
+    /// Model identifier (e.g. `"minishlab/potion-base-2M"`,
+    /// `"ibm-granite/granite-embedding-small-english-r2"`, `"text-embedding-3-small"`,
+    /// or a local directory path for local backends).
+    pub model: String,
+    /// Optional base URL for OpenAI-compatible HTTP endpoints.
+    pub base_url: Option<String>,
+    /// Optional API key source (`"ENV:VAR_NAME"` or path to key file),
+    /// separate from chat `model.api_key_source`.
+    pub api_key_source: Option<String>,
+    /// Optional local cache directory for downloaded model artifacts.
+    /// Defaults to `~/.spec-ai/models/`.
+    pub cache_dir: Option<PathBuf>,
+    /// Optional explicit ONNX filename within a Hugging Face repo
+    /// (e.g., `"onnx/model_quantized.onnx"`). When unset, auto-detection
+    /// tries `onnx/model_quantized.onnx`, `onnx/model_int8.onnx`,
+    /// `onnx/model.onnx`, and `model.onnx` in order.
+    pub onnx_file: Option<String>,
+}
+
+impl EmbeddingsConfig {
+    /// Known supported embeddings provider identifiers.
+    pub const SUPPORTED_PROVIDERS: [&'static str; 5] =
+        ["openai", "mlx", "lmstudio", "model2vec", "ort"];
+
+    /// Validate provider and model fields.
+    pub fn validate(&self) -> Result<()> {
+        let provider = self.provider.trim().to_ascii_lowercase();
+        if provider.is_empty() {
+            return Err(anyhow::anyhow!("Embeddings provider cannot be empty"));
+        }
+        if !Self::SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
+            return Err(anyhow::anyhow!(
+                "Invalid embeddings provider: '{}'. Supported providers: {}",
+                self.provider,
+                Self::SUPPORTED_PROVIDERS.join(", ")
+            ));
+        }
+        if self.model.trim().is_empty() {
+            return Err(anyhow::anyhow!("Embeddings model cannot be empty"));
+        }
+        Ok(())
+    }
+
+    /// Resolve the effective cache directory, expanding a leading `~/` if present
+    /// and defaulting to `~/.spec-ai/models/`.
+    pub fn effective_cache_dir(&self) -> PathBuf {
+        if let Some(ref dir) = self.cache_dir {
+            if let Some(stripped) = dir.to_str().and_then(|s| s.strip_prefix("~/"))
+                && let Some(base_dirs) = BaseDirs::new()
+            {
+                return base_dirs.home_dir().join(stripped);
+            }
+            return dir.clone();
+        }
+        BaseDirs::new()
+            .map(|d| d.home_dir().join(".spec-ai").join("models"))
+            .unwrap_or_else(|| PathBuf::from(".spec-ai/models"))
+    }
 }
 
 /// Recursion and cost safety configuration.
@@ -1540,5 +1617,117 @@ mod mcp_config_tests {
             let defaults: AppConfig = toml::from_str(sample).unwrap();
             assert!(defaults.mcp.enabled);
         }
+    }
+}
+
+#[cfg(test)]
+mod embeddings_config_tests {
+    use super::*;
+
+    #[test]
+    fn parses_full_embeddings_section() {
+        let toml_str = r#"
+[model]
+provider = "anthropic"
+api_key_source = "env:ANTHROPIC_API_KEY"
+
+[embeddings]
+provider = "ort"
+model = "ibm-granite/granite-embedding-small-english-r2"
+base_url = "http://localhost:8080/v1"
+api_key_source = "env:EMBEDDINGS_API_KEY"
+cache_dir = "/tmp/custom-models"
+onnx_file = "onnx/model_quantized.onnx"
+"#;
+        let config: AppConfig = toml::from_str(toml_str).unwrap();
+        let emb = config.embeddings.as_ref().expect("embeddings section");
+        assert_eq!(emb.provider, "ort");
+        assert_eq!(emb.model, "ibm-granite/granite-embedding-small-english-r2");
+        assert_eq!(emb.base_url.as_deref(), Some("http://localhost:8080/v1"));
+        assert_eq!(
+            emb.api_key_source.as_deref(),
+            Some("env:EMBEDDINGS_API_KEY")
+        );
+        assert_eq!(emb.cache_dir, Some(PathBuf::from("/tmp/custom-models")));
+        assert_eq!(emb.onnx_file.as_deref(), Some("onnx/model_quantized.onnx"));
+        assert_eq!(
+            emb.effective_cache_dir(),
+            PathBuf::from("/tmp/custom-models")
+        );
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn parses_minimal_model2vec_embeddings_and_defaults_cache_dir() {
+        let toml_str = r#"
+[model]
+provider = "mock"
+
+[embeddings]
+provider = "model2vec"
+model = "minishlab/potion-base-2M"
+"#;
+        let config: AppConfig = toml::from_str(toml_str).unwrap();
+        let emb = config.embeddings.as_ref().expect("embeddings section");
+        assert_eq!(emb.provider, "model2vec");
+        assert_eq!(emb.model, "minishlab/potion-base-2M");
+        assert!(emb.base_url.is_none());
+        assert!(emb.api_key_source.is_none());
+        assert!(emb.cache_dir.is_none());
+        assert!(emb.onnx_file.is_none());
+        assert!(
+            emb.effective_cache_dir()
+                .ends_with(PathBuf::from(".spec-ai").join("models"))
+        );
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn preserves_legacy_model_embeddings_model_backwards_compatibility() {
+        let toml_str = r#"
+[model]
+provider = "openai"
+embeddings_model = "text-embedding-3-small"
+"#;
+        let config: AppConfig = toml::from_str(toml_str).unwrap();
+        assert!(config.embeddings.is_none());
+        assert_eq!(
+            config.model.embeddings_model.as_deref(),
+            Some("text-embedding-3-small")
+        );
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn validates_embeddings_provider_and_model() {
+        for provider in ["openai", "mlx", "lmstudio", "model2vec", "ort"] {
+            let cfg = EmbeddingsConfig {
+                provider: provider.to_string(),
+                model: "test-model".to_string(),
+                ..Default::default()
+            };
+            assert!(cfg.validate().is_ok(), "provider={provider}");
+        }
+
+        let unknown = EmbeddingsConfig {
+            provider: "unknown-provider".to_string(),
+            model: "test-model".to_string(),
+            ..Default::default()
+        };
+        assert!(unknown.validate().is_err());
+
+        let empty_provider = EmbeddingsConfig {
+            provider: "  ".to_string(),
+            model: "test-model".to_string(),
+            ..Default::default()
+        };
+        assert!(empty_provider.validate().is_err());
+
+        let empty_model = EmbeddingsConfig {
+            provider: "model2vec".to_string(),
+            model: "".to_string(),
+            ..Default::default()
+        };
+        assert!(empty_model.validate().is_err());
     }
 }

@@ -175,6 +175,7 @@ mod tests {
                 default_effort: None,
                 effort_routes: Default::default(),
             },
+            embeddings: None,
             ui: UiConfig {
                 prompt: "> ".to_string(),
                 theme: "default".to_string(),

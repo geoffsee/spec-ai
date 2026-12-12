@@ -155,6 +155,7 @@ pub(super) fn mock_config(catalog: &Path) -> AppConfig {
             default_effort: None,
             effort_routes: Default::default(),
         },
+        embeddings: None,
         ui: UiConfig {
             prompt: "> ".into(),
             theme: "default".into(),

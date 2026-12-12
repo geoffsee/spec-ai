@@ -3219,6 +3219,7 @@ mod tests {
                 default_effort: None,
                 effort_routes: Default::default(),
             },
+            embeddings: None,
             ui: UiConfig {
                 prompt: "> ".into(),
                 theme: "default".into(),
@@ -3447,6 +3448,7 @@ mod tests {
                 default_effort: None,
                 effort_routes: Default::default(),
             },
+            embeddings: None,
             ui: UiConfig {
                 prompt: "> ".into(),
                 theme: "default".into(),
@@ -3522,6 +3524,7 @@ mod tests {
                 default_effort: None,
                 effort_routes: Default::default(),
             },
+            embeddings: None,
             ui: UiConfig {
                 prompt: "> ".into(),
                 theme: "default".into(),
@@ -3585,6 +3588,7 @@ mod tests {
                 default_effort: None,
                 effort_routes: Default::default(),
             },
+            embeddings: None,
             ui: UiConfig {
                 prompt: "> ".into(),
                 theme: "dark".into(),
@@ -3644,6 +3648,7 @@ mod tests {
                 default_effort: None,
                 effort_routes: Default::default(),
             },
+            embeddings: None,
             ui: UiConfig {
                 prompt: "> ".into(),
                 theme: "default".into(),

@@ -339,6 +339,10 @@ impl KnowledgeGraphStore {
             }
         }
 
+        conn.execute(
+            "DELETE FROM graph_edges WHERE source_id = ? OR target_id = ?",
+            params![node_id, node_id],
+        )?;
         conn.execute("DELETE FROM graph_nodes WHERE id = ?", params![node_id])?;
         Ok(())
     }
@@ -1748,6 +1752,60 @@ mod tests {
 
         store.delete_graph_node(node_id)?;
         assert!(store.get_graph_node(node_id)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn update_and_delete_referenced_goal_node() -> Result<()> {
+        let store = setup_store();
+        let goal_id = store.insert_graph_node(
+            "session",
+            NodeType::Goal,
+            "Goal",
+            &json!({ "status": "pending" }),
+            None,
+        )?;
+        let tool_id = store.insert_graph_node(
+            "session",
+            NodeType::ToolResult,
+            "read_file",
+            &json!({ "success": true }),
+            None,
+        )?;
+
+        let out_edge = store.insert_graph_edge(
+            "session",
+            goal_id,
+            tool_id,
+            EdgeType::RelatesTo,
+            None,
+            None,
+            1.0,
+        )?;
+        let in_edge = store.insert_graph_edge(
+            "session",
+            tool_id,
+            goal_id,
+            EdgeType::CausedBy,
+            None,
+            None,
+            1.0,
+        )?;
+
+        store.update_graph_node(
+            goal_id,
+            &json!({ "status": "completed", "satisfied": true }),
+        )?;
+        let updated = store.get_graph_node(goal_id)?.expect("goal exists");
+        assert_eq!(updated.properties["status"], "completed");
+        assert_eq!(store.list_graph_edges("session", None, None)?.len(), 2);
+        assert!(store.get_graph_edge(out_edge)?.is_some());
+        assert!(store.get_graph_edge(in_edge)?.is_some());
+
+        // Deleting the node should also remove incident edges.
+        store.delete_graph_node(goal_id)?;
+        assert!(store.get_graph_node(goal_id)?.is_none());
+        assert!(store.list_graph_edges("session", None, None)?.is_empty());
         Ok(())
     }
 

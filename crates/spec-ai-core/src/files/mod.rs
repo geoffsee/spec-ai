@@ -309,8 +309,8 @@ impl FileService {
         let count = text.matches(req.old_string).count();
         if count == 0 {
             bail!(
-                "old_string was not found in {} (0 matches). Copy the exact text from a fresh file_read, including whitespace and indentation.",
-                target.display()
+                "{}",
+                format_old_string_mismatch_hint(&target, &text, req.old_string)
             );
         }
         let expected = if req.replace_all {
@@ -729,4 +729,166 @@ fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
+}
+
+fn truncate_preview_line(line: &str, max_chars: usize) -> String {
+    let mut chars = line.chars();
+    let preview: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{preview}...")
+    } else {
+        preview
+    }
+}
+
+fn format_line_window(lines: &[&str], start_idx: usize, end_idx: usize) -> String {
+    let mut snippet = String::new();
+    let capped_end = end_idx.min(lines.len().saturating_sub(1));
+    let display_end = capped_end.min(start_idx.saturating_add(4));
+    for (idx, line) in lines
+        .iter()
+        .enumerate()
+        .take(display_end + 1)
+        .skip(start_idx)
+    {
+        snippet.push_str(&format!(
+            "\n  L{}: {}",
+            idx + 1,
+            truncate_preview_line(line, 120)
+        ));
+    }
+    if capped_end > display_end {
+        snippet.push_str(&format!(
+            "\n  ... ({} more line(s))",
+            capped_end - display_end
+        ));
+    }
+    snippet
+}
+
+fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn line_tokens(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn token_similarity(a: &[String], b: &[String]) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let matches = a.iter().filter(|tok| b.contains(tok)).count();
+    let denom = a.len().max(b.len());
+    matches as f64 / denom as f64
+}
+
+fn format_old_string_mismatch_hint(path: &Path, text: &str, old_string: &str) -> String {
+    let file_lines: Vec<&str> = text.lines().collect();
+    let total_lines = file_lines.len();
+    let mut msg = format!(
+        "old_string was not found in {} (0 matches; file has {total_lines} line(s)).",
+        path.display()
+    );
+
+    // 1. Check CRLF vs LF mismatch.
+    let norm_text = text.replace("\r\n", "\n");
+    let norm_old = old_string.replace("\r\n", "\n");
+    if norm_text.contains(&norm_old) {
+        msg.push_str(" Hint: text matches after normalizing CRLF/LF line endings.");
+        msg.push_str(
+            " Copy the exact text from a fresh file_read, including whitespace and indentation.",
+        );
+        return msg;
+    }
+
+    // 2. Check trimmed-whitespace contiguous block match.
+    let old_lines: Vec<&str> = old_string.lines().collect();
+    if !old_lines.is_empty() && old_lines.len() <= file_lines.len() {
+        let old_trimmed: Vec<String> = old_lines.iter().map(|l| normalize_ws(l)).collect();
+        let mut ws_match: Option<usize> = None;
+        for start in 0..=(file_lines.len() - old_lines.len()) {
+            let matches_all = old_trimmed
+                .iter()
+                .enumerate()
+                .all(|(offset, expected)| normalize_ws(file_lines[start + offset]) == *expected);
+            if matches_all {
+                ws_match = Some(start);
+                break;
+            }
+        }
+        if let Some(start) = ws_match {
+            let end = start + old_lines.len() - 1;
+            let range = if start == end {
+                format!("line {}", start + 1)
+            } else {
+                format!("lines {}-{}", start + 1, end + 1)
+            };
+            msg.push_str(&format!(
+                " Hint: trimmed-whitespace match found at {range} (indentation or spacing differs):{}",
+                format_line_window(&file_lines, start, end)
+            ));
+            msg.push_str(
+                "\nCopy the exact text from a fresh file_read, including whitespace and indentation.",
+            );
+            return msg;
+        }
+    }
+
+    // 3. Find closest matching line(s) for the first non-empty anchor line.
+    if let Some(anchor) = old_lines.iter().map(|l| l.trim()).find(|l| !l.is_empty()) {
+        let anchor_lower = anchor.to_ascii_lowercase();
+        let anchor_tokens = line_tokens(anchor);
+        let mut scored: Vec<(f64, usize)> = file_lines
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, line)| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let trimmed_lower = trimmed.to_ascii_lowercase();
+                let score = if trimmed == anchor {
+                    1.0
+                } else if trimmed_lower.contains(&anchor_lower)
+                    || anchor_lower.contains(&trimmed_lower)
+                {
+                    0.85
+                } else {
+                    let tokens = line_tokens(trimmed);
+                    token_similarity(&anchor_tokens, &tokens)
+                };
+                (score >= 0.4).then_some((score, idx))
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+
+        if let Some(&(_, best_idx)) = scored.first() {
+            let candidate_lines: Vec<String> = scored
+                .iter()
+                .take(3)
+                .map(|(_, idx)| format!("L{}", idx + 1))
+                .collect();
+            let window_start = best_idx.saturating_sub(1);
+            let window_end = (best_idx + 1).min(file_lines.len().saturating_sub(1));
+            msg.push_str(&format!(
+                " Closest match near line {} (candidates: {}):{}",
+                best_idx + 1,
+                candidate_lines.join(", "),
+                format_line_window(&file_lines, window_start, window_end)
+            ));
+        }
+    }
+
+    msg.push_str(
+        " Copy the exact text from a fresh file_read, including whitespace and indentation (or use file_write for large edits).",
+    );
+    msg
 }

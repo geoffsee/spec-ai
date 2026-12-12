@@ -35,11 +35,18 @@ fn normalize_api_error(
     use async_openai::error::{ApiErrorResponse, OpenAIError, WrappedError};
     if let OpenAIError::JSONDeserialize(_, body) = &error {
         if let Ok(wrapped) = serde_json::from_str::<WrappedError>(body) {
+            let default_status = if wrapped.error.code.as_deref() == Some("tool_use_failed")
+                || wrapped.error.r#type.as_deref() == Some("invalid_request_error")
+            {
+                "400"
+            } else {
+                "500"
+            };
             let status_code = serde_json::from_str::<serde_json::Value>(body)
                 .ok()
                 .and_then(|value| value["error"]["status_code"].as_u64())
                 .and_then(|value| value.to_string().parse().ok())
-                .unwrap_or_else(|| "500".parse().expect("valid HTTP status"));
+                .unwrap_or_else(|| default_status.parse().expect("valid HTTP status"));
             return OpenAIError::ApiError(ApiErrorResponse {
                 status_code,
                 api_error: wrapped.error,
@@ -954,6 +961,34 @@ mod tests {
                 .downcast_ref::<async_openai::error::OpenAIError>()
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn native_streaming_normalizes_tool_use_failed_without_status_code_to_400() {
+        let body = format!(
+            "data: {}\n\n",
+            serde_json::json!({
+                "error": {
+                    "message": "Failed to call a function. Please adjust your prompt.",
+                    "type": "invalid_request_error",
+                    "code": "tool_use_failed"
+                }
+            })
+        );
+        let (provider, server) = streamed_fixture(body).await;
+        let (tx, _rx) = tokio::sync::mpsc::channel(32);
+        let error = provider
+            .generate_with_deltas("Create app", &[], &GenerationConfig::default(), tx)
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        match error.downcast_ref::<async_openai::error::OpenAIError>() {
+            Some(async_openai::error::OpenAIError::ApiError(resp)) => {
+                assert_eq!(resp.status_code.as_u16(), 400);
+                assert_eq!(resp.api_error.code.as_deref(), Some("tool_use_failed"));
+            },
+            other => panic!("expected normalized ApiError 400, got {other:?}"),
+        }
     }
 
     #[tokio::test]

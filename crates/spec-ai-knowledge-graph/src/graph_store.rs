@@ -105,7 +105,8 @@ impl KnowledgeGraphStore {
                 "embedding_id": embedding_id,
             });
 
-            self.graph_changelog_append(
+            Self::append_changelog_with_conn(
+                &conn,
                 session_id,
                 &self.instance_id,
                 "node",
@@ -260,7 +261,8 @@ impl KnowledgeGraphStore {
                 "properties": properties,
             });
 
-            self.graph_changelog_append(
+            Self::append_changelog_with_conn(
+                &conn,
                 &session_id,
                 &self.instance_id,
                 "node",
@@ -327,7 +329,8 @@ impl KnowledgeGraphStore {
                     "properties": properties,
                 });
 
-                self.graph_changelog_append(
+                Self::append_changelog_with_conn(
+                    &conn,
                     &session_id,
                     &self.instance_id,
                     "node",
@@ -337,6 +340,16 @@ impl KnowledgeGraphStore {
                     Some(&node_data.to_string()),
                 )?;
             }
+        }
+
+        let incident_edge_ids: Vec<i64> = {
+            let mut edge_stmt =
+                conn.prepare("SELECT id FROM graph_edges WHERE source_id = ? OR target_id = ?")?;
+            let rows = edge_stmt.query_map(params![node_id, node_id], |row| row.get(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for edge_id in incident_edge_ids {
+            self.delete_graph_edge_with_conn(&conn, edge_id)?;
         }
 
         conn.execute("DELETE FROM graph_nodes WHERE id = ?", params![node_id])?;
@@ -384,6 +397,25 @@ impl KnowledgeGraphStore {
 
         let conn = self.conn();
 
+        // Validate that both endpoints exist in graph_nodes (DuckDB FKs were removed in migration 0019).
+        let source_exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM graph_nodes WHERE id = ?)",
+            params![source_id],
+            |row| row.get(0),
+        )?;
+        if !source_exists {
+            anyhow::bail!("cannot insert graph edge: source node {source_id} does not exist");
+        }
+
+        let target_exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM graph_nodes WHERE id = ?)",
+            params![target_id],
+            |row| row.get(0),
+        )?;
+        if !target_exists {
+            anyhow::bail!("cannot insert graph edge: target node {target_id} does not exist");
+        }
+
         let mut stmt = conn.prepare(
             "INSERT INTO graph_edges (session_id, source_id, target_id, edge_type, predicate, properties, weight,
                                      vector_clock, last_modified_by, sync_enabled)
@@ -418,7 +450,8 @@ impl KnowledgeGraphStore {
                 "weight": weight,
             });
 
-            self.graph_changelog_append(
+            Self::append_changelog_with_conn(
+                &conn,
                 session_id,
                 &self.instance_id,
                 "edge",
@@ -532,7 +565,10 @@ impl KnowledgeGraphStore {
 
     pub fn delete_graph_edge(&self, edge_id: i64) -> Result<()> {
         let conn = self.conn();
+        self.delete_graph_edge_with_conn(&conn, edge_id)
+    }
 
+    fn delete_graph_edge_with_conn(&self, conn: &Connection, edge_id: i64) -> Result<()> {
         let mut stmt = conn.prepare(
             "SELECT session_id, source_id, target_id, edge_type, predicate, properties, weight,
                     vector_clock, sync_enabled
@@ -592,7 +628,8 @@ impl KnowledgeGraphStore {
                     "weight": weight,
                 });
 
-                self.graph_changelog_append(
+                Self::append_changelog_with_conn(
+                    conn,
                     &session_id,
                     &self.instance_id,
                     "edge",
@@ -873,8 +910,9 @@ impl KnowledgeGraphStore {
         __result
     }
 
-    pub fn graph_changelog_append_instrumented(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    fn append_changelog_with_conn(
+        conn: &Connection,
         session_id: &str,
         instance_id: &str,
         entity_type: &str,
@@ -883,7 +921,6 @@ impl KnowledgeGraphStore {
         vector_clock: &str,
         data: Option<&str>,
     ) -> Result<i64> {
-        let conn = self.conn();
         let mut stmt = conn.prepare(
             "INSERT INTO graph_changelog (session_id, instance_id, entity_type, entity_id, operation, vector_clock, data)
              VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
@@ -901,6 +938,29 @@ impl KnowledgeGraphStore {
             |row| row.get(0),
         )?;
         Ok(id)
+    }
+
+    pub fn graph_changelog_append_instrumented(
+        &self,
+        session_id: &str,
+        instance_id: &str,
+        entity_type: &str,
+        entity_id: i64,
+        operation: &str,
+        vector_clock: &str,
+        data: Option<&str>,
+    ) -> Result<i64> {
+        let conn = self.conn();
+        Self::append_changelog_with_conn(
+            &conn,
+            session_id,
+            instance_id,
+            entity_type,
+            entity_id,
+            operation,
+            vector_clock,
+            data,
+        )
     }
 
     pub fn graph_changelog_get_since(
@@ -1748,6 +1808,150 @@ mod tests {
 
         store.delete_graph_node(node_id)?;
         assert!(store.get_graph_node(node_id)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn update_and_delete_referenced_goal_node() -> Result<()> {
+        let store = setup_store();
+        let goal_id = store.insert_graph_node(
+            "session",
+            NodeType::Goal,
+            "Goal",
+            &json!({ "status": "pending" }),
+            None,
+        )?;
+        let tool_id = store.insert_graph_node(
+            "session",
+            NodeType::ToolResult,
+            "read_file",
+            &json!({ "success": true }),
+            None,
+        )?;
+
+        let out_edge = store.insert_graph_edge(
+            "session",
+            goal_id,
+            tool_id,
+            EdgeType::RelatesTo,
+            None,
+            None,
+            1.0,
+        )?;
+        let in_edge = store.insert_graph_edge(
+            "session",
+            tool_id,
+            goal_id,
+            EdgeType::CausedBy,
+            None,
+            None,
+            1.0,
+        )?;
+
+        store.update_graph_node(
+            goal_id,
+            &json!({ "status": "completed", "satisfied": true }),
+        )?;
+        let updated = store.get_graph_node(goal_id)?.expect("goal exists");
+        assert_eq!(updated.properties["status"], "completed");
+        assert_eq!(store.list_graph_edges("session", None, None)?.len(), 2);
+        assert!(store.get_graph_edge(out_edge)?.is_some());
+        assert!(store.get_graph_edge(in_edge)?.is_some());
+
+        // Deleting the node should also remove incident edges.
+        store.delete_graph_node(goal_id)?;
+        assert!(store.get_graph_node(goal_id)?.is_none());
+        assert!(store.list_graph_edges("session", None, None)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn insert_graph_edge_rejects_missing_or_deleted_endpoints() -> Result<()> {
+        let store = setup_store();
+        let a = store.insert_graph_node("session", NodeType::Entity, "A", &json!({}), None)?;
+        let b = store.insert_graph_node("session", NodeType::Entity, "B", &json!({}), None)?;
+
+        let missing_src =
+            store.insert_graph_edge("session", 9999, b, EdgeType::RelatesTo, None, None, 1.0);
+        assert!(missing_src.is_err());
+        assert!(
+            missing_src
+                .unwrap_err()
+                .to_string()
+                .contains("source node 9999 does not exist")
+        );
+
+        let missing_tgt =
+            store.insert_graph_edge("session", a, 9999, EdgeType::RelatesTo, None, None, 1.0);
+        assert!(missing_tgt.is_err());
+        assert!(
+            missing_tgt
+                .unwrap_err()
+                .to_string()
+                .contains("target node 9999 does not exist")
+        );
+
+        store.delete_graph_node(b)?;
+
+        assert!(
+            store
+                .insert_graph_edge("session", a, b, EdgeType::RelatesTo, None, None, 1.0)
+                .is_err()
+        );
+        assert!(
+            store
+                .insert_graph_edge("session", b, a, EdgeType::RelatesTo, None, None, 1.0)
+                .is_err()
+        );
+        assert!(store.list_graph_edges("session", None, None)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn delete_graph_node_records_tombstone_and_changelog_for_synced_incident_edges() -> Result<()> {
+        let store = setup_store();
+
+        // Create nodes while sync is disabled so the deleted node itself has sync_enabled = false.
+        let a = store.insert_graph_node("session", NodeType::Entity, "A", &json!({}), None)?;
+        let b = store.insert_graph_node("session", NodeType::Entity, "B", &json!({}), None)?;
+
+        // Enable sync so incident edges are created with sync_enabled = true.
+        store.graph_set_sync_enabled("session", "default", true)?;
+        let out_edge =
+            store.insert_graph_edge("session", a, b, EdgeType::RelatesTo, None, None, 1.0)?;
+        let in_edge =
+            store.insert_graph_edge("session", b, a, EdgeType::CausedBy, None, None, 1.0)?;
+
+        store.delete_graph_node(a)?;
+
+        assert!(store.get_graph_node(a)?.is_none());
+        assert!(store.get_graph_edge(out_edge)?.is_none());
+        assert!(store.get_graph_edge(in_edge)?.is_none());
+
+        let tombstones: Vec<(String, i64)> = {
+            let conn = store.conn();
+            let mut stmt = conn.prepare(
+                "SELECT entity_type, entity_id FROM graph_tombstones WHERE session_id = ? ORDER BY entity_id",
+            )?;
+            let rows = stmt.query_map(params!["session"], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        assert_eq!(
+            tombstones,
+            vec![
+                ("edge".to_string(), out_edge),
+                ("edge".to_string(), in_edge)
+            ]
+        );
+
+        let deleted_edge_ids: Vec<i64> = store
+            .graph_changelog_get_since("session", "1970-01-01 00:00:00")?
+            .into_iter()
+            .filter(|entry| entry.entity_type == "edge" && entry.operation == "delete")
+            .map(|entry| entry.entity_id)
+            .collect();
+        assert_eq!(deleted_edge_ids, vec![out_edge, in_edge]);
+
         Ok(())
     }
 

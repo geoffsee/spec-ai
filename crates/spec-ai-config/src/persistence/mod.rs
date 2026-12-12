@@ -1792,6 +1792,7 @@ impl Persistence {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{EdgeType, NodeType};
 
     #[test]
     fn persistence_creation_and_basic_ops() -> anyhow::Result<()> {
@@ -1859,6 +1860,103 @@ mod tests {
     async fn sync_api_works_inside_multi_thread_runtime() -> anyhow::Result<()> {
         let persistence = Persistence::new(":memory:")?;
         exercise_sync_api_from_async_context(&persistence)
+    }
+
+    #[test]
+    fn update_goal_node_succeeds_when_referenced_as_source_and_target_edge() -> anyhow::Result<()> {
+        let persistence = Persistence::new(":memory:")?;
+        let session_id = "goal-fk-session";
+
+        let goal_id = persistence.insert_graph_node(
+            session_id,
+            NodeType::Goal,
+            "Goal",
+            &serde_json::json!({
+                "goal_text": "Verify DuckDB goal status updates",
+                "status": "pending",
+                "satisfied": false,
+            }),
+            None,
+        )?;
+        let message_id = persistence.insert_graph_node(
+            session_id,
+            NodeType::Message,
+            "UserMessage",
+            &serde_json::json!({ "role": "user" }),
+            None,
+        )?;
+        let tool_id = persistence.insert_graph_node(
+            session_id,
+            NodeType::ToolResult,
+            "read_file",
+            &serde_json::json!({ "success": true }),
+            None,
+        )?;
+
+        // Reference the goal node as BOTH source_id and target_id.
+        let outgoing_edge_id = persistence.insert_graph_edge(
+            session_id,
+            goal_id,
+            tool_id,
+            EdgeType::RelatesTo,
+            Some("invoked_tool"),
+            Some(&serde_json::json!({ "step": 1 })),
+            1.0,
+        )?;
+        let incoming_edge_id = persistence.insert_graph_edge(
+            session_id,
+            message_id,
+            goal_id,
+            EdgeType::CausedBy,
+            Some("created_goal"),
+            Some(&serde_json::json!({ "step": 0 })),
+            1.0,
+        )?;
+
+        // Intermediate update (simulates mid-turn goal status update).
+        persistence.update_graph_node(
+            goal_id,
+            &serde_json::json!({
+                "goal_text": "Verify DuckDB goal status updates",
+                "status": "in_progress",
+                "satisfied": false,
+            }),
+        )?;
+        let in_progress = persistence
+            .get_graph_node(goal_id)?
+            .expect("goal node should exist after in_progress update");
+        assert_eq!(in_progress.properties["status"], "in_progress");
+
+        // Finalize update (simulates end-of-turn goal finalization).
+        persistence.update_graph_node(
+            goal_id,
+            &serde_json::json!({
+                "goal_text": "Verify DuckDB goal status updates",
+                "status": "completed",
+                "satisfied": true,
+            }),
+        )?;
+        let completed = persistence
+            .get_graph_node(goal_id)?
+            .expect("goal node should exist after finalize update");
+        assert_eq!(completed.properties["status"], "completed");
+        assert_eq!(completed.properties["satisfied"], true);
+
+        // Verify all edges referencing the goal remain intact.
+        let edges = persistence.list_graph_edges(session_id, None, None)?;
+        assert_eq!(edges.len(), 2);
+        let outgoing = persistence
+            .get_graph_edge(outgoing_edge_id)?
+            .expect("outgoing edge should remain intact");
+        assert_eq!(outgoing.source_id, goal_id);
+        assert_eq!(outgoing.target_id, tool_id);
+        let incoming = persistence
+            .get_graph_edge(incoming_edge_id)?
+            .expect("incoming edge should remain intact");
+        assert_eq!(incoming.source_id, message_id);
+        assert_eq!(incoming.target_id, goal_id);
+
+        Ok(())
     }
 }
 

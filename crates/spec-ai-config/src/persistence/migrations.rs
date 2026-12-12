@@ -98,6 +98,11 @@ const MIGRATIONS: &[Migration] = &[
         filename: "0018_add_session_cwd.sql",
         sql: include_str!("migrations/0018_add_session_cwd.sql"),
     },
+    Migration {
+        version: 19,
+        filename: "0019_remove_graph_edges_foreign_keys.sql",
+        sql: include_str!("migrations/0019_remove_graph_edges_foreign_keys.sql"),
+    },
 ];
 
 pub fn run(conn: &Connection) -> Result<()> {
@@ -392,5 +397,160 @@ mod tests {
             })
             .expect("count applied migrations");
         assert_eq!(applied, MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn upgrades_v18_database_so_referenced_goal_nodes_can_be_updated_and_reopened() {
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let db_path = temp_dir.path().join("v18_graph_fk.duckdb");
+
+        let (goal_id, other_id, outgoing_edge_id, incoming_edge_id) = {
+            let conn = Connection::open(&db_path).expect("open v18 database file");
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )",
+            )
+            .expect("create migration history");
+            for migration in MIGRATIONS.iter().filter(|m| m.version <= 18) {
+                conn.execute_batch(migration.sql)
+                    .expect("apply pre-v19 migration");
+                set_version(&conn, migration.version).expect("record pre-v19 migration");
+            }
+
+            let goal_id: i64 = conn
+                .query_row(
+                    "INSERT INTO graph_nodes (session_id, node_type, label, properties)
+                     VALUES ('sess-1', 'goal', 'Goal', '{\"status\":\"pending\"}')
+                     RETURNING id",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("insert goal node");
+            let other_id: i64 = conn
+                .query_row(
+                    "INSERT INTO graph_nodes (session_id, node_type, label, properties)
+                     VALUES ('sess-1', 'tool_result', 'read_file', '{}')
+                     RETURNING id",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("insert tool node");
+
+            let outgoing_edge_id: i64 = conn
+                .query_row(
+                    "INSERT INTO graph_edges (session_id, source_id, target_id, edge_type, predicate, properties, weight)
+                     VALUES ('sess-1', ?, ?, 'RELATES_TO', 'uses_tool', '{\"step\":1}', 0.75)
+                     RETURNING id",
+                    duckdb::params![goal_id, other_id],
+                    |row| row.get(0),
+                )
+                .expect("insert outgoing edge");
+            let incoming_edge_id: i64 = conn
+                .query_row(
+                    "INSERT INTO graph_edges (session_id, source_id, target_id, edge_type, predicate, properties, weight)
+                     VALUES ('sess-1', ?, ?, 'CAUSED_BY', 'satisfies', '{\"step\":2}', 1.0)
+                     RETURNING id",
+                    duckdb::params![other_id, goal_id],
+                    |row| row.get(0),
+                )
+                .expect("insert incoming edge");
+
+            // Confirm pre-migration v18 reproduces the DuckDB FK error on UPDATE
+            // (DuckDB executes UPDATE as DELETE + INSERT when modifying an indexed
+            // column such as last_modified_by, which update_graph_node always sets).
+            let pre_update = conn.execute(
+                "UPDATE graph_nodes
+                 SET properties = '{\"status\":\"in_progress\"}',
+                     vector_clock = '{\"test\":1}',
+                     last_modified_by = 'test-instance',
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?",
+                [goal_id],
+            );
+            assert!(
+                pre_update.is_err(),
+                "expected v18 schema to fail updating a node referenced by graph_edges"
+            );
+
+            // Apply migration 19 (and FORCE CHECKPOINT).
+            run(&conn).expect("upgrade v18 database to latest");
+            assert_eq!(
+                current_version(&conn).expect("read schema version"),
+                MIGRATIONS.last().expect("at least one migration").version
+            );
+
+            // Updating the referenced goal node (including indexed last_modified_by) now succeeds.
+            conn.execute(
+                "UPDATE graph_nodes
+                 SET properties = '{\"status\":\"in_progress\"}',
+                     vector_clock = '{\"test\":1}',
+                     last_modified_by = 'test-instance',
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = ?",
+                [goal_id],
+            )
+            .expect("update goal status after migration 19");
+
+            (goal_id, other_id, outgoing_edge_id, incoming_edge_id)
+        };
+
+        // Reopen after checkpoint to ensure no orphaned indexes or WAL issues.
+        let conn = Connection::open(&db_path).expect("reopen upgraded database");
+        run(&conn).expect("rerun migrations after reopen");
+
+        // Finalize goal status after reopen (also modifying indexed last_modified_by).
+        conn.execute(
+            "UPDATE graph_nodes
+             SET properties = '{\"status\":\"completed\"}',
+                 vector_clock = '{\"test\":2}',
+                 last_modified_by = 'test-instance-2',
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = ?",
+            [goal_id],
+        )
+        .expect("finalize goal status after reopen");
+
+        let props: String = conn
+            .query_row(
+                "SELECT properties FROM graph_nodes WHERE id = ?",
+                [goal_id],
+                |row| row.get(0),
+            )
+            .expect("read updated goal properties");
+        assert_eq!(props, r#"{"status":"completed"}"#);
+
+        // Verify both pre-existing edges survived with original IDs and fields.
+        let edge_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM graph_edges WHERE id IN (?, ?)",
+                duckdb::params![outgoing_edge_id, incoming_edge_id],
+                |row| row.get(0),
+            )
+            .expect("count preserved edges");
+        assert_eq!(edge_count, 2);
+
+        // Verify sequence continues cleanly for new inserts.
+        let new_edge_id: i64 = conn
+            .query_row(
+                "INSERT INTO graph_edges (session_id, source_id, target_id, edge_type)
+                 VALUES ('sess-1', ?, ?, 'MENTIONS')
+                 RETURNING id",
+                duckdb::params![goal_id, other_id],
+                |row| row.get(0),
+            )
+            .expect("insert new edge after migration 19");
+        assert!(new_edge_id > incoming_edge_id);
+
+        // Verify all 8 graph_edges indexes exist and catalog is healthy.
+        let index_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM duckdb_indexes() WHERE table_name = 'graph_edges'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count graph_edges indexes");
+        assert_eq!(index_count, 8);
     }
 }

@@ -558,6 +558,16 @@ pub struct SafetyConfig {
     /// Older tool results beyond the recent window exceeding this char count are stubbed.
     #[serde(default = "default_stale_tool_result_max_chars")]
     pub stale_tool_result_max_chars: usize,
+    /// Number of prunable tool exchanges accumulated past the recent window before
+    /// advancing the pruning checkpoint (keeps the prompt prefix byte-identical
+    /// for KV caching between checkpoints; `1` prunes every step).
+    #[serde(default = "default_prune_checkpoint_interval")]
+    pub prune_checkpoint_interval: usize,
+    /// Unpruned prunable character delta threshold that triggers an early pruning
+    /// checkpoint before `prune_checkpoint_interval` exchanges accumulate
+    /// (`0` disables the char-delta trigger).
+    #[serde(default = "default_prune_checkpoint_max_unpruned_chars")]
+    pub prune_checkpoint_max_unpruned_chars: usize,
     /// Maximum total characters of historical context loaded on session resume (0 disables).
     #[serde(default = "default_max_context_chars_on_resume")]
     pub max_context_chars_on_resume: usize,
@@ -612,6 +622,14 @@ fn default_recent_tool_results_to_keep() -> usize {
 
 fn default_stale_tool_result_max_chars() -> usize {
     600
+}
+
+fn default_prune_checkpoint_interval() -> usize {
+    4
+}
+
+fn default_prune_checkpoint_max_unpruned_chars() -> usize {
+    16_000
 }
 
 fn default_max_context_chars_on_resume() -> usize {
@@ -688,6 +706,8 @@ impl Default for SafetyConfig {
             max_delegation_depth: default_max_delegation_depth(),
             recent_tool_results_to_keep: default_recent_tool_results_to_keep(),
             stale_tool_result_max_chars: default_stale_tool_result_max_chars(),
+            prune_checkpoint_interval: default_prune_checkpoint_interval(),
+            prune_checkpoint_max_unpruned_chars: default_prune_checkpoint_max_unpruned_chars(),
             max_context_chars_on_resume: default_max_context_chars_on_resume(),
             resume_recent_messages_to_keep: default_resume_recent_messages_to_keep(),
         }
@@ -1115,6 +1135,8 @@ mod tests {
         assert_eq!(safety.max_output_tokens_per_call, 4_096);
         assert_eq!(safety.recent_tool_results_to_keep, 6);
         assert_eq!(safety.stale_tool_result_max_chars, 600);
+        assert_eq!(safety.prune_checkpoint_interval, 4);
+        assert_eq!(safety.prune_checkpoint_max_unpruned_chars, 16_000);
         assert_eq!(safety.max_context_chars_on_resume, 48_000);
         assert_eq!(safety.resume_recent_messages_to_keep, 6);
         assert!(safety.validate().is_ok());
@@ -1124,6 +1146,8 @@ mod tests {
         assert_eq!(parsed.max_model_calls_per_run, 10);
         assert_eq!(parsed.recent_tool_results_to_keep, 6);
         assert_eq!(parsed.stale_tool_result_max_chars, 600);
+        assert_eq!(parsed.prune_checkpoint_interval, 4);
+        assert_eq!(parsed.prune_checkpoint_max_unpruned_chars, 16_000);
         assert_eq!(parsed.max_context_chars_on_resume, 48_000);
         assert_eq!(parsed.resume_recent_messages_to_keep, 6);
     }

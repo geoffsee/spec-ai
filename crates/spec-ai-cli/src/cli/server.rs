@@ -6,7 +6,7 @@ use spec_ai_api::api::mesh::MeshClient;
 use spec_ai_api::api::server::{ApiConfig, ApiServer};
 use spec_ai_config::config::{AgentRegistry, AppConfig};
 use spec_ai_config::persistence::storage::open_project_for_dir;
-use spec_ai_core::embeddings::EmbeddingsClient;
+use spec_ai_core::embeddings::create_embeddings_client_from_config;
 use spec_ai_core::tools::ToolRegistry;
 use tracing::Instrument;
 
@@ -140,28 +140,7 @@ async fn start_server_inner(
         open_project_for_dir(&app_config.database, &std::env::current_dir()?)?;
 
     // Initialize embeddings client if configured
-    let embeddings = if let Some(embeddings_model) = &app_config.model.embeddings_model {
-        if let Some(api_key_source) = &app_config.model.api_key_source {
-            // Resolve API key from environment or file
-            let api_key = if let Some(env_var) = api_key_source.strip_prefix("ENV:") {
-                std::env::var(env_var).ok()
-            } else {
-                std::fs::read_to_string(api_key_source).ok()
-            };
-            if let Some(key) = api_key {
-                Some(EmbeddingsClient::with_api_key(
-                    embeddings_model.clone(),
-                    key,
-                ))
-            } else {
-                Some(EmbeddingsClient::new(embeddings_model.clone()))
-            }
-        } else {
-            Some(EmbeddingsClient::new(embeddings_model.clone()))
-        }
-    } else {
-        None
-    };
+    let embeddings = create_embeddings_client_from_config(&app_config)?;
 
     // Create registries
     let agent_registry = Arc::new(AgentRegistry::new(
@@ -298,27 +277,7 @@ pub async fn start_mesh_member(
         open_project_for_dir(&app_config.database, &std::env::current_dir()?)?;
 
     // Initialize embeddings client if configured
-    let embeddings = if let Some(embeddings_model) = &app_config.model.embeddings_model {
-        if let Some(api_key_source) = &app_config.model.api_key_source {
-            let api_key = if let Some(env_var) = api_key_source.strip_prefix("ENV:") {
-                std::env::var(env_var).ok()
-            } else {
-                std::fs::read_to_string(api_key_source).ok()
-            };
-            if let Some(key) = api_key {
-                Some(EmbeddingsClient::with_api_key(
-                    embeddings_model.clone(),
-                    key,
-                ))
-            } else {
-                Some(EmbeddingsClient::new(embeddings_model.clone()))
-            }
-        } else {
-            Some(EmbeddingsClient::new(embeddings_model.clone()))
-        }
-    } else {
-        None
-    };
+    let embeddings = create_embeddings_client_from_config(&app_config)?;
 
     // Create registries
     let agent_registry = Arc::new(AgentRegistry::new(

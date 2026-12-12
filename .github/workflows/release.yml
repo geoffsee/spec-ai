@@ -7,9 +7,19 @@ on:
   workflow_call:
     inputs:
       tag:
-        description: "Tag to release (e.g. v1.0.0)"
+        description: "Tag to release (e.g. v1.1.1)"
         required: true
         type: string
+      commit_sha:
+        description: "Commit SHA to build when staging a draft release before the tag is materialized"
+        required: false
+        type: string
+        default: ""
+      release_id:
+        description: "Draft GitHub Release ID created by release-please (optional)"
+        required: false
+        type: string
+        default: ""
       skip_sdk:
         description: "Skip Publish SDK (e.g. if already published for this version)"
         required: false
@@ -18,9 +28,19 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release (e.g. v1.0.0)"
+        description: "Tag to release (e.g. v1.1.1)"
         required: true
         type: string
+      commit_sha:
+        description: "Optional commit SHA to build (defaults to tag)"
+        required: false
+        type: string
+        default: ""
+      release_id:
+        description: "Optional draft GitHub Release ID"
+        required: false
+        type: string
+        default: ""
       skip_sdk:
         description: "Skip Publish SDK (e.g. if already published for this version)"
         required: false
@@ -49,12 +69,13 @@ jobs:
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
       SPEC_AI_NO_TELEMETRY: "1"
       TAG_NAME: ${{ inputs.tag || github.ref_name }}
+      CHECKOUT_REF: ${{ inputs.commit_sha || inputs.tag || github.ref_name }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ env.TAG_NAME }}
+          ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
       - name: Cache cargo registry, sccache, and target
@@ -91,12 +112,13 @@ jobs:
       RUSTC_WRAPPER: sccache
       SCCACHE_DIR: /github/home/.cache/sccache
       TAG_NAME: ${{ inputs.tag || github.ref_name }}
+      CHECKOUT_REF: ${{ inputs.commit_sha || inputs.tag || github.ref_name }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ env.TAG_NAME }}
+          ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
       - name: Cache cargo registry, sccache, and target
@@ -148,12 +170,13 @@ jobs:
     if: github.repository_owner == 'geoffsee'
     env:
       TAG_NAME: ${{ inputs.tag || github.ref_name }}
+      CHECKOUT_REF: ${{ inputs.commit_sha || inputs.tag || github.ref_name }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ env.TAG_NAME }}
+          ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
       - name: Install system dependencies
@@ -216,12 +239,13 @@ jobs:
     if: github.repository_owner == 'geoffsee'
     env:
       TAG_NAME: ${{ inputs.tag || github.ref_name }}
+      CHECKOUT_REF: ${{ inputs.commit_sha || inputs.tag || github.ref_name }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          ref: ${{ env.TAG_NAME }}
+          ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
       - name: Install Rust
@@ -269,6 +293,18 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  publish-sdk:
+    name: Publish SDK
+    needs: integration-tests
+    if: github.repository_owner == 'geoffsee' && !inputs.skip_sdk
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/sdk-publish.yml
+    with:
+      tag: ${{ inputs.tag || github.ref_name }}
+      commit_sha: ${{ inputs.commit_sha }}
+
   publish-release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
@@ -276,17 +312,27 @@ jobs:
       - build-linux-x86_64
       - build-linux-aarch64
       - build-macos-aarch64
-    if: github.repository_owner == 'geoffsee'
+      - publish-sdk
+    if: >-
+      always() &&
+      github.repository_owner == 'geoffsee' &&
+      needs.build-linux-x86_64.result == 'success' &&
+      needs.build-linux-aarch64.result == 'success' &&
+      needs.build-macos-aarch64.result == 'success' &&
+      (needs.publish-sdk.result == 'success' || needs.publish-sdk.result == 'skipped')
     permissions:
       contents: write
       packages: write
     env:
       TAG_NAME: ${{ inputs.tag || github.ref_name }}
+      COMMIT_SHA: ${{ inputs.commit_sha }}
+      INPUT_RELEASE_ID: ${{ inputs.release_id }}
 
     steps:
-      - name: Download all artifacts
+      - name: Download release artifacts
         uses: actions/download-artifact@v8
         with:
+          pattern: release-*
           path: dist
           merge-multiple: true
 
@@ -295,17 +341,6 @@ jobs:
           set -euo pipefail
           (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
-
-      - name: Create or update GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ env.TAG_NAME }}
-          name: ${{ env.TAG_NAME }}
-          files: |
-            dist/*.tar.gz
-            dist/SHA256SUMS.txt
-          generate_release_notes: true
-          fail_on_unmatched_files: true
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
@@ -321,13 +356,73 @@ jobs:
             -t "ghcr.io/geoffsee/spec-ai-ci:${TAG_NAME}" \
             "ghcr.io/geoffsee/spec-ai-ci:latest"
 
-  publish-sdk:
-    name: Publish SDK
-    needs: integration-tests
-    if: github.repository_owner == 'geoffsee' && !inputs.skip_sdk
-    permissions:
-      contents: read
-      packages: write
-    uses: ./.github/workflows/sdk-publish.yml
-    with:
-      tag: ${{ inputs.tag || github.ref_name }}
+      - name: Upload assets to draft release and publish immutable release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          RELEASE_ID="${INPUT_RELEASE_ID:-}"
+          if [ -z "$RELEASE_ID" ]; then
+            RELEASE_ID=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              | jq -rs --arg tag "$TAG_NAME" '[.[][] | select(.tag_name == $tag) | .id][0] // empty')
+          fi
+          if [ -z "$RELEASE_ID" ]; then
+            CREATE_PAYLOAD=$(jq -n \
+              --arg tag "$TAG_NAME" \
+              --arg name "$TAG_NAME" \
+              --arg target "${COMMIT_SHA:-}" \
+              '(if $target != "" then {tag_name: $tag, name: $name, target_commitish: $target, draft: true, generate_release_notes: true}
+                else {tag_name: $tag, name: $name, draft: true, generate_release_notes: true} end)')
+            RELEASE_ID=$(printf '%s' "$CREATE_PAYLOAD" \
+              | gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" --input - --jq '.id')
+            echo "Created draft release ${RELEASE_ID} for ${TAG_NAME}."
+          else
+            IS_DRAFT=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '.draft')
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "Error: release ${TAG_NAME} (id=${RELEASE_ID}) is already published; immutable releases require uploading assets while still in draft." >&2
+              exit 1
+            fi
+            echo "Using draft release ${RELEASE_ID} for ${TAG_NAME}."
+          fi
+
+          shopt -s nullglob
+          FILES=(dist/*.tar.gz dist/SHA256SUMS.txt)
+          if [ "${#FILES[@]}" -lt 4 ]; then
+            echo "Expected 3 tarballs + SHA256SUMS.txt in dist/, found ${#FILES[@]} file(s)" >&2
+            exit 1
+          fi
+
+          EXISTING_ASSETS=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets")
+          for file in "${FILES[@]}"; do
+            fname=$(basename "$file")
+            OLD_ID=$(printf '%s' "$EXISTING_ASSETS" | jq -r --arg n "$fname" '[.[] | select(.name == $n) | .id][0] // empty')
+            if [ -n "$OLD_ID" ]; then
+              echo "Removing previous draft asset ${fname} (id=${OLD_ID})..."
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${OLD_ID}"
+            fi
+            case "$fname" in
+              *.tar.gz) ctype="application/gzip" ;;
+              *.txt)    ctype="text/plain; charset=utf-8" ;;
+              *)        ctype="application/octet-stream" ;;
+            esac
+            echo "Uploading ${fname} to draft release ${RELEASE_ID}..."
+            UPLOAD_RESP=$(curl --fail-with-body -sS \
+              -X POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: ${ctype}" \
+              --data-binary @"$file" \
+              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${fname}")
+            STATE=$(printf '%s' "$UPLOAD_RESP" | jq -r '.state')
+            if [ "$STATE" != "uploaded" ]; then
+              echo "Asset ${fname} upload state was '${STATE}', expected 'uploaded'" >&2
+              exit 1
+            fi
+          done
+
+          echo "Publishing immutable release ${TAG_NAME} (id=${RELEASE_ID})..."
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -F draft=false \
+            -f make_latest=true >/dev/null
+          echo "Published release ${TAG_NAME}."

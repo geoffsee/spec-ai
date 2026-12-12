@@ -7,6 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: write
   contents: write
   pull-requests: write
   packages: write
@@ -49,19 +50,69 @@ jobs:
           fi
           HEAD_REF=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefName -q .headRefName)
           workdir=$(mktemp -d)
+          trap 'rm -rf "$workdir"' EXIT
           git clone --depth 1 --branch "$HEAD_REF" \
             "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "$workdir"
           cd "$workdir"
-          git config user.name "release-please[bot]"
-          git config user.email "release-please[bot]@users.noreply.github.com"
           cargo update --workspace
           if git diff --quiet -- Cargo.lock; then
             echo "Cargo.lock already in sync."
             exit 0
           fi
-          git add Cargo.lock
-          git commit -m "chore: sync Cargo.lock with workspace version"
-          git push origin "HEAD:$HEAD_REF"
+          EXPECTED_OID=$(git rev-parse HEAD)
+          base64 < Cargo.lock | tr -d '\r\n' > "$workdir/cargolock.b64"
+          jq -n \
+            --arg repo "$REPO" \
+            --arg branch "$HEAD_REF" \
+            --arg oid "$EXPECTED_OID" \
+            --arg headline "chore: sync Cargo.lock with workspace version" \
+            --rawfile contents "$workdir/cargolock.b64" \
+            '{
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid url } } }",
+              variables: {
+                input: {
+                  branch: {
+                    repositoryNameWithOwner: $repo,
+                    branchName: $branch
+                  },
+                  message: {
+                    headline: $headline
+                  },
+                  expectedHeadOid: $oid,
+                  fileChanges: {
+                    additions: [
+                      {
+                        path: "Cargo.lock",
+                        contents: $contents
+                      }
+                    ]
+                  }
+                }
+              }
+            }' > "$workdir/payload.json"
+          RESPONSE=$(gh api graphql --input "$workdir/payload.json")
+          if printf '%s' "$RESPONSE" | jq -e '.errors' >/dev/null; then
+            printf '%s\n' "$RESPONSE" >&2
+            exit 1
+          fi
+          COMMIT_OID=$(printf '%s' "$RESPONSE" | jq -er '.data.createCommitOnBranch.commit.oid')
+          echo "Synced Cargo.lock via signed GraphQL commit ${COMMIT_OID}."
+
+      - name: Trigger CI on release PR
+        if: steps.release.outputs.pr && steps.token-mode.outputs.used_pat != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_JSON: ${{ steps.release.outputs.pr }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          PR_NUMBER=$(printf '%s' "$PR_JSON" | jq -r '.number // empty')
+          if [ -z "$PR_NUMBER" ]; then
+            echo "No release PR opened; skipping CI dispatch."
+            exit 0
+          fi
+          HEAD_REF=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefName -q .headRefName)
+          gh workflow run ci.yml --repo "$REPO" --ref "$HEAD_REF"
 
   run-release:
     name: Build & Publish Release

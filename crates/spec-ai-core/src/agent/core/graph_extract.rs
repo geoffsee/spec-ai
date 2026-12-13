@@ -151,14 +151,17 @@ pub(super) fn normalize_file_path(raw: &str, working_dir: Option<&Path>) -> Stri
     let trimmed = raw
         .trim()
         .trim_matches(|c| matches!(c, '`' | '"' | '\'' | '(' | ')' | ',' | ';'));
-    let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
-    if let Some(wd) = working_dir {
+    let normalized_path = if let Some(wd) = working_dir {
         let p = Path::new(trimmed);
-        if let Ok(rel) = p.strip_prefix(wd) {
-            return rel.to_string_lossy().replace('\\', "/");
-        }
-    }
-    trimmed.replace('\\', "/")
+        p.strip_prefix(wd).unwrap_or(p)
+    } else {
+        Path::new(trimmed)
+    };
+    let clean: std::path::PathBuf = normalized_path
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+    clean.to_string_lossy().replace('\\', "/")
 }
 
 /// Extract a canonical target file path from a tool's JSON arguments (`file_read`,
@@ -196,7 +199,7 @@ pub(super) fn canonical_entity_key(entity_type: &str, name: &str) -> String {
 /// Compact structural summary of a workspace source file for `[Repo Graph]` recall.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FileSymbolSummary {
-    pub line_count: usize,
+    pub line_count: Option<usize>,
     pub symbols: Vec<String>,
 }
 
@@ -207,9 +210,10 @@ pub(super) fn extract_file_summary(path: &Path) -> Option<FileSymbolSummary> {
     use std::io::Read;
 
     let file = std::fs::File::open(path).ok()?;
+    let full_file_fits = file.metadata().map(|m| m.len() <= 65_536).unwrap_or(false);
     let mut buf = String::new();
     file.take(65_536).read_to_string(&mut buf).ok()?;
-    let line_count = buf.lines().count();
+    let line_count = full_file_fits.then(|| buf.lines().count());
     let ext = path
         .extension()
         .and_then(|s| s.to_str())

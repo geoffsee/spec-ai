@@ -794,6 +794,7 @@ impl KnowledgeGraphStore {
             let mut stmt = conn.prepare(
                 "SELECT id, properties FROM graph_nodes
                  WHERE node_type = ?
+                   AND COALESCE(is_deleted, FALSE) = FALSE
                    AND json_extract_string(properties, '$.canonical_key') = ?
                  ORDER BY id ASC
                  LIMIT 1",

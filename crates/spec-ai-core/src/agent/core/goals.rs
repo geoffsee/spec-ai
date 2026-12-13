@@ -672,10 +672,10 @@ impl AgentCore {
                     .and_then(|p| super::graph_extract::extract_file_summary(&p))
                 && let Some(obj) = file_props.as_object_mut()
             {
-                obj.insert("line_count".to_string(), json!(summary.line_count));
-                if !summary.symbols.is_empty() {
-                    obj.insert("symbols".to_string(), json!(summary.symbols));
+                if let Some(line_count) = summary.line_count {
+                    obj.insert("line_count".to_string(), json!(line_count));
                 }
+                obj.insert("symbols".to_string(), json!(summary.symbols));
             }
             if let Ok(file_node_id) = self.persistence.upsert_canonical_graph_node(
                 &self.session_id,

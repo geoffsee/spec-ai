@@ -855,14 +855,10 @@ impl AgentCore {
             let tool_args = &tool_call.arguments;
             let resolved_args = self.resolve_tool_args_for_working_dir(tool_name, tool_args);
 
-            if let Some(rejection_msg) =
-                RetryLoopGuard::validate_before_call(tool_name, resolved_args.as_ref()).or_else(
-                    || {
-                        state
-                            .retry_guard
-                            .check_blocked(tool_name, resolved_args.as_ref())
-                    },
-                )
+            if let Some(rejection_msg) = state
+                .retry_guard
+                .check_blocked(tool_name, resolved_args.as_ref())
+                .or_else(|| RetryLoopGuard::validate_before_call(tool_name, resolved_args.as_ref()))
             {
                 self.emit_event(RunEvent::ToolCall {
                     run_id: run_id.to_string(),
@@ -1837,5 +1833,32 @@ mod retry_guard_tests {
         // Successful file_write resets tracked failures because file contents changed.
         guard.record_success("file_write");
         assert!(guard.check_blocked("file_edit", &edit_args).is_none());
+    }
+
+    #[test]
+    fn repeated_empty_rg_patterns_hit_retry_loop_stopped_on_third_attempt() {
+        let mut guard = RetryLoopGuard::default();
+        let empty_args = json!({"pattern": "   "});
+
+        for attempt in 1..=2 {
+            let msg = guard
+                .check_blocked("rg", &empty_args)
+                .or_else(|| RetryLoopGuard::validate_before_call("rg", &empty_args))
+                .expect("empty pattern should be rejected");
+            assert!(
+                msg.contains("rg rejected before execution"),
+                "attempt {attempt}: {msg}"
+            );
+            guard.record_failure("rg", &empty_args);
+        }
+
+        let third = guard
+            .check_blocked("rg", &empty_args)
+            .or_else(|| RetryLoopGuard::validate_before_call("rg", &empty_args))
+            .expect("third identical empty pattern should be blocked");
+        assert!(
+            third.contains("RETRY_LOOP_STOPPED"),
+            "expected RETRY_LOOP_STOPPED on 3rd attempt, got: {third}"
+        );
     }
 }

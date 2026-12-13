@@ -853,32 +853,45 @@ fn bigram_similarity(a: &str, b: &str) -> f64 {
     (2 * common) as f64 / (a_bigrams.len() + b_bigrams.len()) as f64
 }
 
-fn line_similarity(
-    anchor: &str,
-    anchor_lower: &str,
-    anchor_tokens: &[String],
-    candidate_trimmed: &str,
-) -> f64 {
-    if candidate_trimmed == anchor {
+struct LineAnchor<'a> {
+    trimmed: &'a str,
+    normalized_ws: String,
+    lower: String,
+    tokens: Vec<String>,
+}
+
+impl<'a> LineAnchor<'a> {
+    fn new(trimmed: &'a str) -> Self {
+        Self {
+            trimmed,
+            normalized_ws: normalize_ws(trimmed),
+            lower: trimmed.to_ascii_lowercase(),
+            tokens: line_tokens(trimmed),
+        }
+    }
+}
+
+fn line_similarity(anchor: &LineAnchor<'_>, candidate_trimmed: &str) -> f64 {
+    if candidate_trimmed == anchor.trimmed {
         return 1.0;
     }
-    if normalize_ws(candidate_trimmed) == normalize_ws(anchor) {
+    if normalize_ws(candidate_trimmed) == anchor.normalized_ws {
         return 0.95;
     }
     let candidate_lower = candidate_trimmed.to_ascii_lowercase();
-    let min_len = anchor_lower.len().min(candidate_lower.len());
+    let min_len = anchor.lower.len().min(candidate_lower.len());
     if min_len >= 4
-        && (candidate_lower.contains(anchor_lower) || anchor_lower.contains(&candidate_lower))
+        && (candidate_lower.contains(&anchor.lower) || anchor.lower.contains(&candidate_lower))
     {
         return 0.85;
     }
     let tokens = line_tokens(candidate_trimmed);
-    let mut score = token_similarity(anchor_tokens, &tokens);
+    let mut score = token_similarity(&anchor.tokens, &tokens);
     if score < 0.5
-        && anchor_lower.len() <= MAX_BIGRAM_LINE_BYTES
+        && anchor.lower.len() <= MAX_BIGRAM_LINE_BYTES
         && candidate_lower.len() <= MAX_BIGRAM_LINE_BYTES
     {
-        score = score.max(bigram_similarity(anchor_lower, &candidate_lower));
+        score = score.max(bigram_similarity(&anchor.lower, &candidate_lower));
     }
     score
 }
@@ -911,13 +924,13 @@ fn refine_multiline_candidates(
     anchor_offset: usize,
     scored: &mut [(f64, usize)],
 ) {
-    let sampled_old: Vec<(usize, &str, String, Vec<String>)> = old_lines
+    let sampled_old: Vec<(usize, LineAnchor<'_>)> = old_lines
         .iter()
         .enumerate()
         .map(|(offset, l)| (offset, l.trim()))
         .filter(|(_, t)| !t.is_empty())
         .take(5)
-        .map(|(offset, t)| (offset, t, t.to_ascii_lowercase(), line_tokens(t)))
+        .map(|(offset, t)| (offset, LineAnchor::new(t)))
         .collect();
     if sampled_old.is_empty() {
         return;
@@ -927,9 +940,9 @@ fn refine_multiline_candidates(
         let block_start = idx.saturating_sub(anchor_offset);
         let sum: f64 = sampled_old
             .iter()
-            .filter_map(|(offset, t, t_lower, t_tokens)| {
+            .filter_map(|(offset, anchor)| {
                 let cand = file_lines.get(block_start + offset)?.trim();
-                (!cand.is_empty()).then(|| line_similarity(t, t_lower, t_tokens, cand))
+                (!cand.is_empty()).then(|| line_similarity(anchor, cand))
             })
             .sum();
         let block_score = sum / sampled_old.len() as f64;
@@ -1019,9 +1032,8 @@ fn format_old_string_mismatch_hint(path: &Path, text: &str, old_string: &str) ->
     }
 
     // 3. Find closest matching line(s) for the most informative anchor line.
-    if let Some((anchor_offset, anchor)) = select_anchor_line(&old_lines) {
-        let anchor_lower = anchor.to_ascii_lowercase();
-        let anchor_tokens = line_tokens(anchor);
+    if let Some((anchor_offset, anchor_line)) = select_anchor_line(&old_lines) {
+        let anchor = LineAnchor::new(anchor_line);
         let mut scored: Vec<(f64, usize)> = file_lines
             .iter()
             .enumerate()
@@ -1030,7 +1042,7 @@ fn format_old_string_mismatch_hint(path: &Path, text: &str, old_string: &str) ->
                 if trimmed.is_empty() {
                     return None;
                 }
-                let score = line_similarity(anchor, &anchor_lower, &anchor_tokens, trimmed);
+                let score = line_similarity(&anchor, trimmed);
                 (score >= 0.35).then_some((score, idx))
             })
             .collect();

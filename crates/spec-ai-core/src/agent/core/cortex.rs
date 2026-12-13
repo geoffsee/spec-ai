@@ -825,11 +825,11 @@ mod tests {
     #[test]
     fn advise_waits_only_when_a_signal_consumer_is_enabled() {
         let mut config = CortexConfig::default();
-        assert!(!waits_for_signals(CortexMode::Advise, &config));
-        config.recall_with_novelty = true;
+        // Default config enables novelty-gated recall, so advise waits for signals.
         assert!(waits_for_signals(CortexMode::Advise, &config));
         assert!(!waits_for_signals(CortexMode::Observe, &config));
         config.recall_with_novelty = false;
+        assert!(!waits_for_signals(CortexMode::Advise, &config));
         config.route_with_cortex = true;
         assert!(waits_for_signals(CortexMode::Advise, &config));
     }
@@ -852,7 +852,7 @@ mod tests {
                 10,
                 3
             ),
-            (10, 3)
+            (20, 4)
         );
     }
 
@@ -873,8 +873,8 @@ mod tests {
         );
         assert_eq!(advised_route(CortexMode::Observe, &config, &signals), None);
         assert_eq!(
-            recall_limits(CortexMode::Advise, &config, &signals, 80, 3),
-            (100, 4)
+            recall_limits(CortexMode::Advise, &config, &signals, 30, 3),
+            (40, 4)
         );
         signals.healthy = false;
         assert_eq!(advised_route(CortexMode::Advise, &config, &signals), None);

@@ -658,6 +658,7 @@ mod tests {
     fn raw_max_total_tokens_enforces_backwards_compatible_budget_and_reports_breakdown() {
         let budget = RunSafetyBudget::new(SafetyConfig {
             max_total_tokens_per_run: 500_000,
+            cached_token_budget_weight: None,
             ..SafetyConfig::default()
         });
 

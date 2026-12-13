@@ -572,9 +572,42 @@ pub struct EmbeddingsConfig {
 }
 
 impl EmbeddingsConfig {
+    /// Default local embeddings provider used when `[embeddings]` and legacy
+    /// `model.embeddings_model` are unset for non-mock chat providers.
+    pub const DEFAULT_LOCAL_PROVIDER: &'static str = "model2vec";
+
+    /// Default local embeddings model (`~7.6 MB`, sub-millisecond median latency,
+    /// lazy-cached in `~/.spec-ai/models/`).
+    pub const DEFAULT_LOCAL_MODEL: &'static str = "minishlab/potion-base-2M";
+
     /// Known supported embeddings provider identifiers.
-    pub const SUPPORTED_PROVIDERS: [&'static str; 5] =
-        ["openai", "mlx", "lmstudio", "model2vec", "ort"];
+    pub const SUPPORTED_PROVIDERS: [&'static str; 7] = [
+        "openai",
+        "mlx",
+        "lmstudio",
+        "model2vec",
+        "ort",
+        "none",
+        "off",
+    ];
+
+    /// Build the default zero-proxy local embeddings configuration.
+    pub fn default_local() -> Self {
+        Self {
+            provider: Self::DEFAULT_LOCAL_PROVIDER.to_string(),
+            model: Self::DEFAULT_LOCAL_MODEL.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// Returns `true` when this configuration explicitly disables embeddings
+    /// (`provider = "none"` or `"off"`).
+    pub fn is_disabled(&self) -> bool {
+        matches!(
+            self.provider.trim().to_ascii_lowercase().as_str(),
+            "none" | "off"
+        )
+    }
 
     /// Validate provider and model fields.
     pub fn validate(&self) -> Result<()> {
@@ -588,6 +621,9 @@ impl EmbeddingsConfig {
                 self.provider,
                 Self::SUPPORTED_PROVIDERS.join(", ")
             ));
+        }
+        if self.is_disabled() {
+            return Ok(());
         }
         if self.model.trim().is_empty() {
             return Err(anyhow::anyhow!("Embeddings model cannot be empty"));
@@ -637,8 +673,9 @@ pub struct SafetyConfig {
     #[serde(default)]
     pub max_uncached_tokens_per_run: Option<u64>,
     /// Optional weight in `[0.0, 1.0]` applied to cached input tokens when checking
-    /// `max_total_tokens_per_run`. When unset, cached tokens count at full 1:1 weight.
-    #[serde(default)]
+    /// `max_total_tokens_per_run`. Defaults to `Some(0.25)` so high-cache coding turns
+    /// are not halted prematurely while still bounding uncached spend.
+    #[serde(default = "default_cached_token_budget_weight")]
     pub cached_token_budget_weight: Option<f64>,
     /// Maximum output tokens requested for any single model call.
     #[serde(default = "default_max_output_tokens_per_call")]
@@ -681,23 +718,27 @@ fn default_safety_enabled() -> bool {
 }
 
 fn default_max_model_calls_per_run() -> usize {
-    6
+    32
 }
 
 fn default_max_tool_calls_per_run() -> usize {
-    12
+    64
 }
 
 fn default_max_tool_loop_iterations() -> usize {
-    5
+    32
 }
 
 fn default_max_repeated_tool_calls() -> usize {
-    3
+    8
 }
 
 fn default_max_total_tokens_per_run() -> u64 {
-    50_000
+    400_000
+}
+
+fn default_cached_token_budget_weight() -> Option<f64> {
+    Some(0.25)
 }
 
 fn default_max_output_tokens_per_call() -> u32 {
@@ -705,11 +746,11 @@ fn default_max_output_tokens_per_call() -> u32 {
 }
 
 fn default_max_prompt_bytes_per_run() -> usize {
-    200_000
+    2_000_000
 }
 
 fn default_max_tool_output_bytes() -> usize {
-    64_000
+    128_000
 }
 
 fn default_max_delegation_depth() -> usize {
@@ -814,7 +855,7 @@ impl Default for SafetyConfig {
             max_repeated_tool_calls: default_max_repeated_tool_calls(),
             max_total_tokens_per_run: default_max_total_tokens_per_run(),
             max_uncached_tokens_per_run: None,
-            cached_token_budget_weight: None,
+            cached_token_budget_weight: default_cached_token_budget_weight(),
             max_output_tokens_per_call: default_max_output_tokens_per_call(),
             max_prompt_bytes_per_run: default_max_prompt_bytes_per_run(),
             max_tool_output_bytes: default_max_tool_output_bytes(),
@@ -1242,14 +1283,16 @@ mod tests {
         let safety = SafetyConfig::default();
 
         assert!(safety.enabled);
-        assert_eq!(safety.max_model_calls_per_run, 6);
-        assert_eq!(safety.max_tool_calls_per_run, 12);
-        assert_eq!(safety.max_tool_loop_iterations, 5);
-        assert_eq!(safety.max_repeated_tool_calls, 3);
-        assert_eq!(safety.max_total_tokens_per_run, 50_000);
+        assert_eq!(safety.max_model_calls_per_run, 32);
+        assert_eq!(safety.max_tool_calls_per_run, 64);
+        assert_eq!(safety.max_tool_loop_iterations, 32);
+        assert_eq!(safety.max_repeated_tool_calls, 8);
+        assert_eq!(safety.max_total_tokens_per_run, 400_000);
         assert_eq!(safety.max_uncached_tokens_per_run, None);
-        assert_eq!(safety.cached_token_budget_weight, None);
+        assert_eq!(safety.cached_token_budget_weight, Some(0.25));
         assert_eq!(safety.max_output_tokens_per_call, 4_096);
+        assert_eq!(safety.max_prompt_bytes_per_run, 2_000_000);
+        assert_eq!(safety.max_tool_output_bytes, 128_000);
         assert_eq!(safety.recent_tool_results_to_keep, 6);
         assert_eq!(safety.stale_tool_result_max_chars, 600);
         assert_eq!(safety.prune_checkpoint_interval, 4);
@@ -1262,7 +1305,7 @@ mod tests {
         let parsed: SafetyConfig = toml::from_str("max_model_calls_per_run = 10\n").unwrap();
         assert_eq!(parsed.max_model_calls_per_run, 10);
         assert_eq!(parsed.max_uncached_tokens_per_run, None);
-        assert_eq!(parsed.cached_token_budget_weight, None);
+        assert_eq!(parsed.cached_token_budget_weight, Some(0.25));
         assert_eq!(parsed.recent_tool_results_to_keep, 6);
         assert_eq!(parsed.stale_tool_result_max_chars, 600);
         assert_eq!(parsed.prune_checkpoint_interval, 4);
@@ -1707,7 +1750,22 @@ embeddings_model = "text-embedding-3-small"
                 ..Default::default()
             };
             assert!(cfg.validate().is_ok(), "provider={provider}");
+            assert!(!cfg.is_disabled(), "provider={provider}");
         }
+
+        for provider in ["none", "off", "NONE", "Off"] {
+            let cfg = EmbeddingsConfig {
+                provider: provider.to_string(),
+                ..Default::default()
+            };
+            assert!(cfg.validate().is_ok(), "provider={provider}");
+            assert!(cfg.is_disabled(), "provider={provider}");
+        }
+
+        let local_default = EmbeddingsConfig::default_local();
+        assert_eq!(local_default.provider, "model2vec");
+        assert_eq!(local_default.model, "minishlab/potion-base-2M");
+        assert!(local_default.validate().is_ok());
 
         let unknown = EmbeddingsConfig {
             provider: "unknown-provider".to_string(),

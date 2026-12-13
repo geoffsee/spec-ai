@@ -928,7 +928,7 @@ async fn cortex_without_embeddings_is_effectively_off() {
     let (agent, _dir) = create_test_agent("no-embeddings");
     assert_eq!(
         agent.profile.cortex_mode,
-        crate::config::agent::CortexMode::Observe
+        crate::config::agent::CortexMode::Advise
     );
     assert!(agent.cortex.is_none());
 }

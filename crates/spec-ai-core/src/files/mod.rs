@@ -99,6 +99,8 @@ pub struct EditRequest<'a> {
 pub struct EditOutcome {
     pub path: PathBuf,
     pub replacements: usize,
+    /// True when `old_string == new_string` and the text already matched in the file.
+    pub no_op: bool,
     pub checkpoint_warning: Option<String>,
 }
 
@@ -282,9 +284,6 @@ impl FileService {
         if req.old_string.is_empty() {
             bail!("old_string must not be empty");
         }
-        if req.old_string == req.new_string {
-            bail!("old_string and new_string are identical; nothing would change");
-        }
         if req.expected_replacements == Some(0) {
             bail!("expected_replacements must be at least 1");
         }
@@ -313,6 +312,14 @@ impl FileService {
                 format_old_string_mismatch_hint(&target, &text, req.old_string)
             );
         }
+        if req.old_string == req.new_string {
+            return Ok(EditOutcome {
+                path: target,
+                replacements: 0,
+                no_op: true,
+                checkpoint_warning: None,
+            });
+        }
         let expected = if req.replace_all {
             req.expected_replacements.unwrap_or(count)
         } else {
@@ -340,6 +347,7 @@ impl FileService {
         Ok(EditOutcome {
             path: target,
             replacements: count,
+            no_op: false,
             checkpoint_warning: warning,
         })
     }
@@ -731,36 +739,64 @@ fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn truncate_preview_line(line: &str, max_chars: usize) -> String {
-    let mut chars = line.chars();
-    let preview: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{preview}...")
+/// Maximum characters shown per line in `file_edit` mismatch snippets.
+const MAX_PREVIEW_LINE_CHARS: usize = 120;
+/// Maximum lines shown in a single `file_edit` mismatch snippet window.
+const MAX_SNIPPET_LINES: usize = 5;
+/// Maximum total bytes for a formatted line-window snippet.
+const MAX_SNIPPET_BYTES: usize = 800;
+/// Maximum line length (in bytes) for character-bigram similarity scoring.
+const MAX_BIGRAM_LINE_BYTES: usize = 256;
+
+fn truncate_preview_line(line: &str, max_chars: usize, max_bytes: usize) -> String {
+    let mut end_byte = 0;
+    let mut truncated = false;
+    for (char_count, (idx, ch)) in line.char_indices().enumerate() {
+        let next_end = idx + ch.len_utf8();
+        if char_count >= max_chars || next_end > max_bytes {
+            truncated = true;
+            break;
+        }
+        end_byte = next_end;
+    }
+    if truncated {
+        format!("{}...", &line[..end_byte])
     } else {
-        preview
+        line.to_string()
     }
 }
 
 fn format_line_window(lines: &[&str], start_idx: usize, end_idx: usize) -> String {
+    if lines.is_empty() || start_idx >= lines.len() {
+        return String::new();
+    }
     let mut snippet = String::new();
     let capped_end = end_idx.min(lines.len().saturating_sub(1));
-    let display_end = capped_end.min(start_idx.saturating_add(4));
+    let display_end = capped_end.min(start_idx.saturating_add(MAX_SNIPPET_LINES - 1));
+    let mut shown_end = start_idx;
+    let mut shown_any = false;
     for (idx, line) in lines
         .iter()
         .enumerate()
         .take(display_end + 1)
         .skip(start_idx)
     {
-        snippet.push_str(&format!(
-            "\n  L{}: {}",
-            idx + 1,
-            truncate_preview_line(line, 120)
-        ));
+        let prefix = format!("\n  L{}: ", idx + 1);
+        let remaining_bytes = MAX_SNIPPET_BYTES.saturating_sub(snippet.len() + prefix.len());
+        if shown_any && remaining_bytes < 16 {
+            break;
+        }
+        let line_byte_cap = remaining_bytes.saturating_sub(3).max(16);
+        let preview = truncate_preview_line(line, MAX_PREVIEW_LINE_CHARS, line_byte_cap);
+        snippet.push_str(&prefix);
+        snippet.push_str(&preview);
+        shown_end = idx;
+        shown_any = true;
     }
-    if capped_end > display_end {
+    if shown_any && capped_end > shown_end {
         snippet.push_str(&format!(
             "\n  ... ({} more line(s))",
-            capped_end - display_end
+            capped_end - shown_end
         ));
     }
     snippet
@@ -773,6 +809,7 @@ fn normalize_ws(s: &str) -> String {
 fn line_tokens(s: &str) -> Vec<String> {
     s.split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|tok| !tok.is_empty())
+        .take(256)
         .map(str::to_ascii_lowercase)
         .collect()
 }
@@ -783,7 +820,126 @@ fn token_similarity(a: &[String], b: &[String]) -> f64 {
     }
     let matches = a.iter().filter(|tok| b.contains(tok)).count();
     let denom = a.len().max(b.len());
-    matches as f64 / denom as f64
+    let symmetric = matches as f64 / denom as f64;
+    if matches >= 2 {
+        let recall = matches as f64 / a.len() as f64;
+        if recall >= 0.65 {
+            return symmetric.max(0.55 * recall);
+        }
+    }
+    symmetric
+}
+
+fn bigram_similarity(a: &str, b: &str) -> f64 {
+    let mut a_bigrams: Vec<(char, char)> = a.chars().zip(a.chars().skip(1)).collect();
+    let mut b_bigrams: Vec<(char, char)> = b.chars().zip(b.chars().skip(1)).collect();
+    if a_bigrams.is_empty() || b_bigrams.is_empty() {
+        return 0.0;
+    }
+    a_bigrams.sort_unstable();
+    b_bigrams.sort_unstable();
+    let (mut i, mut j, mut common) = (0, 0, 0usize);
+    while i < a_bigrams.len() && j < b_bigrams.len() {
+        match a_bigrams[i].cmp(&b_bigrams[j]) {
+            std::cmp::Ordering::Equal => {
+                common += 1;
+                i += 1;
+                j += 1;
+            },
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    (2 * common) as f64 / (a_bigrams.len() + b_bigrams.len()) as f64
+}
+
+fn line_similarity(
+    anchor: &str,
+    anchor_lower: &str,
+    anchor_tokens: &[String],
+    candidate_trimmed: &str,
+) -> f64 {
+    if candidate_trimmed == anchor {
+        return 1.0;
+    }
+    if normalize_ws(candidate_trimmed) == normalize_ws(anchor) {
+        return 0.95;
+    }
+    let candidate_lower = candidate_trimmed.to_ascii_lowercase();
+    let min_len = anchor_lower.len().min(candidate_lower.len());
+    if min_len >= 4
+        && (candidate_lower.contains(anchor_lower) || anchor_lower.contains(&candidate_lower))
+    {
+        return 0.85;
+    }
+    let tokens = line_tokens(candidate_trimmed);
+    let mut score = token_similarity(anchor_tokens, &tokens);
+    if score < 0.5
+        && anchor_lower.len() <= MAX_BIGRAM_LINE_BYTES
+        && candidate_lower.len() <= MAX_BIGRAM_LINE_BYTES
+    {
+        score = score.max(bigram_similarity(anchor_lower, &candidate_lower));
+    }
+    score
+}
+
+fn select_anchor_line<'a>(old_lines: &[&'a str]) -> Option<(usize, &'a str)> {
+    let non_empty: Vec<(usize, &str)> = old_lines
+        .iter()
+        .enumerate()
+        .map(|(idx, line)| (idx, line.trim()))
+        .filter(|(_, trimmed)| !trimmed.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return None;
+    }
+    non_empty
+        .iter()
+        .copied()
+        .find(|(_, line)| line_tokens(line).len() >= 2 || line.chars().count() >= 8)
+        .or_else(|| {
+            non_empty
+                .iter()
+                .copied()
+                .max_by_key(|(_, line)| line.chars().count())
+        })
+}
+
+fn refine_multiline_candidates(
+    file_lines: &[&str],
+    old_lines: &[&str],
+    anchor_offset: usize,
+    scored: &mut [(f64, usize)],
+) {
+    let sampled_old: Vec<(usize, &str, String, Vec<String>)> = old_lines
+        .iter()
+        .enumerate()
+        .map(|(offset, l)| (offset, l.trim()))
+        .filter(|(_, t)| !t.is_empty())
+        .take(5)
+        .map(|(offset, t)| (offset, t, t.to_ascii_lowercase(), line_tokens(t)))
+        .collect();
+    if sampled_old.is_empty() {
+        return;
+    }
+    let top_k = scored.len().min(10);
+    for (score, idx) in &mut scored[..top_k] {
+        let block_start = idx.saturating_sub(anchor_offset);
+        let sum: f64 = sampled_old
+            .iter()
+            .filter_map(|(offset, t, t_lower, t_tokens)| {
+                let cand = file_lines.get(block_start + offset)?.trim();
+                (!cand.is_empty()).then(|| line_similarity(t, t_lower, t_tokens, cand))
+            })
+            .sum();
+        let block_score = sum / sampled_old.len() as f64;
+        *score = 0.4 * *score + 0.6 * block_score;
+    }
+    scored[..top_k].sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
 }
 
 fn format_old_string_mismatch_hint(path: &Path, text: &str, old_string: &str) -> String {
@@ -794,13 +950,29 @@ fn format_old_string_mismatch_hint(path: &Path, text: &str, old_string: &str) ->
         path.display()
     );
 
+    if file_lines.is_empty() {
+        msg.push_str(" File is empty; use file_write to write initial content.");
+        return msg;
+    }
+
     // 1. Check CRLF vs LF mismatch.
     let norm_text = text.replace("\r\n", "\n");
     let norm_old = old_string.replace("\r\n", "\n");
-    if norm_text.contains(&norm_old) {
-        msg.push_str(" Hint: text matches after normalizing CRLF/LF line endings.");
+    if let Some(byte_offset) = norm_text.find(&norm_old) {
+        let start_line = norm_text[..byte_offset]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        let old_line_count = norm_old.lines().count().max(1);
+        let window_start = start_line.saturating_sub(1);
+        let window_end = (start_line + old_line_count).min(file_lines.len().saturating_sub(1));
+        msg.push_str(&format!(
+            " Hint: text matches near line {} after normalizing CRLF/LF line endings:{}",
+            start_line + 1,
+            format_line_window(&file_lines, window_start, window_end)
+        ));
         msg.push_str(
-            " Copy the exact text from a fresh file_read, including whitespace and indentation.",
+            "\nCopy the exact text from a fresh file_read, including whitespace and indentation.",
         );
         return msg;
     }
@@ -827,9 +999,17 @@ fn format_old_string_mismatch_hint(path: &Path, text: &str, old_string: &str) ->
             } else {
                 format!("lines {}-{}", start + 1, end + 1)
             };
+            let (window_start, window_end) = if old_lines.len() <= 3 {
+                (
+                    start.saturating_sub(1),
+                    (end + 1).min(file_lines.len().saturating_sub(1)),
+                )
+            } else {
+                (start, end)
+            };
             msg.push_str(&format!(
                 " Hint: trimmed-whitespace match found at {range} (indentation or spacing differs):{}",
-                format_line_window(&file_lines, start, end)
+                format_line_window(&file_lines, window_start, window_end)
             ));
             msg.push_str(
                 "\nCopy the exact text from a fresh file_read, including whitespace and indentation.",
@@ -838,8 +1018,8 @@ fn format_old_string_mismatch_hint(path: &Path, text: &str, old_string: &str) ->
         }
     }
 
-    // 3. Find closest matching line(s) for the first non-empty anchor line.
-    if let Some(anchor) = old_lines.iter().map(|l| l.trim()).find(|l| !l.is_empty()) {
+    // 3. Find closest matching line(s) for the most informative anchor line.
+    if let Some((anchor_offset, anchor)) = select_anchor_line(&old_lines) {
         let anchor_lower = anchor.to_ascii_lowercase();
         let anchor_tokens = line_tokens(anchor);
         let mut scored: Vec<(f64, usize)> = file_lines
@@ -850,18 +1030,8 @@ fn format_old_string_mismatch_hint(path: &Path, text: &str, old_string: &str) ->
                 if trimmed.is_empty() {
                     return None;
                 }
-                let trimmed_lower = trimmed.to_ascii_lowercase();
-                let score = if trimmed == anchor {
-                    1.0
-                } else if trimmed_lower.contains(&anchor_lower)
-                    || anchor_lower.contains(&trimmed_lower)
-                {
-                    0.85
-                } else {
-                    let tokens = line_tokens(trimmed);
-                    token_similarity(&anchor_tokens, &tokens)
-                };
-                (score >= 0.4).then_some((score, idx))
+                let score = line_similarity(anchor, &anchor_lower, &anchor_tokens, trimmed);
+                (score >= 0.35).then_some((score, idx))
             })
             .collect();
         scored.sort_by(|a, b| {
@@ -870,14 +1040,20 @@ fn format_old_string_mismatch_hint(path: &Path, text: &str, old_string: &str) ->
                 .then_with(|| a.1.cmp(&b.1))
         });
 
+        // For multi-line old_string with multiple candidate hits, refine top candidates
+        // using surrounding line agreement so repeated anchor lines pick the right block.
+        if old_lines.len() > 1 && scored.len() > 1 {
+            refine_multiline_candidates(&file_lines, &old_lines, anchor_offset, &mut scored);
+        }
+
         if let Some(&(_, best_idx)) = scored.first() {
             let candidate_lines: Vec<String> = scored
                 .iter()
                 .take(3)
                 .map(|(_, idx)| format!("L{}", idx + 1))
                 .collect();
-            let window_start = best_idx.saturating_sub(1);
-            let window_end = (best_idx + 1).min(file_lines.len().saturating_sub(1));
+            let window_start = best_idx.saturating_sub(2);
+            let window_end = (best_idx + 2).min(file_lines.len().saturating_sub(1));
             msg.push_str(&format!(
                 " Closest match near line {} (candidates: {}):{}",
                 best_idx + 1,

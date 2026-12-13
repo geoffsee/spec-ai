@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokenizers::{Tokenizer, TruncationParams};
 use tokio::sync::OnceCell;
+use tracing::debug;
 
 /// Default ONNX filename candidates tried in order when `onnx_file` is not specified.
 pub const DEFAULT_ONNX_CANDIDATES: [&str; 4] = [
@@ -365,6 +366,123 @@ impl OrtEmbeddingsService {
     }
 }
 
+/// Derive the primary ONNX external-data sidecar path for a repository ONNX file
+/// (e.g. `"onnx/model.onnx"` -> `"onnx/model.onnx_data"`).
+fn derive_external_data_sidecar(onnx_repo_path: &str) -> String {
+    format!("{onnx_repo_path}_data")
+}
+
+fn is_onnx_file(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("onnx"))
+}
+
+/// Find companion external weight files in `repo_files` for `onnx_repo_path`.
+///
+/// Matches standard ONNX external-data conventions in the same directory:
+/// - `<onnx_repo_path>_data` (e.g. `onnx/model.onnx_data`)
+/// - `<onnx_repo_path>_data_<shard>` (e.g. `onnx/model.onnx_data_1`)
+/// - `<onnx_repo_path>.data` / `<onnx_repo_path>.data_<shard>`
+fn find_external_data_siblings(onnx_repo_path: &str, repo_files: &[String]) -> Vec<String> {
+    let underscore_primary = derive_external_data_sidecar(onnx_repo_path);
+    let underscore_shard_prefix = format!("{underscore_primary}_");
+    let dot_primary = format!("{onnx_repo_path}.data");
+    let dot_shard_prefix = format!("{dot_primary}_");
+
+    let mut matches: Vec<String> = repo_files
+        .iter()
+        .filter(|file| {
+            let f = file.as_str();
+            f == underscore_primary
+                || f.starts_with(&underscore_shard_prefix)
+                || f == dot_primary
+                || f.starts_with(&dot_shard_prefix)
+        })
+        .cloned()
+        .collect();
+    matches.sort();
+    matches.dedup();
+    matches
+}
+
+fn missing_onnx_repo_error(
+    model: &str,
+    explicit: Option<&str>,
+    repo_files: &[String],
+) -> anyhow::Error {
+    let has_safetensors = repo_files.iter().any(|f| {
+        Path::new(f)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors"))
+    });
+    let weights_note = if has_safetensors {
+        " (found safetensors weights only)"
+    } else {
+        ""
+    };
+    let explicit_note = match explicit {
+        Some(name) => format!(" (configured onnx_file: '{}')", name),
+        None => String::new(),
+    };
+    anyhow!(
+        "Hugging Face repository '{}' contains no .onnx model files{}{}. \
+         The 'ort' embeddings provider requires an ONNX export; use an ONNX-converted \
+         repository (for example under 'onnx-community/...') or export the model to ONNX \
+         and configure `embeddings.onnx_file`.",
+        model,
+        weights_note,
+        explicit_note
+    )
+}
+
+fn select_repo_onnx_file(
+    model: &str,
+    explicit: Option<&str>,
+    repo_files: &[String],
+) -> Result<String> {
+    let mut available_onnx: Vec<&str> = repo_files
+        .iter()
+        .map(String::as_str)
+        .filter(|f| is_onnx_file(f))
+        .collect();
+    available_onnx.sort_unstable();
+
+    if let Some(name) = explicit {
+        if repo_files.iter().any(|f| f == name) {
+            return Ok(name.to_string());
+        }
+        if available_onnx.is_empty() {
+            return Err(missing_onnx_repo_error(model, Some(name), repo_files));
+        }
+        return Err(anyhow!(
+            "Configured onnx_file '{}' not found in Hugging Face repository '{}'. \
+             Available .onnx files: {}",
+            name,
+            model,
+            available_onnx.join(", ")
+        ));
+    }
+
+    for candidate in DEFAULT_ONNX_CANDIDATES {
+        if repo_files.iter().any(|f| f == candidate) {
+            return Ok(candidate.to_string());
+        }
+    }
+
+    if available_onnx.is_empty() {
+        return Err(missing_onnx_repo_error(model, None, repo_files));
+    }
+
+    Err(anyhow!(
+        "No default ONNX model file found in Hugging Face repository '{}' (tried: {}). \
+         Available .onnx files: {}. Set `embeddings.onnx_file` to select one.",
+        model,
+        DEFAULT_ONNX_CANDIDATES.join(", "),
+        available_onnx.join(", ")
+    ))
+}
+
 fn resolve_local_onnx_file(dir: &Path, explicit: Option<&str>) -> Result<PathBuf> {
     if let Some(name) = explicit {
         let candidate = dir.join(name);
@@ -426,26 +544,42 @@ fn load_ort_model(
                 .build()
                 .context("Failed to initialize Hugging Face Hub API client")?;
             let repo = api.model(model.to_string());
-            let tokenizer_path = repo.get("tokenizer.json").with_context(|| {
-                format!(
-                    "Failed to download tokenizer.json for ORT model '{}'",
-                    model
-                )
-            })?;
-            let onnx_path = if let Some(explicit) = onnx_file {
-                repo.get(explicit).with_context(|| {
+            let repo_files: Option<Vec<String>> = match repo.info() {
+                Ok(info) => Some(info.siblings.into_iter().map(|s| s.rfilename).collect()),
+                Err(err) => {
+                    debug!(
+                        model = model,
+                        error = %err,
+                        "Failed to fetch Hugging Face repo metadata; falling back to direct candidate downloads"
+                    );
+                    None
+                },
+            };
+
+            let (onnx_repo_path, mut onnx_path) = if let Some(ref files) = repo_files {
+                let selected = select_repo_onnx_file(model, onnx_file, files)?;
+                let path = repo.get(&selected).with_context(|| {
+                    format!(
+                        "Failed to download ONNX file '{}' for ORT model '{}'",
+                        selected, model
+                    )
+                })?;
+                (selected, path)
+            } else if let Some(explicit) = onnx_file {
+                let path = repo.get(explicit).with_context(|| {
                     format!(
                         "Failed to download configured onnx_file '{}' for ORT model '{}'",
                         explicit, model
                     )
-                })?
+                })?;
+                (explicit.to_string(), path)
             } else {
                 let mut found = None;
                 let mut last_err = None;
                 for candidate in DEFAULT_ONNX_CANDIDATES {
                     match repo.get(candidate) {
                         Ok(path) => {
-                            found = Some(path);
+                            found = Some((candidate.to_string(), path));
                             break;
                         },
                         Err(err) => {
@@ -455,7 +589,10 @@ fn load_ort_model(
                 }
                 found.ok_or_else(|| {
                     anyhow!(
-                        "Failed to download ONNX file for '{}' (tried {}): {}",
+                        "Failed to download ONNX file for '{}' (tried {}): {}. \
+                         If this repository only contains safetensors/PyTorch weights, use an \
+                         ONNX export repository (e.g. 'onnx-community/...') or set \
+                         `embeddings.onnx_file`.",
                         model,
                         DEFAULT_ONNX_CANDIDATES.join(", "),
                         last_err
@@ -464,6 +601,71 @@ fn load_ort_model(
                     )
                 })?
             };
+
+            // Co-download external weight sidecars (e.g. `onnx/model.onnx_data`) into the
+            // same hf-hub snapshot directory before initializing `ort::Session`.
+            let mut sidecar_paths = Vec::new();
+            if let Some(ref files) = repo_files {
+                for sidecar in find_external_data_siblings(&onnx_repo_path, files) {
+                    debug!(
+                        model = model,
+                        onnx_file = %onnx_repo_path,
+                        sidecar = %sidecar,
+                        "Downloading external ONNX weight sidecar"
+                    );
+                    let path = repo.get(&sidecar).with_context(|| {
+                        format!(
+                            "Failed to download external ONNX weight file '{}' for ORT model '{}'",
+                            sidecar, model
+                        )
+                    })?;
+                    sidecar_paths.push(path);
+                }
+            } else {
+                let sidecar = derive_external_data_sidecar(&onnx_repo_path);
+                match repo.get(&sidecar) {
+                    Ok(path) => {
+                        debug!(
+                            model = model,
+                            onnx_file = %onnx_repo_path,
+                            sidecar = %sidecar,
+                            "Downloaded external ONNX weight sidecar"
+                        );
+                        sidecar_paths.push(path);
+                    },
+                    Err(err) => {
+                        debug!(
+                            model = model,
+                            onnx_file = %onnx_repo_path,
+                            sidecar = %sidecar,
+                            error = %err,
+                            "No external ONNX weight sidecar found (assuming single-file model)"
+                        );
+                    },
+                }
+            }
+
+            // If an older cached `.onnx` snapshot predates a newly downloaded sidecar snapshot,
+            // refresh the `.onnx` file into the latest snapshot so ONNX Runtime finds both
+            // files in the same directory.
+            if sidecar_paths
+                .iter()
+                .any(|sidecar_path| sidecar_path.parent() != onnx_path.parent())
+            {
+                onnx_path = repo.download(&onnx_repo_path).with_context(|| {
+                    format!(
+                        "Failed to refresh ONNX file '{}' into latest snapshot for ORT model '{}'",
+                        onnx_repo_path, model
+                    )
+                })?;
+            }
+
+            let tokenizer_path = repo.get("tokenizer.json").with_context(|| {
+                format!(
+                    "Failed to download tokenizer.json for ORT model '{}'",
+                    model
+                )
+            })?;
             let config_path = repo.get("config.json").ok();
             let tokenizer_config_path = repo.get("tokenizer_config.json").ok();
             let pooling_config_path = repo.get("1_Pooling/config.json").ok();
@@ -649,5 +851,167 @@ mod tests {
         let norm = (9.0_f32 + 4.0).sqrt();
         assert!((mean[0] - 3.0 / norm).abs() < 1e-5, "mean={mean:?}");
         assert!((mean[1] - 2.0 / norm).abs() < 1e-5, "mean={mean:?}");
+    }
+
+    #[test]
+    fn derive_external_data_sidecar_appends_data_suffix() {
+        assert_eq!(
+            derive_external_data_sidecar("onnx/model.onnx"),
+            "onnx/model.onnx_data"
+        );
+        assert_eq!(
+            derive_external_data_sidecar("model.onnx"),
+            "model.onnx_data"
+        );
+        assert_eq!(
+            derive_external_data_sidecar("onnx/model_fp16.onnx"),
+            "onnx/model_fp16.onnx_data"
+        );
+    }
+
+    #[test]
+    fn find_external_data_siblings_matches_exact_and_sharded_sidecars_only() {
+        let repo_files: Vec<String> = [
+            "README.md",
+            "config.json",
+            "tokenizer.json",
+            "onnx/model.onnx",
+            "onnx/model.onnx_data",
+            "onnx/model.onnx_data_2",
+            "onnx/model.onnx_data_1",
+            "onnx/model.onnx.data",
+            "onnx/model_fp16.onnx",
+            "onnx/model_fp16.onnx_data",
+            "onnx/model_quantized.onnx",
+            "model.onnx",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        // Matches primary, sharded, and dot-data sidecars for onnx/model.onnx in sorted order,
+        // without pulling in onnx/model_fp16.onnx_data.
+        assert_eq!(
+            find_external_data_siblings("onnx/model.onnx", &repo_files),
+            vec![
+                "onnx/model.onnx.data",
+                "onnx/model.onnx_data",
+                "onnx/model.onnx_data_1",
+                "onnx/model.onnx_data_2",
+            ]
+        );
+
+        // Single-file ONNX variant has no sidecars.
+        assert!(find_external_data_siblings("onnx/model_quantized.onnx", &repo_files).is_empty());
+
+        // Root model.onnx must not match nested onnx/model.onnx_data.
+        assert!(find_external_data_siblings("model.onnx", &repo_files).is_empty());
+    }
+
+    #[test]
+    fn select_repo_onnx_file_picks_default_priority_and_explicit_override() {
+        let repo_files: Vec<String> = [
+            "tokenizer.json",
+            "onnx/model.onnx",
+            "onnx/model.onnx_data",
+            "onnx/model_int8.onnx",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        assert_eq!(
+            select_repo_onnx_file("onnx-community/granite-test", None, &repo_files).unwrap(),
+            "onnx/model_int8.onnx"
+        );
+        assert_eq!(
+            select_repo_onnx_file(
+                "onnx-community/granite-test",
+                Some("onnx/model.onnx"),
+                &repo_files
+            )
+            .unwrap(),
+            "onnx/model.onnx"
+        );
+    }
+
+    #[test]
+    fn select_repo_onnx_file_reports_clear_error_for_safetensors_only_repo() {
+        let safetensors_repo: Vec<String> = [
+            "README.md",
+            "config.json",
+            "model.safetensors",
+            "tokenizer.json",
+            "1_Pooling/config.json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let err = select_repo_onnx_file(
+            "ibm-granite/granite-embedding-small-english-r2",
+            None,
+            &safetensors_repo,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("no .onnx model files"), "msg={msg}");
+        assert!(msg.contains("safetensors"), "msg={msg}");
+        assert!(msg.contains("onnx-community"), "msg={msg}");
+        assert!(msg.contains("embeddings.onnx_file"), "msg={msg}");
+
+        // Explicit onnx_file against a safetensors-only repo also gives the diagnostic.
+        let explicit_err = select_repo_onnx_file(
+            "ibm-granite/granite-embedding-small-english-r2",
+            Some("onnx/model.onnx"),
+            &safetensors_repo,
+        )
+        .unwrap_err();
+        let explicit_msg = explicit_err.to_string();
+        assert!(
+            explicit_msg.contains("no .onnx model files"),
+            "explicit_msg={explicit_msg}"
+        );
+        assert!(
+            explicit_msg.contains("onnx/model.onnx"),
+            "explicit_msg={explicit_msg}"
+        );
+    }
+
+    #[test]
+    fn select_repo_onnx_file_lists_available_onnx_files_when_candidates_miss() {
+        let custom_onnx_repo: Vec<String> = [
+            "tokenizer.json",
+            "onnx/encoder_fp16.onnx",
+            "onnx/encoder_fp16.onnx_data",
+            "custom/embedder.onnx",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let err =
+            select_repo_onnx_file("org/custom-onnx-repo", None, &custom_onnx_repo).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("custom/embedder.onnx"), "msg={msg}");
+        assert!(msg.contains("onnx/encoder_fp16.onnx"), "msg={msg}");
+        assert!(!msg.contains("encoder_fp16.onnx_data"), "msg={msg}");
+        assert!(msg.contains("embeddings.onnx_file"), "msg={msg}");
+
+        let explicit_err = select_repo_onnx_file(
+            "org/custom-onnx-repo",
+            Some("onnx/missing.onnx"),
+            &custom_onnx_repo,
+        )
+        .unwrap_err();
+        let explicit_msg = explicit_err.to_string();
+        assert!(
+            explicit_msg.contains("onnx/missing.onnx"),
+            "explicit_msg={explicit_msg}"
+        );
+        assert!(
+            explicit_msg.contains("onnx/encoder_fp16.onnx"),
+            "explicit_msg={explicit_msg}"
+        );
     }
 }

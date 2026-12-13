@@ -552,7 +552,7 @@ impl AgentCore {
 
         // Extract entities and concepts from the message content
         let mut entities = self.extract_entities_from_text(content);
-        let mut concepts = self.extract_concepts_from_text(content);
+        let mut concepts = graph_extract::extract_concepts(&entities);
 
         // Also extract entities and concepts from reasoning if available
         // This provides richer context for the knowledge graph
@@ -562,7 +562,7 @@ impl AgentCore {
                 message_id
             );
             let reasoning_entities = self.extract_entities_from_text(reasoning_text);
-            let reasoning_concepts = self.extract_concepts_from_text(reasoning_text);
+            let reasoning_concepts = graph_extract::extract_concepts(&reasoning_entities);
 
             // Merge reasoning entities with content entities (boosting confidence for duplicates)
             for mut reasoning_entity in reasoning_entities {
@@ -596,12 +596,14 @@ impl AgentCore {
             }
         }
 
-        // Create nodes for entities
+        // Create or upsert canonical hub nodes for entities across sessions
         for entity in entities {
-            let entity_node_id = self.persistence.insert_graph_node(
+            let key = graph_extract::canonical_entity_key(&entity.entity_type, &entity.name);
+            let entity_node_id = self.persistence.upsert_canonical_graph_node(
                 &self.session_id,
                 NodeType::Entity,
                 &entity.entity_type,
+                &key,
                 &json!({
                     "name": entity.name,
                     "type": entity.entity_type,
@@ -610,7 +612,7 @@ impl AgentCore {
                 None,
             )?;
 
-            // Create edge from message to entity
+            // Create edge from message to canonical entity hub
             self.persistence.insert_graph_edge(
                 &self.session_id,
                 message_node_id,
@@ -622,12 +624,14 @@ impl AgentCore {
             )?;
         }
 
-        // Create nodes for concepts
+        // Create or upsert canonical hub nodes for concepts across sessions
         for concept in concepts {
-            let concept_node_id = self.persistence.insert_graph_node(
+            let key = format!("concept:{}", concept.name.to_lowercase());
+            let concept_node_id = self.persistence.upsert_canonical_graph_node(
                 &self.session_id,
                 NodeType::Concept,
                 "Concept",
+                &key,
                 &json!({
                     "name": concept.name,
                     "extracted_from": message_id,
@@ -635,7 +639,7 @@ impl AgentCore {
                 None,
             )?;
 
-            // Create edge from message to concept
+            // Create edge from message to canonical concept hub
             self.persistence.insert_graph_edge(
                 &self.session_id,
                 message_node_id,
@@ -680,90 +684,8 @@ impl AgentCore {
         Ok(())
     }
 
-    // Entity extraction - can use fast model if configured
+    // Deterministic code & workspace entity extraction (zero LLM calls).
     fn extract_entities_from_text(&self, text: &str) -> Vec<ExtractedEntity> {
-        // If fast reasoning is enabled and task is delegated to fast model, use it
-        if self.profile.fast_reasoning
-            && self.fast_provider.is_some()
-            && self
-                .profile
-                .fast_model_tasks
-                .contains(&"entity_extraction".to_string())
-        {
-            // Use fast model for entity extraction (would be async in production)
-            debug!("Using fast model for entity extraction");
-            // For now, fall back to simple extraction
-            // In production, this would call the fast model async
-        }
-
-        let mut entities = Vec::new();
-
-        // Simple pattern matching for demonstration
-        // In production, use a proper NER model or fast LLM
-
-        // Extract URLs
-        let url_regex = regex::Regex::new(r"https?://[^\s]+").unwrap();
-        for mat in url_regex.find_iter(text) {
-            entities.push(ExtractedEntity {
-                name: mat.as_str().to_string(),
-                entity_type: "URL".to_string(),
-                confidence: 0.9,
-            });
-        }
-
-        // Extract email addresses
-        let email_regex =
-            regex::Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b").unwrap();
-        for mat in email_regex.find_iter(text) {
-            entities.push(ExtractedEntity {
-                name: mat.as_str().to_string(),
-                entity_type: "Email".to_string(),
-                confidence: 0.9,
-            });
-        }
-
-        // Extract quoted text as potential entities
-        let quote_regex = regex::Regex::new(r#""([^"]+)""#).unwrap();
-        for cap in quote_regex.captures_iter(text) {
-            if let Some(quoted) = cap.get(1) {
-                entities.push(ExtractedEntity {
-                    name: quoted.as_str().to_string(),
-                    entity_type: "Quote".to_string(),
-                    confidence: 0.7,
-                });
-            }
-        }
-
-        entities
-    }
-
-    // Concept extraction (simplified - in production use topic modeling)
-    fn extract_concepts_from_text(&self, text: &str) -> Vec<ExtractedConcept> {
-        let mut concepts = Vec::new();
-
-        // Keywords that indicate concepts (simplified)
-        let concept_keywords = vec![
-            ("graph", "Knowledge Graph"),
-            ("memory", "Memory System"),
-            ("embedding", "Embeddings"),
-            ("tool", "Tool Usage"),
-            ("agent", "Agent System"),
-            ("database", "Database"),
-            ("query", "Query Processing"),
-            ("node", "Graph Node"),
-            ("edge", "Graph Edge"),
-        ];
-
-        let text_lower = text.to_lowercase();
-        for (keyword, concept_name) in concept_keywords {
-            if text_lower.contains(keyword) {
-                concepts.push(ExtractedConcept {
-                    name: concept_name.to_string(),
-                    relevance: 0.6,
-                });
-            }
-        }
-
-        concepts
+        graph_extract::extract_entities(text, self.working_dir.as_deref())
     }
 }

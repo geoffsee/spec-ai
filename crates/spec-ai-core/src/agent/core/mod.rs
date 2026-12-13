@@ -38,6 +38,7 @@ mod compact;
 pub mod cortex;
 mod execution;
 mod goals;
+mod graph_extract;
 mod memory;
 mod prompt;
 mod pruning;

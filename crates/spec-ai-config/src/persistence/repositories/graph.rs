@@ -93,4 +93,31 @@ pub trait GraphRepository: Send + Sync {
         direction: TraversalDirection,
         depth: usize,
     ) -> Result<Vec<GraphNode>>;
+
+    /// Upsert a canonical node across all sessions in the project database.
+    async fn upsert_canonical_graph_node(
+        &self,
+        session_id: &str,
+        node_type: NodeType,
+        label: &str,
+        canonical_key: &str,
+        properties: &JsonValue,
+        embedding_id: Option<i64>,
+    ) -> Result<i64>;
+
+    /// List graph nodes across all sessions in the project database.
+    async fn list_project_graph_nodes(
+        &self,
+        node_type: Option<NodeType>,
+        limit: Option<i64>,
+    ) -> Result<Vec<GraphNode>>;
+
+    /// Project-scoped BFS neighbor traversal returning `(node, hop_depth, edge_weight)`.
+    async fn traverse_project_neighbors(
+        &self,
+        node_id: i64,
+        direction: TraversalDirection,
+        depth: usize,
+        max_nodes: usize,
+    ) -> Result<Vec<(GraphNode, usize, f32)>>;
 }

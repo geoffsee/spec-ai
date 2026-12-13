@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.4.0](https://github.com/geoffsee/spec-ai/compare/v1.3.0...v1.4.0) (2026-12-12)
+
+
+### Features
+
+* **embeddings:** pluggable [embeddings] abstraction with Model2Vec and ORT backends ([#41](https://github.com/geoffsee/spec-ai/issues/41)) ([fee288d](https://github.com/geoffsee/spec-ai/commit/fee288defcfb595d31a0e659cb5ddc5b8eaa268d))
+
+
+### Bug Fixes
+
+* **graph:** resolve DuckDB foreign-key constraint error when updating goal status ([#40](https://github.com/geoffsee/spec-ai/issues/40)) ([d5b08bf](https://github.com/geoffsee/spec-ai/commit/d5b08bfc0de045ba9630db92aaf5b5720a4d5e2a))
+* **neocortex:** calibrate novelty with projected familiarity trace ([#39](https://github.com/geoffsee/spec-ai/issues/39)) ([2a902da](https://github.com/geoffsee/spec-ai/commit/2a902dafb301255d958eb82e824326e7efa13c61))
+
+
+### Performance Improvements
+
+* **neocortex:** zstd-compress cortex observer snapshots with atomic writes ([#38](https://github.com/geoffsee/spec-ai/issues/38)) ([52b9ebd](https://github.com/geoffsee/spec-ai/commit/52b9ebd99c7b8d14558b36ca214e4b381b691de8))
+
 ## [1.3.0](https://github.com/geoffsee/spec-ai/compare/v1.2.0...v1.3.0) (2026-12-12)
 
 

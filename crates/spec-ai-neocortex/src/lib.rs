@@ -27,6 +27,7 @@ pub mod observer;
 pub mod output;
 pub mod persistence;
 pub mod plasticity;
+pub mod route_head;
 pub mod structural;
 pub mod synapse;
 pub mod telemetry;
@@ -54,5 +55,9 @@ pub use encoding::{SparseProjection, feature_hash_text};
 pub use experiments::{ExperimentConfig, ExperimentResult, ExperimentRunner, ExperimentSuite};
 pub use observer::{CortexObserver, CortexSignals, ObserverConfig};
 pub use output::CortexStepOutput;
+pub use route_head::{
+    ROUTE_CLASSES, ROUTE_DIM, ROUTE_EMBED_DIM, ROUTE_META_DIM, RouteHeadConfig, RouteHeadKind,
+    RouteHeadSnapshot, TinymindRouteHead,
+};
 /// Unified cortical architecture (four configurations)
 pub use unified::{UnifiedCortex, UnifiedTelemetrySample};

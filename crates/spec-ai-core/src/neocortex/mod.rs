@@ -14,6 +14,9 @@ pub use spec_ai_neocortex::experiments::{
     ExperimentConfig, ExperimentResult, ExperimentRunner, ExperimentSuite,
 };
 pub use spec_ai_neocortex::observer::{CortexObserver, CortexSignals, ObserverConfig};
+pub use spec_ai_neocortex::route_head::{
+    RouteHeadConfig, RouteHeadKind, RouteHeadSnapshot, TinymindRouteHead,
+};
 pub use spec_ai_neocortex::unified::{UnifiedCortex, UnifiedTelemetrySample};
 pub use spec_ai_neocortex::{
     BiophysicalConfig, CorticalConfiguration, CouplingConfig, DecoderConfig, DiscreteMemoryConfig,
@@ -22,8 +25,8 @@ pub use spec_ai_neocortex::{
 };
 pub use spec_ai_neocortex::{
     adjacency, astrocyte, column, core, coupling, decoder, discrete_memory, experiments,
-    gap_junction, kernel, neuron, persistence, plasticity, structural, synapse, telemetry, unified,
-    views,
+    gap_junction, kernel, neuron, persistence, plasticity, route_head, structural, synapse,
+    telemetry, unified, views,
 };
 
 pub use agent_adapter::NeocortexAgent;

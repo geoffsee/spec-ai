@@ -32,8 +32,9 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
 
 use crate::convert::{
-    ConvertedPrompt, derive_session_title, extract_prompt_input, extract_tool_locations,
-    format_timestamp_ms, format_tool_title, infer_tool_kind, map_stop_reason,
+    ConvertedPrompt, derive_session_title, extract_prompt_input, extract_shell_exit_code,
+    extract_tool_locations, format_timestamp_ms, format_tool_title, infer_tool_kind,
+    map_stop_reason,
 };
 
 const LIST_SESSIONS_PAGE_SIZE: usize = 100;
@@ -1613,11 +1614,16 @@ impl<'a> RunEventTracker<'a> {
                         v1::TextContent::new(display_text),
                     ))]
                 };
-                let raw_output = serde_json::json!({
+                let mut raw_output = serde_json::json!({
                     "success": success,
                     "output": output,
                     "error": error,
                 });
+                if let Some(exit_code) =
+                    extract_shell_exit_code(&tool_name, output.as_deref(), error.as_deref())
+                {
+                    raw_output["exit_code"] = serde_json::json!(exit_code);
+                }
                 let fields = v1::ToolCallUpdateFields::new()
                     .status(status)
                     .content(content)

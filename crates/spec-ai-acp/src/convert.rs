@@ -189,6 +189,25 @@ pub fn extract_tool_locations(
     vec![loc]
 }
 
+/// Extract the process `exit_code` from a `bash`/`shell` tool result payload, if present.
+///
+/// Preserves non-zero exit codes in ACP `rawOutput` metadata even when the tool
+/// itself executed cleanly (`status: "completed"`).
+pub fn extract_shell_exit_code(
+    tool_name: &str,
+    output: Option<&str>,
+    error: Option<&str>,
+) -> Option<i32> {
+    if !matches!(tool_name, "bash" | "shell") {
+        return None;
+    }
+    output
+        .or(error)
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text.trim()).ok())
+        .and_then(|val| val.get("exit_code")?.as_i64())
+        .and_then(|code| i32::try_from(code).ok())
+}
+
 /// Map a Spec-AI model/safety finish reason to an ACP `StopReason`.
 pub fn map_stop_reason(finish_reason: Option<&str>) -> v1::StopReason {
     let Some(reason) = finish_reason else {
@@ -317,5 +336,26 @@ mod tests {
             v1::StopReason::MaxTurnRequests
         );
         assert_eq!(map_stop_reason(Some("refusal")), v1::StopReason::Refusal);
+    }
+
+    #[test]
+    fn extracts_shell_exit_code_only_for_shell_tools_with_json_payload() {
+        let nonzero = r#"{"command":"cargo test","stdout":"","stderr":"failed","exit_code":1,"duration_ms":42}"#;
+        assert_eq!(
+            extract_shell_exit_code("bash", Some(nonzero), None),
+            Some(1)
+        );
+        assert_eq!(
+            extract_shell_exit_code("shell", Some(nonzero), None),
+            Some(1)
+        );
+        assert_eq!(
+            extract_shell_exit_code("bash", None, Some("Command timed out after 1000 ms")),
+            None
+        );
+        assert_eq!(
+            extract_shell_exit_code("file_read", Some(nonzero), None),
+            None
+        );
     }
 }

@@ -230,15 +230,13 @@ impl Tool for ShellTool {
 
         let output = execute_shell_command(&args, context.output_sink).await?;
 
-        if output.exit_code == 0 {
-            Ok(ToolResult::success(
-                serde_json::to_string(&output).context("Failed to serialize shell output")?,
-            ))
-        } else {
-            Ok(ToolResult::failure(
-                serde_json::to_string(&output).context("Failed to serialize shell output")?,
-            ))
-        }
+        // A non-zero exit code is a valid command outcome (e.g. failing tests or
+        // lint checks during TDD), not a tool-harness execution failure. Tool
+        // errors (invalid args, empty command, missing shell, spawn errors,
+        // timeouts) return `Err(...)` above.
+        Ok(ToolResult::success(
+            serde_json::to_string(&output).context("Failed to serialize shell output")?,
+        ))
     }
 }
 
@@ -350,6 +348,9 @@ mod tests {
         let tool = ShellTool::new();
         let args = serde_json::json!({ "command": "exit 42" });
         let result = tool.execute(args).await.unwrap();
-        assert!(!result.success);
+        assert!(result.success);
+        assert!(result.error.is_none());
+        let payload: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(payload["exit_code"], 42);
     }
 }

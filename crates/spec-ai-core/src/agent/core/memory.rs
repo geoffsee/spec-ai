@@ -221,11 +221,13 @@ impl AgentCore {
             }
         }
 
-        // If graph memory enabled, expand semantic matches with graph connections
+        // If graph memory enabled, expand semantic matches with project-scoped
+        // canonical hubs packed into a single compact `[Repo Graph]` message.
         if self.profile.enable_graph && self.profile.graph_memory {
             let mut graph_expanded = Vec::new();
 
             self.expand_semantic_graph_messages(
+                query,
                 &semantic_context,
                 graph_depth,
                 &mut graph_expanded,
@@ -282,60 +284,166 @@ impl AgentCore {
 
     fn expand_semantic_graph_messages(
         &self,
+        query: &str,
         semantic_context: &[Message],
         graph_depth: usize,
         graph_expanded: &mut Vec<Message>,
     ) -> Result<()> {
-        for msg in semantic_context {
-            // Find message node in graph
-            let nodes = self.persistence.list_graph_nodes(
-                &self.session_id,
-                Some(NodeType::Message),
-                Some(100),
-            )?;
+        let query_entities = self.extract_entities_from_text(query);
+        let query_keys: HashSet<String> = query_entities
+            .iter()
+            .map(|e| graph_extract::canonical_entity_key(&e.entity_type, &e.name))
+            .collect();
 
-            for node in nodes {
-                if node.properties["message_id"].as_i64() != Some(msg.id) {
-                    continue;
-                }
-                // Traverse to find related information
-                let neighbors = self.persistence.traverse_neighbors(
-                    &self.session_id,
-                    node.id,
-                    TraversalDirection::Both,
-                    graph_depth,
-                )?;
+        // Collect unique candidate nodes: (canonical_key, node, hop_depth, edge_weight, query_match)
+        let mut candidates: HashMap<String, (crate::persistence::GraphNode, usize, f32, bool)> =
+            HashMap::new();
+        self.collect_project_entity_candidates(&query_keys, &mut candidates);
+        self.collect_semantic_neighbor_candidates(
+            semantic_context,
+            graph_depth,
+            &query_keys,
+            &mut candidates,
+        );
 
-                // Include related facts, concepts, and entities
-                for neighbor in neighbors.into_iter().filter(|neighbor| {
-                    matches!(
-                        neighbor.node_type,
-                        NodeType::Fact | NodeType::Concept | NodeType::Entity
-                    )
-                }) {
-                    // Create a synthetic message for graph context
-                    let graph_content = format!(
-                        "[Graph Context - {} {}]: {}",
-                        neighbor.node_type.as_str(),
-                        neighbor.label,
-                        neighbor.properties
-                    );
+        let cortex_novelty = self
+            .cortex
+            .as_ref()
+            .filter(|c| c.last_signals.healthy && c.last_signals.novelty.is_finite())
+            .map(|c| c.last_signals.novelty.clamp(0.0, 1.0))
+            .unwrap_or(0.5);
 
-                    // Add as system message for context
-                    let graph_msg = Message {
-                        id: -1, // Synthetic ID
-                        session_id: self.session_id.clone(),
-                        role: MessageRole::System,
-                        content: graph_content,
-                        created_at: Utc::now(),
-                    };
+        let mut scored: Vec<(f32, bool, crate::persistence::GraphNode)> = candidates
+            .into_values()
+            .map(|(node, hop, weight, matched)| {
+                let is_cross_session = node.session_id != self.session_id;
+                let score = heuristic_hub_score(
+                    &node,
+                    hop,
+                    weight,
+                    matched,
+                    is_cross_session,
+                    cortex_novelty,
+                );
+                (score, matched, node)
+            })
+            .collect();
 
-                    graph_expanded.push(graph_msg);
-                }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        // Pack the top 6 recalled hubs into a single compact `[Repo Graph]` system
+        // message with actionable `File -> Symbol` summaries instead of emitting
+        // raw per-neighbor JSON system messages.
+        let mut lines = Vec::new();
+        for (score, matched, neighbor) in scored {
+            if lines.len() >= 6 {
+                break;
             }
+            if neighbor.label != "File" && !matched && score < 0.55 {
+                continue;
+            }
+            lines.push(format_compact_hub_line(&neighbor, &self.session_id));
+        }
+
+        if !lines.is_empty() {
+            let graph_content = format!(
+                "[Repo Graph — top recalled workspace hubs]\n{}",
+                lines.join("\n")
+            );
+            graph_expanded.push(Message {
+                id: -1,
+                session_id: self.session_id.clone(),
+                role: MessageRole::System,
+                content: graph_content,
+                created_at: Utc::now(),
+            });
         }
 
         Ok(())
+    }
+
+    fn collect_project_entity_candidates(
+        &self,
+        query_keys: &HashSet<String>,
+        candidates: &mut HashMap<String, (crate::persistence::GraphNode, usize, f32, bool)>,
+    ) {
+        let Ok(project_entities) = self
+            .persistence
+            .list_project_graph_nodes(Some(NodeType::Entity), Some(80))
+        else {
+            return;
+        };
+        for node in project_entities {
+            let Some(key) = node
+                .properties
+                .get("canonical_key")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let matched = query_keys.contains(&key);
+            if !matched && !matches!(node.label.as_str(), "File" | "Symbol") {
+                continue;
+            }
+            let (hop, weight) = if matched { (1, 1.0) } else { (2, 0.7) };
+            candidates
+                .entry(key)
+                .or_insert((node, hop, weight, matched));
+        }
+    }
+
+    fn collect_semantic_neighbor_candidates(
+        &self,
+        semantic_context: &[Message],
+        graph_depth: usize,
+        query_keys: &HashSet<String>,
+        candidates: &mut HashMap<String, (crate::persistence::GraphNode, usize, f32, bool)>,
+    ) {
+        if semantic_context.is_empty() {
+            return;
+        }
+        let Ok(msg_nodes) = self
+            .persistence
+            .list_project_graph_nodes(Some(NodeType::Message), Some(100))
+        else {
+            return;
+        };
+        let msg_ids: HashSet<i64> = semantic_context.iter().map(|m| m.id).collect();
+        for node in msg_nodes {
+            let Some(mid) = node.properties["message_id"].as_i64() else {
+                continue;
+            };
+            if !msg_ids.contains(&mid) {
+                continue;
+            }
+            let Ok(neighbors) = self.persistence.traverse_project_neighbors(
+                node.id,
+                TraversalDirection::Both,
+                graph_depth.min(2),
+                24,
+            ) else {
+                continue;
+            };
+            for (neighbor, hop, weight) in neighbors {
+                if !matches!(
+                    neighbor.node_type,
+                    NodeType::Fact | NodeType::Concept | NodeType::Entity
+                ) {
+                    continue;
+                }
+                let key = neighbor
+                    .properties
+                    .get("canonical_key")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("node:{}", neighbor.id));
+                let matched = query_keys.contains(&key);
+                candidates
+                    .entry(key)
+                    .or_insert((neighbor, hop, weight, matched));
+            }
+        }
     }
 
     fn expand_recent_graph_messages(
@@ -687,5 +795,150 @@ impl AgentCore {
     // Deterministic code & workspace entity extraction (zero LLM calls).
     fn extract_entities_from_text(&self, text: &str) -> Vec<ExtractedEntity> {
         graph_extract::extract_entities(text, self.working_dir.as_deref())
+    }
+}
+
+/// Deterministic fixed-prior hub scorer used for compact `[Repo Graph]` recall
+/// before any learned salience head is enabled.
+fn heuristic_hub_score(
+    node: &crate::persistence::GraphNode,
+    hop: usize,
+    weight: f32,
+    matched: bool,
+    is_cross_session: bool,
+    cortex_novelty: f32,
+) -> f32 {
+    let touch_count = node
+        .properties
+        .get("touch_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1) as f32;
+    let semantic = if matched { 1.0 } else { 0.35 };
+    let inv_hop = 1.0 / (hop as f32).max(1.0);
+    let touch_norm = (touch_count.ln_1p() / 4.0).clamp(0.0, 1.0);
+    let is_file = if node.label == "File" { 1.0 } else { 0.0 };
+    let is_symbol = if node.label == "Symbol" { 1.0 } else { 0.0 };
+    let is_fact = if node.node_type == NodeType::Fact {
+        1.0
+    } else {
+        0.0
+    };
+    let is_goal = if node.node_type == NodeType::Goal {
+        1.0
+    } else {
+        0.0
+    };
+    let cross = if is_cross_session { 1.0 } else { 0.0 };
+
+    let logit = 0.80 * semantic
+        + 0.50 * inv_hop
+        + 0.40 * weight.clamp(0.0, 1.0)
+        + 0.30 * 0.8
+        + 0.35 * touch_norm
+        + 0.45 * is_file
+        + 0.35 * is_symbol
+        + 0.30 * is_fact
+        + 0.25 * is_goal
+        + 0.20 * cross
+        + 0.10 * cortex_novelty.clamp(0.0, 1.0)
+        - 0.60;
+    1.0 / (1.0 + (-logit).exp())
+}
+
+fn format_compact_hub_line(neighbor: &crate::persistence::GraphNode, session_id: &str) -> String {
+    let name = neighbor
+        .properties
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&neighbor.label);
+    let touches = neighbor
+        .properties
+        .get("touch_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1);
+    let scope = if neighbor.session_id != session_id {
+        "prior session"
+    } else {
+        "current session"
+    };
+    let line_info = neighbor
+        .properties
+        .get("line_count")
+        .and_then(|v| v.as_u64())
+        .map(|n| format!("{n} lines, "))
+        .unwrap_or_default();
+    let symbols: Vec<&str> = neighbor
+        .properties
+        .get("symbols")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    if symbols.is_empty() {
+        format!(
+            "- {} `{}` ({}touched {}x, {})",
+            neighbor.label, name, line_info, touches, scope
+        )
+    } else {
+        format!(
+            "- {} `{}` ({}touched {}x, {}): {}",
+            neighbor.label,
+            name,
+            line_info,
+            touches,
+            scope,
+            symbols.join(", ")
+        )
+    }
+}
+
+#[cfg(test)]
+mod compact_recall_tests {
+    use super::*;
+
+    fn sample_node(
+        label: &str,
+        name: &str,
+        session_id: &str,
+        props: serde_json::Value,
+    ) -> crate::persistence::GraphNode {
+        crate::persistence::GraphNode {
+            id: 1,
+            session_id: session_id.to_string(),
+            node_type: NodeType::Entity,
+            label: label.to_string(),
+            properties: props,
+            embedding_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn compact_hub_line_includes_file_symbols_and_cross_session_scope() {
+        let node = sample_node(
+            "File",
+            "src/policy.rs",
+            "sess-1",
+            json!({
+                "name": "src/policy.rs",
+                "touch_count": 5,
+                "line_count": 120,
+                "symbols": ["struct PolicyEngine", "fn from_dsl"]
+            }),
+        );
+        let line = format_compact_hub_line(&node, "sess-2");
+        assert_eq!(
+            line,
+            "- File `src/policy.rs` (120 lines, touched 5x, prior session): struct PolicyEngine, fn from_dsl"
+        );
+    }
+
+    #[test]
+    fn heuristic_hub_score_ranks_matched_file_above_unmatched_concept() {
+        let file_node = sample_node("File", "src/lib.rs", "sess-1", json!({"touch_count": 4}));
+        let other_node = sample_node("Command", "cargo test", "sess-2", json!({"touch_count": 1}));
+        let s_file = heuristic_hub_score(&file_node, 1, 1.0, true, true, 0.5);
+        let s_other = heuristic_hub_score(&other_node, 2, 0.5, false, false, 0.5);
+        assert!(s_file > s_other, "expected {s_file} > {s_other}");
     }
 }

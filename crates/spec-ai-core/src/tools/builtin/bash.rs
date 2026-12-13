@@ -228,15 +228,13 @@ impl Tool for BashTool {
 
         let output = run_bash_command(&args, shell_path, context.output_sink).await?;
 
-        if output.exit_code == 0 {
-            Ok(ToolResult::success(
-                serde_json::to_string(&output).context("Failed to serialize bash output")?,
-            ))
-        } else {
-            Ok(ToolResult::failure(
-                serde_json::to_string(&output).context("Failed to serialize bash output")?,
-            ))
-        }
+        // A non-zero exit code is a valid command outcome (e.g. failing tests or
+        // lint checks during TDD), not a tool-harness execution failure. Tool
+        // errors (invalid args, denylist blocks, missing shell, spawn errors,
+        // timeouts) return `Err(...)` above.
+        Ok(ToolResult::success(
+            serde_json::to_string(&output).context("Failed to serialize bash output")?,
+        ))
     }
 }
 
@@ -255,11 +253,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_bash_failure() {
+    async fn test_bash_nonzero_exit_is_successful_tool_execution() {
         let tool = BashTool::new();
         let args = serde_json::json!({ "command": "exit 5" });
         let result = tool.execute(args).await.unwrap();
-        assert!(!result.success);
+        assert!(result.success);
+        assert!(result.error.is_none());
+        let payload: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(payload["exit_code"], 5);
     }
 
     // Runs this test binary again with stdin held open as a pipe: an inherited
@@ -316,10 +317,11 @@ mod tests {
             value.as_object_mut().unwrap().remove("duration_ms");
             value
         };
-        assert!(!streamed.success);
+        assert!(streamed.success);
         assert_eq!(streamed.success, plain.success);
-        let streamed_payload = strip(streamed.error.as_deref().unwrap());
-        assert_eq!(streamed_payload, strip(plain.error.as_deref().unwrap()));
+        assert!(streamed.error.is_none());
+        let streamed_payload = strip(&streamed.output);
+        assert_eq!(streamed_payload, strip(&plain.output));
         assert_eq!(streamed_payload["exit_code"], 3);
     }
 

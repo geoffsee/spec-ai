@@ -1881,3 +1881,188 @@ async fn acp_resume_session_compacts_large_persisted_history() {
         history_section.len()
     );
 }
+
+#[tokio::test]
+async fn acp_bash_nonzero_exit_completes_with_exit_code_while_tool_error_fails() {
+    struct BashOutcomeProvider {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ModelProvider for BashOutcomeProvider {
+        async fn generate(
+            &self,
+            _prompt: &str,
+            _config: &GenerationConfig,
+        ) -> anyhow::Result<ModelResponse> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(ModelResponse {
+                    content: String::new(),
+                    model: "mock-bash-outcome".into(),
+                    usage: None,
+                    finish_reason: Some("tool_calls".into()),
+                    tool_calls: Some(vec![
+                        spec_ai_core::agent::model::ToolCall {
+                            id: "call_nonzero".into(),
+                            function_name: "bash".into(),
+                            arguments: serde_json::json!({
+                                "command": "echo failing test >&2; exit 1"
+                            }),
+                        },
+                        spec_ai_core::agent::model::ToolCall {
+                            id: "call_denylisted".into(),
+                            function_name: "bash".into(),
+                            arguments: serde_json::json!({
+                                "command": "sudo echo blocked"
+                            }),
+                        },
+                    ]),
+                    reasoning: None,
+                })
+            } else {
+                Ok(ModelResponse {
+                    content: "Observed both tool outcomes.".into(),
+                    model: "mock-bash-outcome".into(),
+                    usage: None,
+                    finish_reason: Some("stop".into()),
+                    tool_calls: None,
+                    reasoning: None,
+                })
+            }
+        }
+
+        async fn stream(
+            &self,
+            _prompt: &str,
+            _config: &GenerationConfig,
+        ) -> anyhow::Result<Pin<Box<dyn Stream<Item = anyhow::Result<ModelStreamItem>> + Send>>>
+        {
+            anyhow::bail!("BashOutcomeProvider does not stream")
+        }
+
+        fn metadata(&self) -> ProviderMetadata {
+            ProviderMetadata {
+                name: "mock-bash-outcome".into(),
+                supported_models: vec!["mock-bash-outcome".into()],
+                supports_streaming: false,
+            }
+        }
+
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+    }
+
+    let storage_dir = TempDir::new().unwrap();
+    let project_dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(project_dir.path().join(".git")).unwrap();
+    let cwd = project_dir.path().canonicalize().unwrap();
+
+    let options = AcpServerOptions {
+        config: test_app_config(storage_dir.path()),
+        approval_override: Some(ApprovalMode::AllowAll),
+        provider_override: Some(Arc::new(BashOutcomeProvider {
+            calls: AtomicUsize::new(0),
+        })),
+        ..Default::default()
+    };
+
+    let (transport, server_task) = spawn_duplex_server(options);
+    let notifications = Arc::new(Mutex::new(Vec::<v1::SessionUpdate>::new()));
+    let notif_sink = notifications.clone();
+
+    tokio::time::timeout(TEST_TIMEOUT, async move {
+        Client
+            .v1()
+            .on_receive_notification(
+                async move |n: v1::SessionNotification, _cx| {
+                    notif_sink.lock().unwrap().push(n.update);
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(transport, |cx: ConnectionTo<Agent>| async move {
+                cx.send_request(v1::InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let session = cx
+                    .send_request(v1::NewSessionRequest::new(cwd))
+                    .block_task()
+                    .await?;
+                let resp = cx
+                    .send_request(v1::PromptRequest::new(
+                        session.session_id,
+                        vec![v1::ContentBlock::Text(v1::TextContent::new(
+                            "Run bash commands",
+                        ))],
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(resp.stop_reason, v1::StopReason::EndTurn);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("ACP bash outcome test timed out");
+    server_task.abort();
+
+    let updates = notifications.lock().unwrap();
+    let terminal_updates: Vec<_> = updates
+        .iter()
+        .filter_map(|u| match u {
+            v1::SessionUpdate::ToolCallUpdate(tu)
+                if matches!(
+                    tu.fields.status,
+                    Some(v1::ToolCallStatus::Completed | v1::ToolCallStatus::Failed)
+                ) =>
+            {
+                Some(tu)
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        terminal_updates.len(),
+        2,
+        "expected 2 terminal tool updates, got {terminal_updates:?}"
+    );
+
+    // 1. Non-zero exit code reports Completed with exit_code preserved in rawOutput.
+    let nonzero_update = terminal_updates[0];
+    assert_eq!(
+        nonzero_update.fields.status,
+        Some(v1::ToolCallStatus::Completed)
+    );
+    let nonzero_raw = nonzero_update
+        .fields
+        .raw_output
+        .as_ref()
+        .expect("raw_output on non-zero bash exit");
+    assert_eq!(nonzero_raw["success"], true);
+    assert_eq!(nonzero_raw["exit_code"], 1);
+    assert!(nonzero_raw["error"].is_null());
+
+    // 2. Denylisted command is a real tool error: Failed, no exit_code, error populated.
+    let denied_update = terminal_updates[1];
+    assert_eq!(
+        denied_update.fields.status,
+        Some(v1::ToolCallStatus::Failed)
+    );
+    let denied_raw = denied_update
+        .fields
+        .raw_output
+        .as_ref()
+        .expect("raw_output on denylisted bash command");
+    assert_eq!(denied_raw["success"], false);
+    assert!(denied_raw.get("exit_code").is_none());
+    assert!(
+        denied_raw["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("forbidden"),
+        "expected denylist error message, got {denied_raw:?}"
+    );
+}

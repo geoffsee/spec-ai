@@ -2552,3 +2552,141 @@ async fn load_history_auto_compacts_large_resumed_session_and_bounds_next_prompt
         sent_prompt.len()
     );
 }
+
+#[tokio::test]
+async fn bash_nonzero_exit_does_not_penalize_cortex_tool_errors_while_real_failures_do() {
+    use crate::agent::core::cortex::CortexSidecar;
+    use crate::config::agent::{CortexConfig, CortexMode};
+
+    struct ScriptedToolProvider {
+        calls: Vec<ToolCall>,
+        invoked: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl ModelProvider for ScriptedToolProvider {
+        async fn generate(&self, _prompt: &str, _: &GenerationConfig) -> Result<ModelResponse> {
+            let first = !self.invoked.swap(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(ModelResponse {
+                content: if first { "Running tool." } else { "Done." }.into(),
+                model: "scripted-test".into(),
+                usage: None,
+                finish_reason: Some(if first { "tool_calls" } else { "stop" }.into()),
+                tool_calls: first.then(|| self.calls.clone()),
+                reasoning: None,
+            })
+        }
+
+        async fn stream(
+            &self,
+            _: &str,
+            _: &GenerationConfig,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<ModelStreamItem>> + Send>>> {
+            Ok(Box::pin(stream::empty()))
+        }
+
+        fn metadata(&self) -> ProviderMetadata {
+            MultiStepProvider.metadata()
+        }
+
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+    }
+
+    // 1. Non-zero bash exit code (e.g., failing test during TDD) must NOT count as a tool_error.
+    let (mut agent, _dir) = create_test_agent("cortex-bash-nonzero");
+    agent.cortex = Some(
+        CortexSidecar::new(
+            CortexMode::Observe,
+            CortexConfig::default(),
+            "cortex-bash-nonzero",
+        )
+        .unwrap(),
+    );
+    agent
+        .tool_registry
+        .register(Arc::new(crate::tools::builtin::BashTool::new()));
+    agent.set_approval_override(Some(ApprovalMode::Allow));
+    agent.provider = Arc::new(ScriptedToolProvider {
+        calls: vec![ToolCall {
+            id: "bash-red-test".into(),
+            function_name: "bash".into(),
+            arguments: json!({"command": "echo test failed >&2; exit 1"}),
+        }],
+        invoked: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    let out = agent.run_step("Run the failing test").await.unwrap();
+    assert_eq!(out.tool_invocations.len(), 1);
+    assert!(out.tool_invocations[0].success);
+    assert!(out.tool_invocations[0].error.is_none());
+    let payload: Value =
+        serde_json::from_str(out.tool_invocations[0].output.as_deref().unwrap()).unwrap();
+    assert_eq!(payload["exit_code"], 1);
+
+    let record = agent.cortex_record().expect("cortex turn record");
+    assert_eq!(record.outcome.tool_errors, 0);
+    assert_eq!(record.outcome.tool_successes, 1);
+    assert!(
+        record.reward >= 0.0,
+        "non-zero exit should not incur negative reward, got {}",
+        record.reward
+    );
+
+    // 2. Real tool failures (denylist, timeout, invalid args, missing file_read) MUST count.
+    let (mut agent, _dir) = create_test_agent("cortex-real-tool-errors");
+    agent.cortex = Some(
+        CortexSidecar::new(
+            CortexMode::Observe,
+            CortexConfig::default(),
+            "cortex-real-tool-errors",
+        )
+        .unwrap(),
+    );
+    agent
+        .tool_registry
+        .register(Arc::new(crate::tools::builtin::BashTool::new()));
+    agent
+        .tool_registry
+        .register(Arc::new(crate::tools::builtin::FileReadTool::new()));
+    agent.set_approval_override(Some(ApprovalMode::Allow));
+    agent.provider = Arc::new(ScriptedToolProvider {
+        calls: vec![
+            ToolCall {
+                id: "bash-denylist".into(),
+                function_name: "bash".into(),
+                arguments: json!({"command": "sudo echo forbidden"}),
+            },
+            ToolCall {
+                id: "bash-timeout".into(),
+                function_name: "bash".into(),
+                arguments: json!({"command": "sleep 5", "timeout_ms": 200}),
+            },
+            ToolCall {
+                id: "bash-invalid-args".into(),
+                function_name: "bash".into(),
+                arguments: json!({}),
+            },
+            ToolCall {
+                id: "file-read-missing".into(),
+                function_name: "file_read".into(),
+                arguments: json!({"path": "does-not-exist.txt"}),
+            },
+        ],
+        invoked: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    let out = agent.run_step("Trigger real tool failures").await.unwrap();
+    assert_eq!(out.tool_invocations.len(), 4);
+    assert!(out.tool_invocations.iter().all(|inv| !inv.success));
+
+    let record = agent.cortex_record().expect("cortex turn record");
+    assert_eq!(record.outcome.tool_errors, 4);
+    assert_eq!(record.outcome.tool_successes, 0);
+    assert!(
+        record.reward < 0.0,
+        "real tool errors should penalize cortex reward, got {}",
+        record.reward
+    );
+}

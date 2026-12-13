@@ -92,6 +92,12 @@ pub trait AgentEngine: Send + Sync {
         None
     }
 
+    /// Accumulated token usage from the most recent turn, including partial
+    /// usage recorded before a mid-flight error or cancellation.
+    fn last_turn_usage(&self) -> Option<TokenUsage> {
+        None
+    }
+
     /// Flush a sidecar snapshot when the caller can explicitly await shutdown.
     async fn save_cortex_snapshot(&mut self) {}
 
@@ -351,6 +357,10 @@ impl AgentEngine for AgentCoreEngine {
     }
     fn cortex_record(&self) -> Option<&crate::agent::core::cortex::CortexTurnRecord> {
         self.inner.cortex_record()
+    }
+
+    fn last_turn_usage(&self) -> Option<TokenUsage> {
+        self.inner.last_turn_usage().cloned()
     }
 
     async fn save_cortex_snapshot(&mut self) {

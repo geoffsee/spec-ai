@@ -1102,11 +1102,22 @@ async fn run_spawned_prompt_turn(
         Ok(TurnExecution::Completed { stop_reason, usage }) => {
             responder.respond(prompt_response_with_usage(stop_reason, usage.as_ref()))
         },
-        Ok(TurnExecution::Cancelled) => {
-            responder.respond(v1::PromptResponse::new(v1::StopReason::Cancelled))
-        },
+        Ok(TurnExecution::Cancelled { usage }) => responder.respond(prompt_response_with_usage(
+            v1::StopReason::Cancelled,
+            usage.as_ref(),
+        )),
+        Ok(TurnExecution::Failed { error, .. }) => responder.respond_with_error(error),
         Err(err) => responder.respond_with_error(err),
     }
+}
+
+fn usage_json_value(usage: &TokenUsage) -> serde_json::Value {
+    serde_json::json!({
+        "inputTokens": usage.prompt_tokens,
+        "outputTokens": usage.completion_tokens,
+        "cachedTokens": usage.cached_tokens,
+        "totalTokens": usage.total_tokens,
+    })
 }
 
 fn prompt_response_with_usage(
@@ -1116,18 +1127,21 @@ fn prompt_response_with_usage(
     let mut response = v1::PromptResponse::new(stop_reason);
     if let Some(u) = usage {
         let mut meta = serde_json::Map::new();
-        meta.insert(
-            "usage".to_string(),
-            serde_json::json!({
-                "inputTokens": u.prompt_tokens,
-                "outputTokens": u.completion_tokens,
-                "cachedTokens": u.cached_tokens,
-                "totalTokens": u.total_tokens,
-            }),
-        );
+        meta.insert("usage".to_string(), usage_json_value(u));
         response = response.meta(meta);
     }
     response
+}
+
+fn prompt_error_with_usage(err: &anyhow::Error, usage: Option<&TokenUsage>) -> Error {
+    let message = format!("{err:#}");
+    match usage {
+        Some(u) => Error::internal_error().data(serde_json::json!({
+            "message": message,
+            "usage": usage_json_value(u),
+        })),
+        None => Error::internal_error().data(message),
+    }
 }
 
 fn should_use_stream_step(engine: &dyn AgentEngine) -> bool {
@@ -1168,9 +1182,8 @@ fn publish_session_touch(entry: &SessionEntry) {
 }
 
 fn persist_turn_usage(entry: &SessionEntry, result: &Result<TurnExecution, Error>) {
-    if let Ok(TurnExecution::Completed {
-        usage: Some(usage), ..
-    }) = result
+    if let Ok(execution) = result
+        && let Some(usage) = execution.usage()
         && let Err(err) = entry.project.store.record_session_token_usage(
             &entry.session_id,
             u64::from(usage.prompt_tokens),
@@ -1191,7 +1204,23 @@ enum TurnExecution {
         stop_reason: v1::StopReason,
         usage: Option<TokenUsage>,
     },
-    Cancelled,
+    Cancelled {
+        usage: Option<TokenUsage>,
+    },
+    Failed {
+        error: Error,
+        usage: Option<TokenUsage>,
+    },
+}
+
+impl TurnExecution {
+    fn usage(&self) -> Option<&TokenUsage> {
+        match self {
+            Self::Completed { usage, .. }
+            | Self::Cancelled { usage }
+            | Self::Failed { usage, .. } => usage.as_ref(),
+        }
+    }
 }
 
 async fn execute_prompt_turn(
@@ -1203,13 +1232,13 @@ async fn execute_prompt_turn(
     cx: &ConnectionTo<Client>,
 ) -> Result<TurnExecution, Error> {
     if turn_cancel.is_cancelled() || req_cancel.is_cancelled() {
-        return Ok(TurnExecution::Cancelled);
+        return Ok(TurnExecution::Cancelled { usage: None });
     }
 
     let mut engine = tokio::select! {
         biased;
-        () = turn_cancel.cancelled() => return Ok(TurnExecution::Cancelled),
-        () = req_cancel.cancelled() => return Ok(TurnExecution::Cancelled),
+        () = turn_cancel.cancelled() => return Ok(TurnExecution::Cancelled { usage: None }),
+        () = req_cancel.cancelled() => return Ok(TurnExecution::Cancelled { usage: None }),
         guard = entry.engine.lock() => guard,
     };
 
@@ -1286,8 +1315,8 @@ async fn try_execute_streaming_step(
 ) -> StreamingAttempt {
     let stream_start = tokio::select! {
         biased;
-        () = turn_cancel.cancelled() => return StreamingAttempt::Finished(Ok(TurnExecution::Cancelled)),
-        () = req_cancel.cancelled() => return StreamingAttempt::Finished(Ok(TurnExecution::Cancelled)),
+        () = turn_cancel.cancelled() => return StreamingAttempt::Finished(Ok(TurnExecution::Cancelled { usage: None })),
+        () = req_cancel.cancelled() => return StreamingAttempt::Finished(Ok(TurnExecution::Cancelled { usage: None })),
         res = engine.run_step_streaming_with_attachments(prompt_text, images) => res,
     };
 
@@ -1308,8 +1337,8 @@ async fn try_execute_streaming_step(
     loop {
         let next_item = tokio::select! {
             biased;
-            () = turn_cancel.cancelled() => return StreamingAttempt::Finished(Ok(TurnExecution::Cancelled)),
-            () = req_cancel.cancelled() => return StreamingAttempt::Finished(Ok(TurnExecution::Cancelled)),
+            () = turn_cancel.cancelled() => return StreamingAttempt::Finished(Ok(TurnExecution::Cancelled { usage: token_usage })),
+            () = req_cancel.cancelled() => return StreamingAttempt::Finished(Ok(TurnExecution::Cancelled { usage: token_usage })),
             item = stream.next() => item,
         };
 
@@ -1339,11 +1368,25 @@ async fn try_execute_streaming_step(
             },
             Err(err) => {
                 if turn_cancel.is_cancelled() || req_cancel.is_cancelled() {
-                    return StreamingAttempt::Finished(Ok(TurnExecution::Cancelled));
+                    return StreamingAttempt::Finished(Ok(TurnExecution::Cancelled {
+                        usage: token_usage,
+                    }));
                 }
-                return StreamingAttempt::Finished(Err(
-                    Error::internal_error().data(format!("{err:#}"))
-                ));
+                if let Some(ref u) = token_usage {
+                    tracing::warn!(
+                        session_id = %entry.session_id,
+                        input_tokens = u.prompt_tokens,
+                        output_tokens = u.completion_tokens,
+                        cached_tokens = u.cached_tokens,
+                        total_tokens = u.total_tokens,
+                        error = %err,
+                        "ACP streaming prompt turn failed with partial token usage"
+                    );
+                }
+                return StreamingAttempt::Finished(Ok(TurnExecution::Failed {
+                    error: prompt_error_with_usage(&err, token_usage.as_ref()),
+                    usage: token_usage,
+                }));
             },
         }
     }
@@ -1351,7 +1394,7 @@ async fn try_execute_streaming_step(
     drop(stream);
 
     if turn_cancel.is_cancelled() || req_cancel.is_cancelled() {
-        return StreamingAttempt::Finished(Ok(TurnExecution::Cancelled));
+        return StreamingAttempt::Finished(Ok(TurnExecution::Cancelled { usage: token_usage }));
     }
 
     let is_cancelled = || turn_cancel.is_cancelled() || req_cancel.is_cancelled();
@@ -1367,7 +1410,7 @@ async fn try_execute_streaming_step(
     match engine
         .finalize_streaming_step_with_cancel(
             &accumulated,
-            token_usage,
+            token_usage.clone(),
             finish_reason,
             &is_cancelled,
             wait_cancel,
@@ -1390,12 +1433,29 @@ async fn try_execute_streaming_step(
                 usage: output.token_usage,
             }))
         },
-        Ok(None) => StreamingAttempt::Finished(Ok(TurnExecution::Cancelled)),
+        Ok(None) => StreamingAttempt::Finished(Ok(TurnExecution::Cancelled {
+            usage: engine.last_turn_usage().or(token_usage),
+        })),
         Err(err) => {
+            let usage = engine.last_turn_usage().or(token_usage);
             if is_cancelled() {
-                StreamingAttempt::Finished(Ok(TurnExecution::Cancelled))
+                StreamingAttempt::Finished(Ok(TurnExecution::Cancelled { usage }))
             } else {
-                StreamingAttempt::Finished(Err(Error::internal_error().data(format!("{err:#}"))))
+                if let Some(ref u) = usage {
+                    tracing::warn!(
+                        session_id = %entry.session_id,
+                        input_tokens = u.prompt_tokens,
+                        output_tokens = u.completion_tokens,
+                        cached_tokens = u.cached_tokens,
+                        total_tokens = u.total_tokens,
+                        error = %err,
+                        "ACP streaming finalize failed with partial token usage"
+                    );
+                }
+                StreamingAttempt::Finished(Ok(TurnExecution::Failed {
+                    error: prompt_error_with_usage(&err, usage.as_ref()),
+                    usage,
+                }))
             }
         },
     }
@@ -1813,22 +1873,32 @@ async fn execute_interactive_step(
 
     let mut tracker = RunEventTracker::new(entry, session_id_wire, cx);
 
+    enum InteractiveOutcome {
+        Completed {
+            stop_reason: v1::StopReason,
+            usage: Option<TokenUsage>,
+        },
+        Cancelled,
+        StepError(anyhow::Error),
+        ProtocolError(Error),
+    }
+
     let outcome = {
         let step_future = engine.run_step_with_attachments(prompt_text, images);
         tokio::pin!(step_future);
 
-        loop {
+        'step: loop {
             tokio::select! {
                 biased;
                 () = turn_cancel.cancelled() => {
-                    break Ok(TurnExecution::Cancelled);
+                    break InteractiveOutcome::Cancelled;
                 }
                 () = req_cancel.cancelled() => {
-                    break Ok(TurnExecution::Cancelled);
+                    break InteractiveOutcome::Cancelled;
                 }
                 Some(event) = event_rx.recv() => {
                     if let Err(err) = tracker.handle_event(event) {
-                        break Err(err);
+                        break InteractiveOutcome::ProtocolError(err);
                     }
                 }
                 Some(approval_req) = approval_rx.recv() => {
@@ -1848,26 +1918,30 @@ async fn execute_interactive_step(
                     )
                     .await;
                     if !keep_running {
-                        break Ok(TurnExecution::Cancelled);
+                        break InteractiveOutcome::Cancelled;
                     }
                 }
                 res = &mut step_future => {
                     while let Ok(event) = event_rx.try_recv() {
-                        tracker.handle_event(event)?;
+                        if let Err(err) = tracker.handle_event(event) {
+                            break 'step InteractiveOutcome::ProtocolError(err);
+                        }
                     }
                     match res {
                         Ok(output) => {
-                            tracker.flush_final_output(&output)?;
-                            break Ok(TurnExecution::Completed {
+                            if let Err(err) = tracker.flush_final_output(&output) {
+                                break InteractiveOutcome::ProtocolError(err);
+                            }
+                            break InteractiveOutcome::Completed {
                                 stop_reason: map_stop_reason(output.finish_reason.as_deref()),
                                 usage: output.token_usage,
-                            });
+                            };
                         }
                         Err(err) => {
                             if turn_cancel.is_cancelled() || req_cancel.is_cancelled() {
-                                break Ok(TurnExecution::Cancelled);
+                                break InteractiveOutcome::Cancelled;
                             }
-                            break Err(Error::internal_error().data(format!("{err:#}")));
+                            break InteractiveOutcome::StepError(err);
                         }
                     }
                 }
@@ -1878,7 +1952,44 @@ async fn execute_interactive_step(
     engine.set_event_sender(None);
     engine.set_approval_sender(None);
 
-    outcome
+    match outcome {
+        InteractiveOutcome::Completed { stop_reason, usage } => {
+            Ok(TurnExecution::Completed { stop_reason, usage })
+        },
+        InteractiveOutcome::Cancelled => {
+            let usage = engine.last_turn_usage();
+            if let Some(ref u) = usage {
+                tracing::info!(
+                    session_id = %entry.session_id,
+                    input_tokens = u.prompt_tokens,
+                    output_tokens = u.completion_tokens,
+                    cached_tokens = u.cached_tokens,
+                    total_tokens = u.total_tokens,
+                    "ACP prompt turn cancelled with partial token usage"
+                );
+            }
+            Ok(TurnExecution::Cancelled { usage })
+        },
+        InteractiveOutcome::StepError(err) => {
+            let usage = engine.last_turn_usage();
+            if let Some(ref u) = usage {
+                tracing::warn!(
+                    session_id = %entry.session_id,
+                    input_tokens = u.prompt_tokens,
+                    output_tokens = u.completion_tokens,
+                    cached_tokens = u.cached_tokens,
+                    total_tokens = u.total_tokens,
+                    error = %err,
+                    "ACP prompt turn failed with partial token usage"
+                );
+            }
+            Ok(TurnExecution::Failed {
+                error: prompt_error_with_usage(&err, usage.as_ref()),
+                usage,
+            })
+        },
+        InteractiveOutcome::ProtocolError(err) => Err(err),
+    }
 }
 
 /// Agent Client Protocol (ACP) v1 compatibility server for Spec-AI.
@@ -2092,5 +2203,36 @@ mod tests {
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["stopReason"], "end_turn");
         assert!(json.get("_meta").is_none());
+    }
+
+    #[test]
+    fn prompt_error_with_usage_attaches_usage_and_message() {
+        let usage = TokenUsage {
+            prompt_tokens: 420,
+            completion_tokens: 85,
+            total_tokens: 505,
+            cached_tokens: 300,
+        };
+        let err =
+            prompt_error_with_usage(&anyhow::anyhow!("provider tool_use_failed"), Some(&usage));
+        assert_eq!(err.code, agent_client_protocol::ErrorCode::INTERNAL_ERROR);
+        let data = err.data.expect("error data should be populated");
+        assert_eq!(data["message"], "provider tool_use_failed");
+        assert_eq!(
+            data["usage"],
+            serde_json::json!({
+                "inputTokens": 420,
+                "outputTokens": 85,
+                "cachedTokens": 300,
+                "totalTokens": 505,
+            })
+        );
+    }
+
+    #[test]
+    fn prompt_error_without_usage_preserves_plain_string_data() {
+        let err = prompt_error_with_usage(&anyhow::anyhow!("connection refused"), None);
+        assert_eq!(err.code, agent_client_protocol::ErrorCode::INTERNAL_ERROR);
+        assert_eq!(err.data, Some(serde_json::json!("connection refused")));
     }
 }

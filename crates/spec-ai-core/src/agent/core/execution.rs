@@ -52,6 +52,20 @@ fn last_successful_output(invocations: &[ToolInvocation]) -> Option<&ToolInvocat
 }
 
 impl AgentCore {
+    fn record_turn_usage(
+        &mut self,
+        safety: &RunSafetyBudget,
+        accumulated: &mut Option<TokenUsage>,
+        usage: Option<TokenUsage>,
+    ) -> std::result::Result<(), SafetyLimitHit> {
+        let Some(u) = usage else {
+            return Ok(());
+        };
+        let result = record_usage(safety, accumulated, u);
+        self.last_turn_usage = accumulated.clone();
+        result
+    }
+
     /// Execute a single interaction step
     pub async fn run_step(&mut self, input: &str) -> Result<AgentOutput> {
         self.run_step_internal(input, &[]).await
@@ -107,6 +121,7 @@ impl AgentCore {
         attachments: &[ImageAttachment],
     ) -> Result<AgentOutput> {
         self.current_run_id = Some(run_id.to_string());
+        self.last_turn_usage = None;
         self.emit_event(RunEvent::RunStarted {
             run_id: run_id.to_string(),
             instruction: input.to_string(),
@@ -191,6 +206,7 @@ impl AgentCore {
                 .await;
             fast_model_final = result;
             accumulated_usage = usage;
+            self.last_turn_usage = accumulated_usage.clone();
             safety_stop = stop;
         }
 
@@ -573,9 +589,8 @@ impl AgentCore {
             };
 
             // Accumulate usage
-            if let Some(Err(hit)) = response
-                .usage
-                .map(|u| record_usage(safety, &mut state.accumulated_usage, u))
+            if let Err(hit) =
+                self.record_turn_usage(safety, &mut state.accumulated_usage, response.usage)
             {
                 final_response = RunSafetyBudget::safety_response(&hit);
                 finish_reason = Some(hit.finish_reason());
@@ -597,8 +612,8 @@ impl AgentCore {
                     break;
                 }
                 // Accumulate summary usage
-                if let Some(Err(hit)) =
-                    summary_usage.map(|u| record_usage(safety, &mut state.accumulated_usage, u))
+                if let Err(hit) =
+                    self.record_turn_usage(safety, &mut state.accumulated_usage, summary_usage)
                 {
                     final_response = RunSafetyBudget::safety_response(&hit);
                     finish_reason = Some(hit.finish_reason());
@@ -1237,6 +1252,7 @@ impl AgentCore {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ModelStreamItem>> + Send>>> {
         let safety = self.start_safety_budget();
         self.streaming_safety = Some(safety.clone());
+        self.last_turn_usage = None;
         self.begin_instruction_run();
 
         let embedding = self.begin_cortex_turn(input).await;
@@ -1421,6 +1437,7 @@ impl AgentCore {
             .take()
             .unwrap_or_else(|| self.start_safety_budget());
         let mut accumulated_usage = token_usage;
+        self.last_turn_usage = accumulated_usage.clone();
         let mut effective_content = content.to_string();
         let mut effective_finish_reason = finish_reason;
 
@@ -1459,6 +1476,7 @@ impl AgentCore {
                 } else {
                     accumulated_usage = Some(u);
                 }
+                self.last_turn_usage = accumulated_usage.clone();
             }
         }
 

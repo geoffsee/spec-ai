@@ -147,6 +147,9 @@ pub struct AgentCore {
     tool_sequence: std::sync::atomic::AtomicU64,
     /// AGENTS.md instructions of the project this agent works in.
     instructions: Option<Arc<crate::instructions::ProjectInstructions>>,
+    /// Accumulated token usage from the most recent turn, preserved across
+    /// mid-flight errors and cancellations.
+    last_turn_usage: Option<TokenUsage>,
 }
 
 impl AgentCore {
@@ -236,7 +239,14 @@ impl AgentCore {
             job_runtime: None,
             tool_sequence: std::sync::atomic::AtomicU64::new(1),
             instructions,
+            last_turn_usage: None,
         }
+    }
+
+    /// Accumulated token usage from the most recent turn, including partial
+    /// usage recorded before a mid-flight error or cancellation.
+    pub fn last_turn_usage(&self) -> Option<&TokenUsage> {
+        self.last_turn_usage.as_ref()
     }
 
     /// Turn read-only planning mode on or off. Enforced for every tool call

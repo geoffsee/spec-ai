@@ -289,6 +289,20 @@ impl AgentCore {
         graph_depth: usize,
         graph_expanded: &mut Vec<Message>,
     ) -> Result<()> {
+        let salience_on = self.graph_salience_enabled();
+
+        // When GraphSalienceHead is enabled, apply negative self-supervised
+        // feedback to hubs recalled on the previous turn that were never touched.
+        if salience_on
+            && let Ok(mut prev_recalled) = self.recalled_graph_hubs.lock()
+            && !prev_recalled.is_empty()
+            && let Ok(mut head) = self.graph_salience.lock()
+        {
+            for (_key, feats) in prev_recalled.drain() {
+                head.train(&feats, false);
+            }
+        }
+
         let query_entities = self.extract_entities_from_text(query);
         let query_keys: HashSet<String> = query_entities
             .iter()
@@ -313,34 +327,65 @@ impl AgentCore {
             .map(|c| c.last_signals.novelty.clamp(0.0, 1.0))
             .unwrap_or(0.5);
 
-        let mut scored: Vec<(f32, bool, crate::persistence::GraphNode)> = candidates
-            .into_values()
-            .map(|(node, hop, weight, matched)| {
-                let is_cross_session = node.session_id != self.session_id;
-                let score = heuristic_hub_score(
-                    &node,
-                    hop,
-                    weight,
-                    matched,
-                    is_cross_session,
-                    cortex_novelty,
-                );
-                (score, matched, node)
-            })
-            .collect();
+        let mut scored: Vec<(
+            f32,
+            bool,
+            String,
+            crate::persistence::GraphNode,
+            [f32; crate::neocortex::SALIENCE_DIM],
+        )> = {
+            let head = self
+                .graph_salience
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            candidates
+                .into_iter()
+                .map(|(key, (node, hop, weight, matched))| {
+                    let is_cross_session = node.session_id != self.session_id;
+                    let feats = build_salience_features(
+                        &node,
+                        hop,
+                        weight,
+                        matched,
+                        is_cross_session,
+                        cortex_novelty,
+                    );
+                    let score = if salience_on {
+                        head.score(&feats)
+                    } else {
+                        heuristic_hub_score(
+                            &node,
+                            hop,
+                            weight,
+                            matched,
+                            is_cross_session,
+                            cortex_novelty,
+                        )
+                    };
+                    (score, matched, key, node, feats)
+                })
+                .collect()
+        };
 
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // Deterministic tie-breaker on canonical key when scores match.
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
 
         // Pack the top 6 recalled hubs into a single compact `[Repo Graph]` system
-        // message with actionable `File -> Symbol` summaries instead of emitting
-        // raw per-neighbor JSON system messages.
+        // message with actionable `File -> Symbol` summaries.
+        let mut recalled_map = self
+            .recalled_graph_hubs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut lines = Vec::new();
-        for (score, matched, neighbor) in scored {
+        for (score, matched, key, neighbor, feats) in scored {
             if lines.len() >= 6 {
                 break;
             }
             if neighbor.label != "File" && !matched && score < 0.55 {
                 continue;
+            }
+            if salience_on {
+                recalled_map.insert(key, feats);
             }
             lines.push(format_compact_hub_line(&neighbor, &self.session_id));
         }
@@ -796,6 +841,43 @@ impl AgentCore {
     fn extract_entities_from_text(&self, text: &str) -> Vec<ExtractedEntity> {
         graph_extract::extract_entities(text, self.working_dir.as_deref())
     }
+}
+
+fn build_salience_features(
+    node: &crate::persistence::GraphNode,
+    hop: usize,
+    weight: f32,
+    matched: bool,
+    is_cross_session: bool,
+    cortex_novelty: f32,
+) -> [f32; crate::neocortex::SALIENCE_DIM] {
+    let touch_count = node
+        .properties
+        .get("touch_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1) as f32;
+    [
+        if matched { 1.0 } else { 0.35 },
+        1.0 / (hop as f32).max(1.0),
+        weight.clamp(0.0, 1.0),
+        0.8,
+        (touch_count.ln_1p() / 4.0).clamp(0.0, 1.0),
+        if node.label == "File" { 1.0 } else { 0.0 },
+        if node.label == "Symbol" { 1.0 } else { 0.0 },
+        if node.node_type == NodeType::Fact {
+            1.0
+        } else {
+            0.0
+        },
+        if node.node_type == NodeType::Goal {
+            1.0
+        } else {
+            0.0
+        },
+        if is_cross_session { 1.0 } else { 0.0 },
+        cortex_novelty.clamp(0.0, 1.0),
+        1.0,
+    ]
 }
 
 /// Deterministic fixed-prior hub scorer used for compact `[Repo Graph]` recall

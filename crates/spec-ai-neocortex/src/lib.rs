@@ -21,6 +21,7 @@ pub mod embeddings;
 pub mod encoding;
 pub mod experiments;
 pub mod gap_junction;
+pub mod graph_salience;
 pub mod kernel;
 pub mod neuron;
 pub mod observer;
@@ -53,6 +54,9 @@ pub use unified_config::{
 pub use embeddings::EmbeddingProvider;
 pub use encoding::{SparseProjection, feature_hash_text};
 pub use experiments::{ExperimentConfig, ExperimentResult, ExperimentRunner, ExperimentSuite};
+pub use graph_salience::{
+    GraphSalienceHead, GraphSalienceSnapshot, SALIENCE_CLASSES, SALIENCE_DIM,
+};
 pub use observer::{CortexObserver, CortexSignals, ObserverConfig};
 pub use output::CortexStepOutput;
 pub use route_head::{

@@ -151,6 +151,13 @@ pub struct AgentCore {
     /// Accumulated token usage from the most recent turn, preserved across
     /// mid-flight errors and cancellations.
     last_turn_usage: Option<TokenUsage>,
+    /// Online `tinymind` salience reranker for Knowledge Graph recall (gated on
+    /// `CortexConfig::graph_salience_enabled`, default `false`).
+    graph_salience: Arc<std::sync::Mutex<crate::neocortex::GraphSalienceHead>>,
+    /// Canonical graph hub keys recalled on the active turn (key -> 12d feature vector)
+    /// for self-supervised feedback when tools touch those files/symbols.
+    recalled_graph_hubs:
+        Arc<std::sync::Mutex<HashMap<String, [f32; crate::neocortex::SALIENCE_DIM]>>>,
 }
 
 impl AgentCore {
@@ -206,6 +213,11 @@ impl AgentCore {
             None
         };
 
+        let mut graph_salience_head = crate::neocortex::GraphSalienceHead::default();
+        if let Some(snap) = cortex.as_ref().and_then(|c| c.graph_salience_snapshot()) {
+            graph_salience_head.restore(snap);
+        }
+
         let instructions = persistence
             .project_root()
             .map(|root| Arc::new(crate::instructions::ProjectInstructions::new(root)));
@@ -241,6 +253,8 @@ impl AgentCore {
             tool_sequence: std::sync::atomic::AtomicU64::new(1),
             instructions,
             last_turn_usage: None,
+            graph_salience: Arc::new(std::sync::Mutex::new(graph_salience_head)),
+            recalled_graph_hubs: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -274,9 +288,25 @@ impl AgentCore {
         self.cortex.as_ref().and_then(|c| c.last_record.as_ref())
     }
 
+    fn graph_salience_enabled(&self) -> bool {
+        self.cortex
+            .as_ref()
+            .is_some_and(|c| c.config.graph_salience_enabled)
+    }
+
+    fn snapshot_graph_salience(&self) -> Option<crate::neocortex::GraphSalienceSnapshot> {
+        if !self.graph_salience_enabled() {
+            return None;
+        }
+        let head = self.graph_salience.lock().ok()?;
+        (head.updates() > 0).then(|| head.snapshot())
+    }
+
     /// Save learned sidecar state explicitly; Drop also schedules a save.
     pub async fn save_cortex_snapshot(&mut self) {
+        let salience = self.snapshot_graph_salience();
         if let Some(cortex) = self.cortex.as_mut() {
+            cortex.set_graph_salience(salience);
             cortex.save_snapshot().await;
         }
     }
@@ -329,7 +359,9 @@ impl AgentCore {
     }
 
     async fn finish_cortex_turn(&mut self, outcome: cortex::TurnOutcome, route: &str) {
+        let salience = self.snapshot_graph_salience();
         if let Some(cortex) = self.cortex.as_mut() {
+            cortex.set_graph_salience(salience);
             cortex.finish(outcome, route).await;
         }
     }

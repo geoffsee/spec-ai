@@ -12,6 +12,7 @@ use crate::core::{Neocortex, NeocortexSnapshot};
 use crate::decoder::OnlineDecoder;
 use crate::discrete_memory::{DiscreteMemorySnapshot, DiscreteSequenceMemory, SDR};
 use crate::encoding::{SparseProjection, drive_to_sdr_indices};
+use crate::graph_salience::{GraphSalienceHead, GraphSalienceSnapshot};
 use crate::route_head::{
     ROUTE_CLASSES, ROUTE_DIM, RouteHeadConfig, RouteHeadKind, RouteHeadSnapshot, TinymindRouteHead,
 };
@@ -196,6 +197,8 @@ struct ObserverSnapshot {
     familiarity_trace: VecDeque<Vec<f32>>,
     #[serde(default)]
     route_head_state: Option<RouteHeadSnapshot>,
+    #[serde(default)]
+    graph_salience_state: Option<GraphSalienceSnapshot>,
 }
 
 /// Runs the cortex for observation and learning.
@@ -209,6 +212,7 @@ pub struct CortexObserver {
     familiarity_trace: VecDeque<Vec<f32>>,
     readout: OnlineDecoder,
     route_head: TinymindRouteHead,
+    graph_salience: GraphSalienceHead,
     feature_indices: Vec<usize>,
     last_features: Vec<f32>,
     last_route_features: Option<[f32; ROUTE_DIM]>,
@@ -261,6 +265,7 @@ impl CortexObserver {
         );
         let discrete = DiscreteSequenceMemory::new(config.discrete(), config.seed)?;
         let route_head = TinymindRouteHead::new(config.route_head.clone(), config.seed);
+        let graph_salience = GraphSalienceHead::default();
         let features = vec![0.0; feature_indices.len()];
 
         Ok(Self {
@@ -273,6 +278,7 @@ impl CortexObserver {
             familiarity_trace: VecDeque::new(),
             readout,
             route_head,
+            graph_salience,
             feature_indices,
             last_features: features,
             last_route_features: None,
@@ -520,6 +526,16 @@ impl CortexObserver {
         self.network.apply_reward(reward);
     }
 
+    /// Snapshot of the persisted online Knowledge Graph salience head.
+    pub fn graph_salience_snapshot(&self) -> GraphSalienceSnapshot {
+        self.graph_salience.snapshot()
+    }
+
+    /// Replace the persisted Knowledge Graph salience head state.
+    pub fn restore_graph_salience(&mut self, snap: GraphSalienceSnapshot) {
+        self.graph_salience.restore(snap);
+    }
+
     fn snapshot(&self) -> ObserverSnapshot {
         ObserverSnapshot {
             version: OBSERVER_SNAPSHOT_VERSION,
@@ -533,6 +549,8 @@ impl CortexObserver {
             familiarity_trace: self.familiarity_trace.clone(),
             route_head_state: (self.config.route_head.kind != RouteHeadKind::SnnLinear)
                 .then(|| self.route_head.snapshot()),
+            graph_salience_state: (self.graph_salience.updates() > 0)
+                .then(|| self.graph_salience.snapshot()),
         }
     }
 
@@ -606,6 +624,9 @@ impl CortexObserver {
         observer.familiarity_trace = trace;
         if let Some(route_head_state) = snapshot.route_head_state {
             observer.route_head.restore(route_head_state);
+        }
+        if let Some(graph_salience_state) = snapshot.graph_salience_state {
+            observer.graph_salience.restore(graph_salience_state);
         }
         Ok(observer)
     }
@@ -1321,5 +1342,43 @@ mod tests {
                 "kind={kind:?} zero-drive train_route mutated prior pattern weights"
             );
         }
+    }
+
+    #[test]
+    fn graph_salience_persists_and_restores_across_cortex_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("salience.cortex.zst");
+
+        let mut observer = CortexObserver::new(ObserverConfig::default()).unwrap();
+        let mut head = GraphSalienceHead::default();
+        let file_hub = [0.9, 1.0, 0.9, 0.9, 0.5, 1.0, 0.0, 0.0, 0.0, 1.0, 0.5, 1.0];
+        let noise_node = [0.1, 0.3, 0.2, 0.1, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0];
+        for _ in 0..6 {
+            head.train(&file_hub, true);
+            head.train(&noise_node, false);
+        }
+        let expected_score = head.score(&file_hub);
+        observer.restore_graph_salience(head.snapshot());
+        observer.save(&path).unwrap();
+
+        let restored = CortexObserver::load(&path).unwrap();
+        let mut restored_head = GraphSalienceHead::default();
+        restored_head.restore(restored.graph_salience_snapshot());
+        assert_eq!(restored_head.updates(), 12);
+        assert_eq!(restored_head.score(&file_hub), expected_score);
+
+        // Legacy v2 snapshot without `graph_salience_state` must still load cleanly.
+        let mut value: serde_json::Value = serde_json::to_value(observer.snapshot()).unwrap();
+        assert!(
+            value
+                .as_object_mut()
+                .unwrap()
+                .remove("graph_salience_state")
+                .is_some()
+        );
+        let legacy_path = dir.path().join("legacy_salience.json");
+        std::fs::write(&legacy_path, serde_json::to_string(&value).unwrap()).unwrap();
+        let legacy = CortexObserver::load(&legacy_path).unwrap();
+        assert_eq!(legacy.graph_salience_snapshot().updates, 0);
     }
 }

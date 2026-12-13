@@ -88,6 +88,12 @@ pub trait CortexBackend: Send {
     fn train_route(&mut self, route: usize);
     /// Save a snapshot.
     fn save(&self, path: &Path) -> Result<()>;
+    /// Snapshot of persisted Knowledge Graph salience weights, if supported.
+    fn graph_salience_snapshot(&self) -> Option<spec_ai_neocortex::GraphSalienceSnapshot> {
+        None
+    }
+    /// Restore persisted Knowledge Graph salience weights, if supported.
+    fn restore_graph_salience(&mut self, _snap: spec_ai_neocortex::GraphSalienceSnapshot) {}
 }
 impl CortexBackend for CortexObserver {
     fn observe(&mut self, input: &[f32]) -> CortexSignals {
@@ -101,6 +107,12 @@ impl CortexBackend for CortexObserver {
     }
     fn save(&self, path: &Path) -> Result<()> {
         self.save(path)
+    }
+    fn graph_salience_snapshot(&self) -> Option<spec_ai_neocortex::GraphSalienceSnapshot> {
+        Some(self.graph_salience_snapshot())
+    }
+    fn restore_graph_salience(&mut self, snap: spec_ai_neocortex::GraphSalienceSnapshot) {
+        self.restore_graph_salience(snap);
     }
 }
 
@@ -196,6 +208,7 @@ pub struct CortexSidecar {
     correction_pending: bool,
     previous_observed: bool,
     snapshot: Option<PathBuf>,
+    pending_salience: Option<spec_ai_neocortex::GraphSalienceSnapshot>,
     turns: usize,
     turn_span: tracing::Span,
 }
@@ -262,6 +275,7 @@ impl CortexSidecar {
             correction_pending: false,
             previous_observed: false,
             snapshot: None,
+            pending_salience: None,
             turns: 0,
             turn_span: tracing::Span::none(),
         }
@@ -448,6 +462,7 @@ impl CortexSidecar {
             self.config.save_every_turns > 0
                 && self.turns.is_multiple_of(self.config.save_every_turns)
         });
+        let salience = self.pending_salience.take();
         let observed = self.observed.take();
         let (done_tx, done_rx) = oneshot::channel();
         self.feedback_done = Some(done_rx);
@@ -465,7 +480,7 @@ impl CortexSidecar {
                 let _ = done.blocking_recv();
             }
             tracing::dispatcher::with_default(&dispatch, || {
-                span.in_scope(|| apply_feedback(&backend, reward, route_label, snapshot))
+                span.in_scope(|| apply_feedback(&backend, reward, route_label, salience, snapshot))
             });
             drop(span);
             busy.store(false, Ordering::Release);
@@ -473,18 +488,30 @@ impl CortexSidecar {
         });
     }
 
+    /// Read persisted Knowledge Graph salience state from the loaded backend.
+    pub fn graph_salience_snapshot(&self) -> Option<spec_ai_neocortex::GraphSalienceSnapshot> {
+        self.backend
+            .lock()
+            .ok()
+            .and_then(|backend| backend.graph_salience_snapshot())
+    }
+
+    /// Stage the latest Knowledge Graph salience state to be flushed on the next
+    /// feedback or snapshot save without blocking the async turn.
+    pub fn set_graph_salience(&mut self, snap: Option<spec_ai_neocortex::GraphSalienceSnapshot>) {
+        if snap.is_some() {
+            self.pending_salience = snap;
+        }
+    }
+
     /// Persist state off-thread, waiting for any outstanding observation/feedback.
     pub async fn save_snapshot(&mut self) {
         if let Some(path) = self.snapshot.clone() {
             let backend = self.backend.clone();
             let done = self.feedback_done.take();
+            let salience = self.pending_salience.take();
             let _ = tokio::task::spawn_blocking(move || {
-                if let Some(done) = done {
-                    let _ = done.blocking_recv();
-                }
-                if let Ok(backend) = backend.lock() {
-                    save_backend(&**backend, &path);
-                }
+                save_backend_with_salience(&backend, done, salience, &path);
             })
             .await;
         }
@@ -507,6 +534,24 @@ fn bounded_route(route: &str) -> &'static str {
         "auto_tool" => "auto_tool",
         _ => "other",
     }
+}
+
+fn save_backend_with_salience(
+    backend: &Mutex<Box<dyn CortexBackend>>,
+    done: Option<oneshot::Receiver<()>>,
+    salience: Option<spec_ai_neocortex::GraphSalienceSnapshot>,
+    path: &Path,
+) {
+    if let Some(done) = done {
+        let _ = done.blocking_recv();
+    }
+    let Ok(mut backend) = backend.lock() else {
+        return;
+    };
+    if let Some(snap) = salience {
+        backend.restore_graph_salience(snap);
+    }
+    save_backend(&**backend, path);
 }
 
 fn save_backend(backend: &dyn CortexBackend, path: &Path) {
@@ -573,6 +618,7 @@ fn apply_feedback(
     backend: &Mutex<Box<dyn CortexBackend>>,
     reward: f32,
     route_label: Option<usize>,
+    salience: Option<spec_ai_neocortex::GraphSalienceSnapshot>,
     snapshot: Option<PathBuf>,
 ) {
     let Ok(mut backend) = backend.lock() else {
@@ -581,6 +627,9 @@ fn apply_feedback(
     backend.reward(reward);
     if let Some(route) = route_label {
         backend.train_route(route);
+    }
+    if let Some(snap) = salience {
+        backend.restore_graph_salience(snap);
     }
     if let Some(path) = snapshot {
         save_backend(&**backend, &path);
@@ -593,15 +642,11 @@ impl Drop for CortexSidecar {
         };
         let backend = self.backend.clone();
         let done = self.feedback_done.take().or_else(|| self.observed.take());
+        let salience = self.pending_salience.take();
         // Drop must not block a Tokio executor. Runtime shutdown drains the blocking pool.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn_blocking(move || {
-                if let Some(done) = done {
-                    let _ = done.blocking_recv();
-                }
-                if let Ok(backend) = backend.lock() {
-                    save_backend(&**backend, &path);
-                }
+                save_backend_with_salience(&backend, done, salience, &path);
             });
         } else if let Ok(backend) = backend.try_lock() {
             save_backend(&**backend, &path);

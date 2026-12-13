@@ -493,6 +493,21 @@ kind = "snn_linear"
     }
 
     #[test]
+    fn graph_salience_defaults_to_off_and_can_be_enabled_in_toml() {
+        let default_cortex = CortexConfig::default();
+        assert!(!default_cortex.graph_salience_enabled);
+
+        let enabled: AgentProfile = toml::from_str(
+            r#"
+[cortex]
+graph_salience_enabled = true
+"#,
+        )
+        .unwrap();
+        assert!(enabled.cortex.unwrap().graph_salience_enabled);
+    }
+
+    #[test]
     fn test_default_agent_profile() {
         let profile = AgentProfile::default();
         assert_eq!(profile.memory_k, 10);
@@ -688,6 +703,9 @@ pub struct CortexConfig {
     pub novelty_low: f32,
     /// Maximum semantic recall size after novelty expansion.
     pub recall_cap: usize,
+    /// Enable the online `tinymind` `GraphSalienceHead` reranker for `[Repo Graph]` recall.
+    /// Off by default until offline `project.db` replay proves it outperforms fixed priors.
+    pub graph_salience_enabled: bool,
     /// Heuristic reward weights.
     pub outcome_weights: CortexOutcomeWeights,
     /// Snapshot directory; builder defaults to the database's parent directory.
@@ -706,6 +724,7 @@ impl Default for CortexConfig {
             novelty_high: 0.5,
             novelty_low: 0.2,
             recall_cap: 40,
+            graph_salience_enabled: false,
             outcome_weights: Default::default(),
             snapshot_dir: None,
             save_every_turns: 2,

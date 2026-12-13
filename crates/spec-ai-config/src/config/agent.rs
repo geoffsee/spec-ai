@@ -364,10 +364,10 @@ impl Default for AgentProfile {
             graph_weight: Self::default_graph_weight(),
             auto_graph: true, // Enable by default
             graph_threshold: Self::default_graph_threshold(),
-            graph_steering: true, // Enable by default
-            fast_reasoning: true, // Enable multi-model by default
-            fast_model_provider: Some("lmstudio".to_string()), // Default to LM Studio local server
-            fast_model_name: Some("lmstudio-community/Llama-3.2-3B-Instruct".to_string()),
+            graph_steering: true,  // Enable by default
+            fast_reasoning: false, // Opt-in when a local fast model is configured
+            fast_model_provider: None,
+            fast_model_name: None,
             fast_model_temperature: Self::default_fast_temperature(),
             fast_model_tasks: Self::default_fast_tasks(),
             escalation_threshold: Self::default_escalation_threshold(),
@@ -383,9 +383,9 @@ impl Default for AgentProfile {
             min_delegation_score: Self::default_min_delegation_score(),
             share_learnings: false, // Disabled by default
             participate_in_voting: Self::default_participate_in_voting(),
-            // Standalone SNN is opt-in; observe is effectively off without embeddings
+            // Standalone SNN is opt-in; advise uses calibrated novelty recall when embeddings are available
             neocortex_enabled: false,
-            cortex_mode: CortexMode::Observe,
+            cortex_mode: CortexMode::Advise,
             cortex: None,
             neocortex: None,
             // Unified Cortex - disabled by default
@@ -402,12 +402,20 @@ mod tests {
     #[test]
     fn cortex_defaults_and_legacy_modes() {
         let empty: AgentProfile = toml::from_str("").unwrap();
-        assert_eq!(empty.cortex_mode, CortexMode::Observe);
+        assert_eq!(empty.cortex_mode, CortexMode::Advise);
+        assert!(!empty.fast_reasoning);
         assert_eq!(
             empty.neocortex_enabled,
             AgentProfile::default().neocortex_enabled
         );
         assert_eq!(empty.cortex_mode, AgentProfile::default().cortex_mode);
+        let cortex_defaults = CortexConfig::default();
+        assert_eq!(cortex_defaults.timeout_ms, 100);
+        assert!(cortex_defaults.recall_with_novelty);
+        assert_eq!(cortex_defaults.novelty_high, 0.5);
+        assert_eq!(cortex_defaults.novelty_low, 0.2);
+        assert_eq!(cortex_defaults.recall_cap, 40);
+        assert_eq!(cortex_defaults.save_every_turns, 2);
         for mode in ["off", "observe", "advise", "standalone"] {
             let profile: AgentProfile =
                 toml::from_str(&format!("cortex_mode = \"{mode}\"")).unwrap();
@@ -444,7 +452,7 @@ tool_success = 0.4
         assert_eq!(cortex.observer.seed, 17);
         assert_eq!(cortex.observer.num_routes, 2);
         assert_eq!(cortex.outcome_weights.tool_success, 0.4);
-        assert_eq!(cortex.recall_cap, 100);
+        assert_eq!(cortex.recall_cap, 40);
         let mut value = serde_json::to_value(AgentProfile {
             unified_cortex: Some(Default::default()),
             ..Default::default()
@@ -467,13 +475,10 @@ tool_success = 0.4
         assert_eq!(profile.memory_k, 10);
         assert_eq!(profile.top_p, 0.9);
 
-        // Verify multi-model is enabled by default
-        assert!(profile.fast_reasoning);
-        assert_eq!(profile.fast_model_provider, Some("lmstudio".to_string()));
-        assert_eq!(
-            profile.fast_model_name,
-            Some("lmstudio-community/Llama-3.2-3B-Instruct".to_string())
-        );
+        // Verify multi-model fast reasoning is opt-in by default
+        assert!(!profile.fast_reasoning);
+        assert_eq!(profile.fast_model_provider, None);
+        assert_eq!(profile.fast_model_name, None);
         assert_eq!(profile.fast_model_temperature, 0.3);
         assert_eq!(profile.escalation_threshold, 0.6);
 
@@ -581,7 +586,7 @@ impl<'de> Deserialize<'de> for AgentProfile {
             } else if legacy_present {
                 CortexMode::Off
             } else {
-                CortexMode::Observe
+                CortexMode::Advise
             };
         }
         Ok(profile)
@@ -595,9 +600,9 @@ pub enum CortexMode {
     /// No observer.
     Off,
     /// Observe embeddings without changing LLM behavior; skipped without embeddings.
-    #[default]
     Observe,
-    /// Use healthy signals for routing and recall.
+    /// Use healthy signals for routing and recall (default when embeddings are available).
+    #[default]
     Advise,
     /// Replace the LLM with the existing cortical engine.
     Standalone,
@@ -671,16 +676,16 @@ impl Default for CortexConfig {
     fn default() -> Self {
         Self {
             observer: Default::default(),
-            timeout_ms: 15,
+            timeout_ms: 100,
             route_with_cortex: false,
             route_confidence: 0.8,
-            recall_with_novelty: false,
-            novelty_high: 0.7,
-            novelty_low: 0.3,
-            recall_cap: 100,
+            recall_with_novelty: true,
+            novelty_high: 0.5,
+            novelty_low: 0.2,
+            recall_cap: 40,
             outcome_weights: Default::default(),
             snapshot_dir: None,
-            save_every_turns: 10,
+            save_every_turns: 2,
         }
     }
 }

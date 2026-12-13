@@ -245,24 +245,37 @@ impl EmbeddingsService for OpenAIEmbeddingsService {
 ///
 /// Precedence:
 /// 1. Explicit `[embeddings]` section (`config.embeddings`), completely decoupled
-///    from the chat `[model]` provider and API key.
+///    from the chat `[model]` provider and API key. Setting `provider = "none"`
+///    or `"off"` disables embeddings explicitly.
 /// 2. Legacy `model.embeddings_model` fallback for backwards compatibility.
 ///    When falling back, `model.api_key_source` is ONLY forwarded to OpenAI
 ///    embeddings when `model.provider` is `"openai"` (never leaking non-OpenAI
 ///    chat credentials such as Anthropic keys into OpenAI embeddings).
+/// 3. Default local embeddings (`model2vec` / `minishlab/potion-base-2M`) for
+///    non-mock chat providers so semantic memory and Neocortex novelty recall
+///    work out of the box without an external proxy. When `model.provider` is
+///    `"mock"`, returns `Ok(None)` so unit tests and offline mock runs never
+///    touch Hugging Face.
 pub fn create_embeddings_client_from_config(
     config: &AppConfig,
 ) -> Result<Option<EmbeddingsClient>> {
     if let Some(ref embeddings_cfg) = config.embeddings {
+        embeddings_cfg.validate()?;
+        if embeddings_cfg.is_disabled() {
+            return Ok(None);
+        }
         return create_from_embeddings_config(embeddings_cfg).map(Some);
     }
 
     let model = &config.model;
-    let Some(model_name) = &model.embeddings_model else {
-        return Ok(None);
-    };
-
     let chat_provider = model.provider.trim().to_ascii_lowercase();
+    let Some(model_name) = &model.embeddings_model else {
+        if chat_provider == "mock" || chat_provider.is_empty() {
+            return Ok(None);
+        }
+        let default_cfg = EmbeddingsConfig::default_local();
+        return create_from_embeddings_config(&default_cfg).map(Some);
+    };
     match chat_provider.as_str() {
         "mlx" => Ok(Some(build_mlx_embeddings_client(model_name, None, None)?)),
         "lmstudio" => Ok(Some(build_lmstudio_embeddings_client(
@@ -558,6 +571,36 @@ mod tests {
         let config = AppConfig::default();
         let client = create_embeddings_client_from_config(&config).unwrap();
         assert!(client.is_none());
+    }
+
+    #[test]
+    fn factory_defaults_to_local_model2vec_for_non_mock_chat_provider() {
+        let mut config = AppConfig::default();
+        config.model.provider = "openai".to_string();
+
+        let client = create_embeddings_client_from_config(&config)
+            .unwrap()
+            .expect("non-mock provider should default to local model2vec embeddings");
+        assert_eq!(client.provider_name(), "model2vec");
+        assert_eq!(client.model(), "minishlab/potion-base-2M");
+    }
+
+    #[test]
+    fn factory_respects_explicit_none_and_off_opt_out() {
+        for provider in ["none", "off", "NONE", "Off"] {
+            let mut config = AppConfig::default();
+            config.model.provider = "openai".to_string();
+            config.embeddings = Some(EmbeddingsConfig {
+                provider: provider.to_string(),
+                ..Default::default()
+            });
+
+            let client = create_embeddings_client_from_config(&config).unwrap();
+            assert!(
+                client.is_none(),
+                "provider={provider} should disable embeddings"
+            );
+        }
     }
 
     #[test]

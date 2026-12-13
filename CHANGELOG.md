@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.5.0](https://github.com/geoffsee/spec-ai/compare/v1.4.0...v1.5.0) (2026-12-13)
+
+
+### Features
+
+* **config:** adopt experiment-proven optimal defaults for embeddings, neocortex, and safety ([#54](https://github.com/geoffsee/spec-ai/issues/54)) ([0659f36](https://github.com/geoffsee/spec-ai/commit/0659f3635f72c19a84631c859ffc9ef6d7a22408))
+* **tools:** add softer file_edit recovery on near-matches and no-op identical edits ([#46](https://github.com/geoffsee/spec-ai/issues/46)) ([c94191d](https://github.com/geoffsee/spec-ai/commit/c94191dc2386ab0deecc1cc88732226ff7093ea9))
+
+
+### Bug Fixes
+
+* **acp:** report partial turn token usage on mid-flight ACP prompt errors ([#52](https://github.com/geoffsee/spec-ai/issues/52)) ([06abc83](https://github.com/geoffsee/spec-ai/commit/06abc833f675e36056d517c48939bfbeab479c67))
+* **embeddings:** co-download external .onnx_data sidecar weights in ORT backend ([#51](https://github.com/geoffsee/spec-ai/issues/51)) ([ff21e70](https://github.com/geoffsee/spec-ai/commit/ff21e70edc7b2f5082db0100d31bf80f8c5c969b))
+* **telemetry:** separate non-zero shell exit codes from tool execution failures ([#47](https://github.com/geoffsee/spec-ai/issues/47)) ([1bb19c1](https://github.com/geoffsee/spec-ai/commit/1bb19c1d1ffc82e508f1848138341c5b933f1cee))
+
 ## [1.4.0](https://github.com/geoffsee/spec-ai/compare/v1.3.0...v1.4.0) (2026-12-12)
 
 

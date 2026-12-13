@@ -211,7 +211,7 @@ pub struct CortexObserver {
     route_head: TinymindRouteHead,
     feature_indices: Vec<usize>,
     last_features: Vec<f32>,
-    last_route_features: [f32; ROUTE_DIM],
+    last_route_features: Option<[f32; ROUTE_DIM]>,
     observations: u64,
 }
 
@@ -275,7 +275,7 @@ impl CortexObserver {
             route_head,
             feature_indices,
             last_features: features,
-            last_route_features: [0.0; ROUTE_DIM],
+            last_route_features: None,
             observations: 0,
         })
     }
@@ -346,6 +346,7 @@ impl CortexObserver {
         let routes = self.config.num_routes.max(1);
         if drive.iter().all(|&v| v <= 0.0) {
             self.last_features.fill(0.0);
+            self.last_route_features = None;
             let mut signals = CortexSignals::unhealthy(routes);
             signals.latency_ms = started.elapsed().as_secs_f32() * 1000.0;
             return signals;
@@ -399,7 +400,7 @@ impl CortexObserver {
             vec![1.0 / routes as f32; routes]
         };
         self.last_features = features;
-        self.last_route_features = route_features;
+        self.last_route_features = Some(route_features);
 
         CortexSignals {
             healthy,
@@ -503,7 +504,9 @@ impl CortexObserver {
             return;
         }
         if self.config.route_head.kind != RouteHeadKind::SnnLinear && routes == ROUTE_CLASSES {
-            self.route_head.train(&self.last_route_features, route);
+            if let Some(ref route_features) = self.last_route_features {
+                self.route_head.train(route_features, route);
+            }
         } else {
             let features = self.last_features.clone();
             self.readout.update(&features, route);
@@ -1303,6 +1306,19 @@ mod tests {
                 actual_main.route_probs[1] > 0.6,
                 "kind={kind:?} expected main prob > 0.6, got {:?}",
                 actual_main.route_probs
+            );
+
+            // A zero-drive observation must invalidate cached route features so a
+            // subsequent train_route call does not mis-label the prior observation.
+            observer.observe(&fast);
+            let before = serde_json::to_value(observer.route_head.snapshot()).unwrap();
+            let zero_sig = observer.observe(&vec![0.0f32; 64]);
+            assert!(!zero_sig.healthy);
+            observer.train_route(1);
+            let after = serde_json::to_value(observer.route_head.snapshot()).unwrap();
+            assert_eq!(
+                before, after,
+                "kind={kind:?} zero-drive train_route mutated prior pattern weights"
             );
         }
     }

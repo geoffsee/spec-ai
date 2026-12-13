@@ -135,13 +135,19 @@ impl TinymindRouteHead {
             }
         }
 
-        // L2-normalize the embedding slice so DenseHead and PrototypeHead
-        // see consistent unit-sphere geometry across embedding providers.
-        let norm_sq: f32 = out[..ROUTE_EMBED_DIM].iter().map(|v| v * v).sum();
+        // L2-normalize the embedding slice in f64 so large finite f32 values
+        // (e.g. 1e20) normalize cleanly without overflowing f32::MAX.
+        let norm_sq: f64 = out[..ROUTE_EMBED_DIM]
+            .iter()
+            .map(|&v| {
+                let d = f64::from(v);
+                d * d
+            })
+            .sum();
         if norm_sq > 0.0 && norm_sq.is_finite() {
             let inv = norm_sq.sqrt().recip();
             for v in &mut out[..ROUTE_EMBED_DIM] {
-                *v *= inv;
+                *v = (f64::from(*v) * inv) as f32;
             }
         }
 
@@ -393,5 +399,15 @@ mod tests {
         assert!(feats.iter().all(|v| v.is_finite()));
         let probs = head.predict_proba(&feats);
         assert!((probs[0] + probs[1] - 1.0).abs() < 1e-5);
+
+        // Large finite values must normalize to unit norm without overflowing f32.
+        let huge = vec![1e20_f32; 64];
+        let huge_feats = head.encode_features(&huge, 0.5, 150.0, 0.5);
+        let emb_norm: f32 = huge_feats[..ROUTE_EMBED_DIM]
+            .iter()
+            .map(|v| v * v)
+            .sum::<f32>()
+            .sqrt();
+        assert!((emb_norm - 1.0).abs() < 1e-5, "emb_norm={emb_norm}");
     }
 }

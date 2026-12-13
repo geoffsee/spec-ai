@@ -411,7 +411,7 @@ fn run_seed(data: &[Example], seed: u64) -> Result<SeedResult> {
         offline[3].record(route, example.route, Some((sig.healthy, latency)));
         for (idx, head) in tm_heads.iter().enumerate() {
             let (pred, healthy, tm_lat) = predict_tinymind(head, example, &sig);
-            offline[4 + idx].record(pred, example.route, Some((healthy, tm_lat)));
+            offline[4 + idx].record(pred, example.route, Some((healthy, latency + tm_lat)));
         }
     }
     // Fresh learners: predict before training, all 300 examples in stored order.
@@ -428,7 +428,7 @@ fn run_seed(data: &[Example], seed: u64) -> Result<SeedResult> {
         ];
         for head in &tm_online {
             let (pred, healthy, tm_lat) = predict_tinymind(head, example, &sig);
-            predictions.push((pred, Some((healthy, tm_lat))));
+            predictions.push((pred, Some((healthy, cortex_lat + tm_lat))));
         }
         for (router, (route, signal)) in predictions.into_iter().enumerate() {
             online[router].record(route, example.route, signal);

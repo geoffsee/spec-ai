@@ -2066,3 +2066,181 @@ async fn acp_bash_nonzero_exit_completes_with_exit_code_while_tool_error_fails()
         "expected denylist error message, got {denied_raw:?}"
     );
 }
+
+#[derive(Debug)]
+struct MidFlightErrorMockProvider {
+    calls: AtomicUsize,
+    fail_immediately: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl ModelProvider for MidFlightErrorMockProvider {
+    async fn generate(
+        &self,
+        _prompt: &str,
+        _config: &GenerationConfig,
+    ) -> anyhow::Result<ModelResponse> {
+        if self.fail_immediately.load(Ordering::SeqCst) {
+            anyhow::bail!("immediate upstream failure");
+        }
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            Ok(ModelResponse {
+                content: String::new(),
+                model: "mid-flight-error-mock".to_string(),
+                usage: Some(TokenUsage {
+                    prompt_tokens: 420,
+                    completion_tokens: 85,
+                    total_tokens: 505,
+                    cached_tokens: 300,
+                }),
+                finish_reason: Some("tool_calls".to_string()),
+                tool_calls: Some(vec![CoreToolCall {
+                    id: "call-bash-1".to_string(),
+                    function_name: "bash".to_string(),
+                    arguments: json!({"command": "echo partial-usage"}),
+                }]),
+                reasoning: None,
+            })
+        } else {
+            anyhow::bail!("simulated provider error after tool call")
+        }
+    }
+
+    async fn stream(
+        &self,
+        _prompt: &str,
+        _config: &GenerationConfig,
+    ) -> anyhow::Result<Pin<Box<dyn Stream<Item = anyhow::Result<ModelStreamItem>> + Send>>> {
+        anyhow::bail!("MidFlightErrorMockProvider uses generate")
+    }
+
+    fn metadata(&self) -> ProviderMetadata {
+        ProviderMetadata {
+            name: "MidFlightErrorMockProvider".to_string(),
+            supported_models: vec!["mid-flight-error-mock".to_string()],
+            supports_streaming: false,
+        }
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
+#[tokio::test]
+async fn prompt_error_after_tool_call_reports_partial_usage_in_error_data() {
+    let storage_dir = TempDir::new().unwrap();
+    let project_dir = TempDir::new().unwrap();
+
+    let mut cfg = test_app_config(storage_dir.path());
+    cfg.agents.insert(
+        "default".to_string(),
+        spec_ai_config::config::AgentProfile {
+            enable_graph: false,
+            ..Default::default()
+        },
+    );
+
+    let provider = Arc::new(MidFlightErrorMockProvider {
+        calls: AtomicUsize::new(0),
+        fail_immediately: std::sync::atomic::AtomicBool::new(false),
+    });
+
+    let options = AcpServerOptions {
+        config: cfg,
+        agent_name: Some("default".to_string()),
+        approval_override: Some(ApprovalMode::Allow),
+        provider_override: Some(provider.clone()),
+        ..Default::default()
+    };
+
+    let (client_transport, server_task) = spawn_duplex_server(options);
+    let cwd = project_dir.path().to_path_buf();
+
+    let (mid_flight_err, zero_usage_err) = tokio::time::timeout(TEST_TIMEOUT, async move {
+        Client
+            .v1()
+            .name("test-client")
+            .on_receive_notification(
+                async move |_notif: v1::SessionNotification, _cx| Ok(()),
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(client_transport, async move |cx| {
+                cx.send_request(v1::InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let session = cx
+                    .send_request(v1::NewSessionRequest::new(cwd))
+                    .block_task()
+                    .await?;
+
+                // Turn 1: request 1 succeeds with a tool call + usage, request 2 fails.
+                let err1 = cx
+                    .send_request(v1::PromptRequest::new(
+                        session.session_id.clone(),
+                        vec![v1::ContentBlock::Text(v1::TextContent::new(
+                            "Run a tool then fail mid-flight",
+                        ))],
+                    ))
+                    .block_task()
+                    .await
+                    .expect_err("mid-flight provider error should return JSON-RPC error");
+
+                // Turn 2: fails immediately on request 1 with zero accumulated usage.
+                provider.fail_immediately.store(true, Ordering::SeqCst);
+                let err2 = cx
+                    .send_request(v1::PromptRequest::new(
+                        session.session_id,
+                        vec![v1::ContentBlock::Text(v1::TextContent::new(
+                            "Fail immediately with zero usage",
+                        ))],
+                    ))
+                    .block_task()
+                    .await
+                    .expect_err("immediate provider error should return JSON-RPC error");
+
+                Ok((err1, err2))
+            })
+            .await
+            .unwrap()
+    })
+    .await
+    .expect("ACP partial-usage error test timed out");
+    server_task.abort();
+
+    // Verify Turn 1 carries partial usage in JSON-RPC error `data.usage` and preserves message.
+    assert_eq!(mid_flight_err.code, ErrorCode::INTERNAL_ERROR);
+    let data = mid_flight_err
+        .data
+        .expect("mid-flight error should include data object");
+    assert!(
+        data["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("simulated provider error after tool call"),
+        "expected provider error message in data.message, got {data:?}"
+    );
+    assert_eq!(
+        data["usage"],
+        json!({
+            "inputTokens": 420,
+            "outputTokens": 85,
+            "cachedTokens": 300,
+            "totalTokens": 505,
+        })
+    );
+
+    // Verify Turn 2 (zero usage) omits `usage` and preserves plain string error data.
+    assert_eq!(zero_usage_err.code, ErrorCode::INTERNAL_ERROR);
+    let zero_data = zero_usage_err
+        .data
+        .expect("immediate error should include error string data");
+    assert!(
+        zero_data
+            .as_str()
+            .unwrap_or_default()
+            .contains("immediate upstream failure"),
+        "expected plain string error data when no usage was accumulated, got {zero_data:?}"
+    );
+}

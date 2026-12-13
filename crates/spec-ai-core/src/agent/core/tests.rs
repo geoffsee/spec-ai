@@ -2690,3 +2690,107 @@ async fn bash_nonzero_exit_does_not_penalize_cortex_tool_errors_while_real_failu
         record.reward
     );
 }
+
+#[derive(Debug)]
+struct ToolThenErrorProvider {
+    calls: std::sync::atomic::AtomicUsize,
+    first_usage: TokenUsage,
+    fail_immediately_after_first_turn: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl ModelProvider for ToolThenErrorProvider {
+    async fn generate(&self, _prompt: &str, _config: &GenerationConfig) -> Result<ModelResponse> {
+        if self
+            .fail_immediately_after_first_turn
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("immediate provider failure");
+        }
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if call == 0 {
+            Ok(ModelResponse {
+                content: String::new(),
+                model: "tool-then-error-mock".to_string(),
+                usage: Some(self.first_usage.clone()),
+                finish_reason: Some("tool_calls".to_string()),
+                tool_calls: Some(vec![ToolCall {
+                    id: "call-1".to_string(),
+                    function_name: "bash".to_string(),
+                    arguments: json!({"command": "echo partial-usage-test"}),
+                }]),
+                reasoning: None,
+            })
+        } else {
+            anyhow::bail!("provider error after tool execution")
+        }
+    }
+
+    async fn stream(
+        &self,
+        _prompt: &str,
+        _config: &GenerationConfig,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ModelStreamItem>> + Send>>> {
+        anyhow::bail!("ToolThenErrorProvider does not support streaming")
+    }
+
+    fn metadata(&self) -> ProviderMetadata {
+        ProviderMetadata {
+            name: "ToolThenErrorProvider".to_string(),
+            supported_models: vec!["tool-then-error-mock".to_string()],
+            supports_streaming: false,
+        }
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
+#[tokio::test]
+async fn last_turn_usage_preserved_on_mid_flight_error_and_reset_on_immediate_error() {
+    let (mut agent, _dir) = create_test_agent("partial-usage-on-error");
+    agent.profile.enable_graph = false;
+    agent
+        .tool_registry
+        .register(Arc::new(crate::tools::builtin::BashTool::new()));
+    agent.set_approval_override(Some(ApprovalMode::Allow));
+
+    let expected_usage = TokenUsage {
+        prompt_tokens: 420,
+        completion_tokens: 85,
+        total_tokens: 505,
+        cached_tokens: 300,
+    };
+    let provider = Arc::new(ToolThenErrorProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        first_usage: expected_usage.clone(),
+        fail_immediately_after_first_turn: std::sync::atomic::AtomicBool::new(false),
+    });
+    agent.provider = provider.clone();
+
+    let err = agent
+        .run_step("Run a tool and then fail on request 2")
+        .await
+        .expect_err("second model call should fail");
+    assert!(
+        format!("{err:#}").contains("provider error after tool execution"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(agent.last_turn_usage(), Some(&expected_usage));
+
+    // A subsequent turn that fails on its very first LLM call must reset
+    // `last_turn_usage` to None rather than leaking the previous turn's usage.
+    provider
+        .fail_immediately_after_first_turn
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err2 = agent
+        .run_step("Fail immediately with zero LLM responses")
+        .await
+        .expect_err("first model call should fail");
+    assert!(
+        format!("{err2:#}").contains("immediate provider failure"),
+        "unexpected error: {err2:#}"
+    );
+    assert_eq!(agent.last_turn_usage(), None);
+}

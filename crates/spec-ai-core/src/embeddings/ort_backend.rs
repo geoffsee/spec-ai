@@ -5,6 +5,7 @@ use ndarray::Array2;
 use ort::{session::Session, value::TensorRef};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tokenizers::{Tokenizer, TruncationParams};
 use tokio::sync::OnceCell;
 use tracing::debug;
@@ -19,6 +20,7 @@ pub const DEFAULT_ONNX_CANDIDATES: [&str; 4] = [
 
 const DEFAULT_MAX_TOKEN_LENGTH: usize = 512;
 const MAX_REASONABLE_TOKEN_LENGTH: usize = 8192;
+const HF_INFO_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PoolingStrategy {
@@ -372,6 +374,58 @@ fn derive_external_data_sidecar(onnx_repo_path: &str) -> String {
     format!("{onnx_repo_path}_data")
 }
 
+struct ResolvedModelFiles {
+    tokenizer_path: PathBuf,
+    onnx_path: PathBuf,
+    config_path: Option<PathBuf>,
+    tokenizer_config_path: Option<PathBuf>,
+    pooling_config_path: Option<PathBuf>,
+}
+
+fn resolve_cached_hf_files(
+    cache_repo: &hf_hub::CacheRepo,
+    onnx_file: Option<&str>,
+) -> Option<ResolvedModelFiles> {
+    let tokenizer_path = cache_repo.get("tokenizer.json")?;
+    let onnx_path = if let Some(explicit) = onnx_file {
+        cache_repo.get(explicit)?
+    } else {
+        DEFAULT_ONNX_CANDIDATES
+            .iter()
+            .find_map(|candidate| cache_repo.get(candidate))?
+    };
+    Some(ResolvedModelFiles {
+        tokenizer_path,
+        onnx_path,
+        config_path: cache_repo.get("config.json"),
+        tokenizer_config_path: cache_repo.get("tokenizer_config.json"),
+        pooling_config_path: cache_repo.get("1_Pooling/config.json"),
+    })
+}
+
+fn fetch_repo_info_bounded(repo: &hf_hub::api::sync::ApiRepo) -> Option<hf_hub::api::RepoInfo> {
+    let response = match repo.info_request().timeout(HF_INFO_TIMEOUT).call() {
+        Ok(resp) => resp,
+        Err(err) => {
+            debug!(
+                error = %err,
+                "Failed to fetch Hugging Face repo metadata within timeout"
+            );
+            return None;
+        },
+    };
+    match response.into_json::<hf_hub::api::RepoInfo>() {
+        Ok(info) => Some(info),
+        Err(err) => {
+            debug!(
+                error = %err,
+                "Failed to parse Hugging Face repo metadata response"
+            );
+            None
+        },
+    }
+}
+
 fn is_onnx_file(path: &str) -> bool {
     Path::new(path)
         .extension()
@@ -516,174 +570,189 @@ fn load_ort_model(
     onnx_file: Option<&str>,
 ) -> Result<LoadedOrtModel> {
     let local_path = Path::new(model);
-    let (tokenizer_path, onnx_path, config_path, tokenizer_config_path, pooling_config_path) =
-        if local_path.is_dir() {
-            let tokenizer_path = local_path.join("tokenizer.json");
-            let onnx_path = resolve_local_onnx_file(local_path, onnx_file)?;
-            let config_path = local_path.join("config.json");
-            let tokenizer_config_path = local_path.join("tokenizer_config.json");
-            let pooling_config_path = local_path.join("1_Pooling/config.json");
-            (
-                tokenizer_path,
-                onnx_path,
-                config_path.is_file().then_some(config_path),
-                tokenizer_config_path
-                    .is_file()
-                    .then_some(tokenizer_config_path),
-                pooling_config_path.is_file().then_some(pooling_config_path),
+    if local_path.is_dir() {
+        let tokenizer_path = local_path.join("tokenizer.json");
+        let onnx_path = resolve_local_onnx_file(local_path, onnx_file)?;
+        let config_path = local_path.join("config.json");
+        let tokenizer_config_path = local_path.join("tokenizer_config.json");
+        let pooling_config_path = local_path.join("1_Pooling/config.json");
+        return LoadedOrtModel::load_from_files(
+            &tokenizer_path,
+            &onnx_path,
+            config_path.is_file().then_some(config_path.as_path()),
+            tokenizer_config_path
+                .is_file()
+                .then_some(tokenizer_config_path.as_path()),
+            pooling_config_path
+                .is_file()
+                .then_some(pooling_config_path.as_path()),
+        );
+    }
+
+    // Fast path: load directly from the local hf-hub cache without any network calls.
+    // If a pre-existing cache is missing external weight sidecars, loading will fail
+    // and we fall through to the Hub path to fetch the complete immutable snapshot.
+    let cache_repo = hf_hub::Cache::new(cache_dir.to_path_buf()).model(model.to_string());
+    let mut cached_load_err = None;
+    if let Some(cached) = resolve_cached_hf_files(&cache_repo, onnx_file) {
+        match LoadedOrtModel::load_from_files(
+            &cached.tokenizer_path,
+            &cached.onnx_path,
+            cached.config_path.as_deref(),
+            cached.tokenizer_config_path.as_deref(),
+            cached.pooling_config_path.as_deref(),
+        ) {
+            Ok(loaded) => return Ok(loaded),
+            Err(err) => {
+                debug!(
+                    model = model,
+                    onnx_path = %cached.onnx_path.display(),
+                    error = %err,
+                    "Cached ORT model failed to load; attempting Hub refresh"
+                );
+                cached_load_err = Some(err);
+            },
+        }
+    }
+
+    std::fs::create_dir_all(cache_dir).with_context(|| {
+        format!(
+            "Failed to create embeddings cache directory {}",
+            cache_dir.display()
+        )
+    })?;
+    let api = hf_hub::api::sync::ApiBuilder::new()
+        .with_cache_dir(cache_dir.to_path_buf())
+        .build()
+        .context("Failed to initialize Hugging Face Hub API client")?;
+    let repo = api.model(model.to_string());
+
+    let files = if let Some(info) = fetch_repo_info_bounded(&repo) {
+        let repo_files: Vec<String> = info.siblings.into_iter().map(|s| s.rfilename).collect();
+        let selected = select_repo_onnx_file(model, onnx_file, &repo_files)?;
+
+        // Pin all downloads (graph, external weight sidecars, tokenizer, configs) to the
+        // same immutable commit SHA so sharded sidecars can never split across snapshots.
+        let pinned_repo = api.repo(hf_hub::Repo::with_revision(
+            model.to_string(),
+            hf_hub::RepoType::Model,
+            info.sha.clone(),
+        ));
+        let onnx_path = pinned_repo.get(&selected).with_context(|| {
+            format!(
+                "Failed to download ONNX file '{}' for ORT model '{}'",
+                selected, model
             )
-        } else {
-            std::fs::create_dir_all(cache_dir).with_context(|| {
+        })?;
+
+        for sidecar in find_external_data_siblings(&selected, &repo_files) {
+            debug!(
+                model = model,
+                onnx_file = %selected,
+                sidecar = %sidecar,
+                revision = %info.sha,
+                "Downloading external ONNX weight sidecar"
+            );
+            pinned_repo.get(&sidecar).with_context(|| {
                 format!(
-                    "Failed to create embeddings cache directory {}",
-                    cache_dir.display()
+                    "Failed to download external ONNX weight file '{}' for ORT model '{}'",
+                    sidecar, model
                 )
             })?;
-            let api = hf_hub::api::sync::ApiBuilder::new()
-                .with_cache_dir(cache_dir.to_path_buf())
-                .build()
-                .context("Failed to initialize Hugging Face Hub API client")?;
-            let repo = api.model(model.to_string());
-            let repo_files: Option<Vec<String>> = match repo.info() {
-                Ok(info) => Some(info.siblings.into_iter().map(|s| s.rfilename).collect()),
-                Err(err) => {
-                    debug!(
-                        model = model,
-                        error = %err,
-                        "Failed to fetch Hugging Face repo metadata; falling back to direct candidate downloads"
-                    );
-                    None
-                },
-            };
+        }
 
-            let (onnx_repo_path, mut onnx_path) = if let Some(ref files) = repo_files {
-                let selected = select_repo_onnx_file(model, onnx_file, files)?;
-                let path = repo.get(&selected).with_context(|| {
-                    format!(
-                        "Failed to download ONNX file '{}' for ORT model '{}'",
-                        selected, model
-                    )
-                })?;
-                (selected, path)
-            } else if let Some(explicit) = onnx_file {
-                let path = repo.get(explicit).with_context(|| {
-                    format!(
-                        "Failed to download configured onnx_file '{}' for ORT model '{}'",
-                        explicit, model
-                    )
-                })?;
-                (explicit.to_string(), path)
-            } else {
-                let mut found = None;
-                let mut last_err = None;
-                for candidate in DEFAULT_ONNX_CANDIDATES {
-                    match repo.get(candidate) {
-                        Ok(path) => {
-                            found = Some((candidate.to_string(), path));
-                            break;
-                        },
-                        Err(err) => {
-                            last_err = Some(err);
-                        },
-                    }
-                }
-                found.ok_or_else(|| {
-                    anyhow!(
-                        "Failed to download ONNX file for '{}' (tried {}): {}. \
-                         If this repository only contains safetensors/PyTorch weights, use an \
-                         ONNX export repository (e.g. 'onnx-community/...') or set \
-                         `embeddings.onnx_file`.",
-                        model,
-                        DEFAULT_ONNX_CANDIDATES.join(", "),
-                        last_err
-                            .map(|e| e.to_string())
-                            .unwrap_or_else(|| "unknown error".to_string())
-                    )
-                })?
-            };
+        let tokenizer_path = pinned_repo.get("tokenizer.json").with_context(|| {
+            format!(
+                "Failed to download tokenizer.json for ORT model '{}'",
+                model
+            )
+        })?;
+        let config_path = pinned_repo.get("config.json").ok();
+        let tokenizer_config_path = pinned_repo.get("tokenizer_config.json").ok();
+        let pooling_config_path = pinned_repo.get("1_Pooling/config.json").ok();
 
-            // Co-download external weight sidecars (e.g. `onnx/model.onnx_data`) into the
-            // same hf-hub snapshot directory before initializing `ort::Session`.
-            let mut sidecar_paths = Vec::new();
-            if let Some(ref files) = repo_files {
-                for sidecar in find_external_data_siblings(&onnx_repo_path, files) {
-                    debug!(
-                        model = model,
-                        onnx_file = %onnx_repo_path,
-                        sidecar = %sidecar,
-                        "Downloading external ONNX weight sidecar"
-                    );
-                    let path = repo.get(&sidecar).with_context(|| {
-                        format!(
-                            "Failed to download external ONNX weight file '{}' for ORT model '{}'",
-                            sidecar, model
-                        )
-                    })?;
-                    sidecar_paths.push(path);
-                }
-            } else {
-                let sidecar = derive_external_data_sidecar(&onnx_repo_path);
-                match repo.get(&sidecar) {
+        // Point the default `main` cache ref at this complete snapshot so subsequent
+        // loads hit the zero-network cache-first fast path.
+        if let Err(err) = cache_repo.create_ref(&info.sha) {
+            debug!(
+                model = model,
+                revision = %info.sha,
+                error = %err,
+                "Failed to update local hf-hub main ref for cached snapshot"
+            );
+        }
+
+        ResolvedModelFiles {
+            tokenizer_path,
+            onnx_path,
+            config_path,
+            tokenizer_config_path,
+            pooling_config_path,
+        }
+    } else if let Some(err) = cached_load_err {
+        return Err(err);
+    } else {
+        // Metadata request failed on a cold cache; fall back to direct candidate downloads
+        // without issuing speculative unbounded sidecar probes.
+        let onnx_path = if let Some(explicit) = onnx_file {
+            repo.get(explicit).with_context(|| {
+                format!(
+                    "Failed to download configured onnx_file '{}' for ORT model '{}'",
+                    explicit, model
+                )
+            })?
+        } else {
+            let mut found = None;
+            let mut last_err = None;
+            for candidate in DEFAULT_ONNX_CANDIDATES {
+                match repo.get(candidate) {
                     Ok(path) => {
-                        debug!(
-                            model = model,
-                            onnx_file = %onnx_repo_path,
-                            sidecar = %sidecar,
-                            "Downloaded external ONNX weight sidecar"
-                        );
-                        sidecar_paths.push(path);
+                        found = Some(path);
+                        break;
                     },
                     Err(err) => {
-                        debug!(
-                            model = model,
-                            onnx_file = %onnx_repo_path,
-                            sidecar = %sidecar,
-                            error = %err,
-                            "No external ONNX weight sidecar found (assuming single-file model)"
-                        );
+                        last_err = Some(err);
                     },
                 }
             }
-
-            // If an older cached `.onnx` snapshot predates a newly downloaded sidecar snapshot,
-            // refresh the `.onnx` file into the latest snapshot so ONNX Runtime finds both
-            // files in the same directory.
-            if sidecar_paths
-                .iter()
-                .any(|sidecar_path| sidecar_path.parent() != onnx_path.parent())
-            {
-                onnx_path = repo.download(&onnx_repo_path).with_context(|| {
-                    format!(
-                        "Failed to refresh ONNX file '{}' into latest snapshot for ORT model '{}'",
-                        onnx_repo_path, model
-                    )
-                })?;
-            }
-
-            let tokenizer_path = repo.get("tokenizer.json").with_context(|| {
-                format!(
-                    "Failed to download tokenizer.json for ORT model '{}'",
-                    model
+            found.ok_or_else(|| {
+                anyhow!(
+                    "Failed to download ONNX file for '{}' (tried {}): {}. \
+                     If this repository only contains safetensors/PyTorch weights, use an \
+                     ONNX export repository (e.g. 'onnx-community/...') or set \
+                     `embeddings.onnx_file`.",
+                    model,
+                    DEFAULT_ONNX_CANDIDATES.join(", "),
+                    last_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "unknown error".to_string())
                 )
-            })?;
-            let config_path = repo.get("config.json").ok();
-            let tokenizer_config_path = repo.get("tokenizer_config.json").ok();
-            let pooling_config_path = repo.get("1_Pooling/config.json").ok();
-            (
-                tokenizer_path,
-                onnx_path,
-                config_path,
-                tokenizer_config_path,
-                pooling_config_path,
-            )
+            })?
         };
+        let tokenizer_path = repo.get("tokenizer.json").with_context(|| {
+            format!(
+                "Failed to download tokenizer.json for ORT model '{}'",
+                model
+            )
+        })?;
+        let config_path = repo.get("config.json").ok();
+        let tokenizer_config_path = repo.get("tokenizer_config.json").ok();
+        let pooling_config_path = repo.get("1_Pooling/config.json").ok();
+        ResolvedModelFiles {
+            tokenizer_path,
+            onnx_path,
+            config_path,
+            tokenizer_config_path,
+            pooling_config_path,
+        }
+    };
 
     LoadedOrtModel::load_from_files(
-        &tokenizer_path,
-        &onnx_path,
-        config_path.as_deref(),
-        tokenizer_config_path.as_deref(),
-        pooling_config_path.as_deref(),
+        &files.tokenizer_path,
+        &files.onnx_path,
+        files.config_path.as_deref(),
+        files.tokenizer_config_path.as_deref(),
+        files.pooling_config_path.as_deref(),
     )
 }
 
@@ -1013,5 +1082,34 @@ mod tests {
             explicit_msg.contains("onnx/encoder_fp16.onnx"),
             "explicit_msg={explicit_msg}"
         );
+    }
+
+    #[test]
+    fn resolve_cached_hf_files_finds_local_snapshot_without_network() {
+        let dir = tempdir().unwrap();
+        let cache_repo =
+            hf_hub::Cache::new(dir.path().to_path_buf()).model("onnx-community/test-embed".into());
+        let sha = "deadbeef1234567890";
+        cache_repo.create_ref(sha).unwrap();
+
+        let snapshot_dir = dir
+            .path()
+            .join("models--onnx-community--test-embed")
+            .join("snapshots")
+            .join(sha);
+        std::fs::create_dir_all(snapshot_dir.join("onnx")).unwrap();
+        std::fs::write(snapshot_dir.join("tokenizer.json"), b"{}").unwrap();
+        std::fs::write(snapshot_dir.join("onnx/model.onnx"), b"").unwrap();
+        std::fs::write(snapshot_dir.join("onnx/model.onnx_data"), b"").unwrap();
+        std::fs::write(snapshot_dir.join("config.json"), b"{}").unwrap();
+
+        let resolved = resolve_cached_hf_files(&cache_repo, None).expect("should hit local cache");
+        assert_eq!(resolved.tokenizer_path, snapshot_dir.join("tokenizer.json"));
+        assert_eq!(resolved.onnx_path, snapshot_dir.join("onnx/model.onnx"));
+        assert_eq!(resolved.config_path, Some(snapshot_dir.join("config.json")));
+        assert!(resolved.tokenizer_config_path.is_none());
+
+        // Missing explicit onnx_file misses local cache.
+        assert!(resolve_cached_hf_files(&cache_repo, Some("onnx/missing.onnx")).is_none());
     }
 }

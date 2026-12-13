@@ -700,6 +700,13 @@ impl AgentCore {
                     if is_mutation { 1.0 } else { 0.6 },
                 );
             }
+            if self.graph_salience_enabled()
+                && let Ok(mut recalled) = self.recalled_graph_hubs.lock()
+                && let Some(feats) = recalled.remove(&key)
+                && let Ok(mut head) = self.graph_salience.lock()
+            {
+                head.train(&feats, true);
+            }
         }
 
         if let Some(payload) = prompt_payload {

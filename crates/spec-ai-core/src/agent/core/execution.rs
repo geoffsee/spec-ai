@@ -541,12 +541,16 @@ impl AgentCore {
         let mut safety_stop = None;
         #[cfg(feature = "openai")]
         let mut tool_validation_retries = 0;
+        let mut step_idx: usize = 0;
+        let mut pending_check_failure = false;
+        let mut readonly_calls_since_check_fail: usize = 0;
         loop {
             if let Err(hit) = safety.record_loop_iteration() {
                 final_response = RunSafetyBudget::safety_response(&hit);
                 finish_reason = Some(hit.finish_reason());
                 break;
             }
+            step_idx = step_idx.saturating_add(1);
 
             if let Some(instructions) = self.take_pending_instructions() {
                 transcript.push_notice(format!(
@@ -580,100 +584,65 @@ impl AgentCore {
             }
             let current_prompt = rendered.prompt.as_str();
 
-            // Generate response using model
-            let generation_config = safety.clamp_generation_config(&self.build_generation_config());
-            if let Err(hit) = safety.record_model_call(current_prompt) {
-                final_response = RunSafetyBudget::safety_response(&hit);
-                finish_reason = Some(hit.finish_reason());
-                break;
+            // Per-step cortex routing: if fast_reasoning + fast_provider + cortex advise
+            // routing are enabled, ask the tinymind router whether this step can run on fast.
+            let step_route_ctx: Option<(Vec<f32>, cortex::ToolLoopRouteDecision)> = if self
+                .profile
+                .fast_reasoning
+                && self.fast_provider.is_some()
+                && self.cortex.as_ref().is_some_and(|c| {
+                    c.mode == crate::config::agent::CortexMode::Advise && c.config.route_with_cortex
+                }) {
+                let step_emb = self
+                    .embed_tool_loop_step(step_idx, state.tool_invocations.last(), current_prompt)
+                    .await;
+                self.cortex
+                    .as_mut()
+                    .and_then(|c| c.decide_tool_loop_route(&step_emb))
+                    .map(|decision| (step_emb, decision))
+            } else {
+                None
+            };
+
+            let use_fast = step_route_ctx.as_ref().is_some_and(|(_, d)| d.use_fast);
+            if let Some((_, decision)) = &step_route_ctx {
+                info!(
+                    target: "agent_cortex",
+                    run_id = %run_id,
+                    step = step_idx,
+                    route = if decision.use_fast { "fast" } else { "main" },
+                    p_fast = decision.probs[0],
+                    p_main = decision.probs[1],
+                    cold_start_probe = decision.cold_start_probe,
+                    "Tool-loop router decision"
+                );
             }
-            let model_timer = Instant::now();
-            // A03: `gen_ai.client.infer` span + duration histogram, token
-            // counters, and error counter for the main provider call.
-            let infer_span = tracing::info_span!(
-                "gen_ai.client.infer",
-                "gen_ai.system" = self.provider.kind().as_str(),
-                "gen_ai.operation.name" = "chat",
-            );
+
+            // Generate response using chosen model (with automatic redo on main if fast
+            // fails with a provider error or invalid/empty tool call).
+            let generation_config = safety.clamp_generation_config(&self.build_generation_config());
             let mut all_images = attachments.to_vec();
             all_images.extend(state.tool_images.iter().cloned());
-            let response_result = self
-                .generate_interactive_response(
+
+            let (response_result, served_by_fast, call_safety_stop) = self
+                .call_model_with_fast_fallback(
                     run_id,
+                    step_idx,
                     current_prompt,
                     &all_images,
                     &generation_config,
+                    safety,
+                    &mut state,
+                    use_fast,
+                    step_route_ctx.as_ref().map(|(e, _)| e.as_slice()),
                 )
-                .instrument(infer_span)
                 .await;
-            self.log_timing("run_step.main_model_call", model_timer);
-            match &response_result {
-                Ok(response) => self.record_response(
-                    self.provider.as_ref(),
-                    self.usage_purpose,
-                    current_prompt,
-                    response,
-                ),
-                Err(_) => crate::agent::usage::record(
-                    &self.persistence,
-                    &self.session_id,
-                    Some(run_id),
-                    self.provider.as_ref(),
-                    self.usage_purpose,
-                    current_prompt,
-                    "",
-                    None,
-                    None,
-                ),
+            if let Some(hit) = call_safety_stop {
+                final_response = RunSafetyBudget::safety_response(&hit);
+                finish_reason = Some(hit.finish_reason());
+                safety_stop = Some(hit);
+                break;
             }
-            match &response_result {
-                Ok(response) => {
-                    if let Some(u) = &response.usage {
-                        crate::agent::telemetry::record_llm_tokens(
-                            self.provider.kind().as_str(),
-                            u.prompt_tokens as u64,
-                            u.completion_tokens as u64,
-                            u.cached_tokens as u64,
-                        );
-                    }
-                    if let Some(reason) = &response.finish_reason {
-                        spec_ai_otel::instrument::record_counter(
-                            "gen_ai.finish_reason",
-                            1,
-                            &[spec_ai_otel::KeyValue::new(
-                                "finish_reason",
-                                reason
-                                    .split('(')
-                                    .next()
-                                    .unwrap_or(reason)
-                                    .trim()
-                                    .to_string(),
-                            )],
-                        );
-                    }
-                },
-                Err(_) => {
-                    crate::agent::telemetry::record_llm_error(
-                        self.provider.kind().as_str(),
-                        "request",
-                    );
-                },
-            }
-            spec_ai_otel::instrument::record_histogram(
-                "gen_ai.client.infer.duration",
-                model_timer.elapsed().as_secs_f64() * 1000.0,
-                &[
-                    spec_ai_otel::KeyValue::new("gen_ai.system", self.provider.kind().as_str()),
-                    spec_ai_otel::KeyValue::new(
-                        "outcome",
-                        if response_result.is_ok() {
-                            "success"
-                        } else {
-                            "error"
-                        },
-                    ),
-                ],
-            );
             let response = match response_result {
                 Ok(response) => response,
                 Err(error) => {
@@ -690,7 +659,7 @@ impl AgentCore {
                         );
                         // Never parse or execute the provider's failed_generation.
                         // A fresh call uses the same approval and safety checks.
-                        transcript.push_notice(Self::TOOL_USE_FAILED_NUDGE);
+                        transcript.push_notice(self.format_tool_use_failed_nudge());
                         continue;
                     }
                     let mut cortex_outcome = state.cortex_outcome;
@@ -705,9 +674,10 @@ impl AgentCore {
                 },
             };
 
-            // Accumulate usage
-            if let Err(hit) =
-                self.record_turn_usage(safety, &mut state.accumulated_usage, response.usage)
+            // Accumulate usage (already accumulated for accepted fast calls above).
+            if !served_by_fast
+                && let Err(hit) =
+                    self.record_turn_usage(safety, &mut state.accumulated_usage, response.usage)
             {
                 final_response = RunSafetyBudget::safety_response(&hit);
                 finish_reason = Some(hit.finish_reason());
@@ -759,6 +729,11 @@ impl AgentCore {
                     .is_some_and(|g| g.requires_tool && !g.satisfied && !state.approval_denied);
 
                 if is_complete && !goal_needs_tool {
+                    self.train_fast_step_if_active(
+                        served_by_fast,
+                        step_route_ctx.as_ref().map(|(e, _)| e.as_slice()),
+                        0,
+                    );
                     // A37: completion without tools.
                     spec_ai_otel::instrument::record_counter(
                         "agent.loop.early_terminate",
@@ -777,7 +752,8 @@ impl AgentCore {
                     sdk_tool_calls.len() as u64,
                     &[spec_ai_otel::KeyValue::new("outcome", "requested")],
                 );
-                if let Some(hit) = self
+                let invocations_before = state.tool_invocations.len();
+                let tool_hit = self
                     .process_sdk_tool_calls(
                         run_id,
                         sdk_tool_calls,
@@ -786,13 +762,44 @@ impl AgentCore {
                         safety,
                         &mut state,
                     )
-                    .await
+                    .await;
+                if served_by_fast
+                    && let Some((ref step_emb, _)) = step_route_ctx
+                    && let Some(cortex) = self.cortex.as_mut()
                 {
+                    // Treat non-shell tool errors (e.g. file_edit mismatch, bad rg regex,
+                    // missing path) as a fast-model failure -> label main (1). Legitimate
+                    // non-zero shell exits (cargo test / clippy failures) are valid calls.
+                    let had_model_tool_error = state.tool_invocations[invocations_before..]
+                        .iter()
+                        .any(|inv| !inv.success && inv.name != "shell");
+                    let label = usize::from(had_model_tool_error);
+                    info!(
+                        target: "agent_cortex",
+                        run_id = %run_id,
+                        step = step_idx,
+                        route_label = label,
+                        had_model_tool_error,
+                        "Trained tool-loop router from fast-model tool execution"
+                    );
+                    cortex.train_tool_loop_route(step_emb, label);
+                }
+                if let Some(hit) = tool_hit {
                     final_response = RunSafetyBudget::safety_response(&hit);
                     finish_reason = Some(hit.finish_reason());
                     safety_stop = Some(hit);
                     break;
                 }
+
+                // Track post-failure read/search thrashing: if a cargo/test/clippy
+                // shell check failed and the model runs 4 consecutive read-only
+                // calls without editing any file, inject a concise edit-progress hint.
+                Self::update_read_thrash_hint(
+                    &state.tool_invocations[invocations_before..],
+                    &mut pending_check_failure,
+                    &mut readonly_calls_since_check_fail,
+                    &mut transcript,
+                );
 
                 let goal_completed = state.goal_context.as_ref().is_some_and(|goal| {
                     goal.requires_tool
@@ -1301,7 +1308,7 @@ impl AgentCore {
     }
 
     #[cfg(feature = "openai")]
-    const MAX_TOOL_USE_RETRIES: usize = 2;
+    const MAX_TOOL_USE_RETRIES: usize = 4;
 
     #[cfg(feature = "openai")]
     const TOOL_USE_FAILED_NUDGE: &'static str = "\n\nTOOL_VALIDATION_ERROR: The provider rejected \
@@ -1310,6 +1317,21 @@ impl AgentCore {
         valid, properly escaped JSON (for large edits, prefer file_write instead of a large \
         file_edit payload). Do not invent tools, namespaces, or dotted method names. Correct the \
         call and continue the user's task.";
+
+    #[cfg(feature = "openai")]
+    fn format_tool_use_failed_nudge(&self) -> String {
+        let mut names = self.tool_registry.list();
+        names.sort();
+        if names.is_empty() {
+            Self::TOOL_USE_FAILED_NUDGE.to_string()
+        } else {
+            format!(
+                "{} Available tool names: {}.",
+                Self::TOOL_USE_FAILED_NUDGE,
+                names.join(", ")
+            )
+        }
+    }
 
     #[cfg(feature = "openai")]
     fn is_tool_validation_error(error: &anyhow::Error) -> bool {
@@ -1327,16 +1349,329 @@ impl AgentCore {
             })
     }
 
+    fn train_fast_step_if_active(
+        &mut self,
+        served_by_fast: bool,
+        step_emb: Option<&[f32]>,
+        label: usize,
+    ) {
+        if !served_by_fast {
+            return;
+        }
+        let Some(emb) = step_emb else {
+            return;
+        };
+        if let Some(cortex) = self.cortex.as_mut() {
+            cortex.train_tool_loop_route(emb, label);
+        }
+    }
+
+    fn update_read_thrash_hint(
+        new_invocations: &[ToolInvocation],
+        pending_check_failure: &mut bool,
+        readonly_calls_since_check_fail: &mut usize,
+        transcript: &mut pruning::ToolLoopTranscript,
+    ) {
+        if new_invocations.is_empty() {
+            return;
+        }
+        let edited = new_invocations
+            .iter()
+            .any(|inv| inv.success && matches!(inv.name.as_str(), "file_edit" | "file_write"));
+        if edited {
+            *pending_check_failure = false;
+            *readonly_calls_since_check_fail = 0;
+            return;
+        }
+        let check_failed = new_invocations.iter().any(Self::is_failed_shell_check);
+        if check_failed {
+            *pending_check_failure = true;
+            *readonly_calls_since_check_fail = 0;
+            return;
+        }
+        let all_readonly = new_invocations.iter().all(|inv| {
+            matches!(
+                inv.name.as_str(),
+                "file_read" | "rg" | "list_files" | "glob" | "find_files"
+            )
+        });
+        if !*pending_check_failure || !all_readonly {
+            return;
+        }
+        *readonly_calls_since_check_fail += new_invocations.len();
+        if *readonly_calls_since_check_fail >= 4 {
+            transcript.push_notice(
+                "\n\nEDIT_PROGRESS_HINT: You have run multiple consecutive read/search calls since the last failing check without editing any file. Apply a targeted file_edit (or file_write) to fix the reported error/warning, then re-run the check.",
+            );
+            *readonly_calls_since_check_fail = 0;
+        }
+    }
+
+    fn is_failed_shell_check(inv: &ToolInvocation) -> bool {
+        if inv.name != "shell" {
+            return false;
+        }
+        if !inv.success {
+            return true;
+        }
+        inv.output.as_deref().is_some_and(|out| {
+            out.contains("error[")
+                || out.contains("error:")
+                || out.contains("test result: FAILED")
+                || out.contains("could not compile")
+                || out.contains("exited with status")
+        })
+    }
+
+    fn record_model_call_telemetry(
+        &self,
+        run_id: &str,
+        provider: &dyn ModelProvider,
+        prompt: &str,
+        attempt: &Result<crate::agent::model::ModelResponse>,
+        duration_ms: f64,
+    ) {
+        let provider_kind = provider.kind().as_str();
+        match attempt {
+            Ok(response) => {
+                self.record_response(provider, self.usage_purpose, prompt, response);
+                if let Some(u) = &response.usage {
+                    crate::agent::telemetry::record_llm_tokens(
+                        provider_kind,
+                        u.prompt_tokens as u64,
+                        u.completion_tokens as u64,
+                        u.cached_tokens as u64,
+                    );
+                }
+                if let Some(reason) = &response.finish_reason {
+                    let label = reason
+                        .split('(')
+                        .next()
+                        .unwrap_or(reason)
+                        .trim()
+                        .to_string();
+                    spec_ai_otel::instrument::record_counter(
+                        "gen_ai.finish_reason",
+                        1,
+                        &[spec_ai_otel::KeyValue::new("finish_reason", label)],
+                    );
+                }
+            },
+            Err(_) => {
+                crate::agent::usage::record(
+                    &self.persistence,
+                    &self.session_id,
+                    Some(run_id),
+                    provider,
+                    self.usage_purpose,
+                    prompt,
+                    "",
+                    None,
+                    None,
+                );
+                crate::agent::telemetry::record_llm_error(provider_kind, "request");
+            },
+        }
+        spec_ai_otel::instrument::record_histogram(
+            "gen_ai.client.infer.duration",
+            duration_ms,
+            &[
+                spec_ai_otel::KeyValue::new("gen_ai.system", provider_kind),
+                spec_ai_otel::KeyValue::new(
+                    "outcome",
+                    if attempt.is_ok() { "success" } else { "error" },
+                ),
+            ],
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_model_with_fast_fallback(
+        &mut self,
+        run_id: &str,
+        step_idx: usize,
+        current_prompt: &str,
+        all_images: &[ImageAttachment],
+        generation_config: &GenerationConfig,
+        safety: &RunSafetyBudget,
+        state: &mut ModelLoopState,
+        mut use_fast: bool,
+        step_emb: Option<&[f32]>,
+    ) -> (
+        Result<crate::agent::model::ModelResponse>,
+        bool,
+        Option<SafetyLimitHit>,
+    ) {
+        loop {
+            if let Err(hit) = safety.record_model_call(current_prompt) {
+                return (Err(anyhow::anyhow!("safety_limit_hit")), false, Some(hit));
+            }
+            let active_provider: Arc<dyn ModelProvider> = if use_fast {
+                self.fast_provider
+                    .clone()
+                    .unwrap_or_else(|| self.provider.clone())
+            } else {
+                self.provider.clone()
+            };
+            let model_timer = Instant::now();
+            let infer_span = tracing::info_span!(
+                "gen_ai.client.infer",
+                "gen_ai.system" = active_provider.kind().as_str(),
+                "gen_ai.operation.name" = "chat",
+            );
+            let attempt = self
+                .generate_interactive_response(
+                    active_provider.as_ref(),
+                    run_id,
+                    current_prompt,
+                    all_images,
+                    generation_config,
+                )
+                .instrument(infer_span)
+                .await;
+            let stage = if use_fast {
+                "run_step.fast_model_call"
+            } else {
+                "run_step.main_model_call"
+            };
+            self.log_timing(stage, model_timer);
+            self.record_model_call_telemetry(
+                run_id,
+                active_provider.as_ref(),
+                current_prompt,
+                &attempt,
+                model_timer.elapsed().as_secs_f64() * 1000.0,
+            );
+
+            if !use_fast {
+                return (attempt, false, None);
+            }
+            let redo_reason = match &attempt {
+                Err(_) => Some("provider_error"),
+                Ok(resp) => {
+                    if let Err(hit) = self.record_turn_usage(
+                        safety,
+                        &mut state.accumulated_usage,
+                        resp.usage.clone(),
+                    ) {
+                        return (Err(anyhow::anyhow!("safety_limit_hit")), false, Some(hit));
+                    }
+                    self.fast_reply_needs_main_redo(resp, state)
+                },
+            };
+            let Some(reason) = redo_reason else {
+                return (attempt, true, None);
+            };
+            info!(
+                target: "agent_cortex",
+                run_id = %run_id,
+                step = step_idx,
+                fast_redo = true,
+                reason = reason,
+                "Fast model call invalid or failed; redoing on main and training route=main"
+            );
+            self.train_fast_step_if_active(true, step_emb, 1);
+            use_fast = false;
+        }
+    }
+
+    /// Build a per-step feature embedding describing the current tool-loop state
+    /// so `TinymindRouteHead` can distinguish routine reads from complex edits/repairs.
+    async fn embed_tool_loop_step(
+        &self,
+        step_idx: usize,
+        last_tool: Option<&ToolInvocation>,
+        current_prompt: &str,
+    ) -> Vec<f32> {
+        let summary = if let Some(inv) = last_tool {
+            let detail = inv.error.as_deref().or(inv.output.as_deref()).unwrap_or("");
+            let snippet: String = detail.chars().take(240).collect();
+            format!(
+                "step={} prev_tool={} ok={} detail={}",
+                step_idx, inv.name, inv.success, snippet
+            )
+        } else {
+            let tail: String = current_prompt
+                .chars()
+                .rev()
+                .take(240)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            format!("step={} initial prompt={}", step_idx, tail)
+        };
+
+        if let Some(ref client) = self.embeddings_client
+            && let Ok(vec) = client.embed(&summary).await
+            && !vec.is_empty()
+        {
+            return vec;
+        }
+
+        // Deterministic 64d FNV-1a token-hash fallback when no embedding backend is active.
+        let mut vec = vec![0.0f32; 64];
+        for token in summary.split_whitespace() {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in token.as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            let idx = (h as usize) % vec.len();
+            vec[idx] += if (h >> 63) == 0 { 1.0 } else { -1.0 };
+        }
+        vec
+    }
+
+    /// Check whether a fast-model response should be immediately redone on `main`
+    /// before executing any tools.
+    fn fast_reply_needs_main_redo(
+        &self,
+        response: &crate::agent::model::ModelResponse,
+        state: &ModelLoopState,
+    ) -> Option<&'static str> {
+        let tool_calls = response.tool_calls.as_deref().unwrap_or(&[]);
+        if tool_calls.is_empty() {
+            let goal_needs_tool = state
+                .goal_context
+                .as_ref()
+                .is_some_and(|g| g.requires_tool && !g.satisfied && !state.approval_denied);
+            if goal_needs_tool {
+                return Some("missing_required_tool_call");
+            }
+            if response.content.trim().is_empty() {
+                return Some("empty_response");
+            }
+            return None;
+        }
+        for tc in tool_calls {
+            if !self.tool_registry.has(&tc.function_name) {
+                return Some("unknown_tool");
+            }
+            let resolved = self.resolve_tool_args_for_working_dir(&tc.function_name, &tc.arguments);
+            if state
+                .retry_guard
+                .check_blocked(&tc.function_name, resolved.as_ref())
+                .is_some()
+                || RetryLoopGuard::validate_before_call(&tc.function_name, resolved.as_ref())
+                    .is_some()
+            {
+                return Some("invalid_or_blocked_tool_args");
+            }
+        }
+        None
+    }
+
     async fn generate_interactive_response(
         &self,
+        provider: &dyn ModelProvider,
         run_id: &str,
         prompt: &str,
         attachments: &[ImageAttachment],
         config: &GenerationConfig,
     ) -> Result<crate::agent::model::ModelResponse> {
         if self.event_sender.is_none() {
-            return self
-                .provider
+            return provider
                 .generate_with_attachments(prompt, attachments, config)
                 .await;
         }
@@ -1344,9 +1679,7 @@ impl AgentCore {
             run_id: run_id.into(),
         });
         let (tx, mut rx) = mpsc::channel(32);
-        let generation = self
-            .provider
-            .generate_with_deltas(prompt, attachments, config, tx);
+        let generation = provider.generate_with_deltas(prompt, attachments, config, tx);
         tokio::pin!(generation);
         loop {
             tokio::select! {
@@ -1506,7 +1839,7 @@ impl AgentCore {
                             error = %error,
                             "Provider returned tool_use_failed starting stream; retrying with format-repair nudge"
                         );
-                        prompt.push_str(Self::TOOL_USE_FAILED_NUDGE);
+                        prompt.push_str(&self.format_tool_use_failed_nudge());
                         continue;
                     }
                     self.finish_cortex_turn(

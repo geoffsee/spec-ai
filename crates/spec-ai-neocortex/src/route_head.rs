@@ -89,6 +89,7 @@ pub struct RouteHeadSnapshot {
 pub struct TinymindRouteHead {
     config: RouteHeadConfig,
     dense: Box<DenseHead<f32, ROUTE_DIM, ROUTE_CLASSES>>,
+    dense_counts: [u32; ROUTE_CLASSES],
     prototype: Box<PrototypeHead<f32, ROUTE_DIM, ROUTE_CLASSES>>,
     overflow_projection: SparseProjection,
 }
@@ -103,6 +104,7 @@ impl TinymindRouteHead {
         Self {
             config,
             dense: Box::new(DenseHead::<f32, ROUTE_DIM, ROUTE_CLASSES>::new()),
+            dense_counts: [0; ROUTE_CLASSES],
             prototype,
             overflow_projection: SparseProjection::new(ROUTE_EMBED_DIM, seed ^ 0x71A1_0001),
         }
@@ -111,6 +113,25 @@ impl TinymindRouteHead {
     /// Active head configuration.
     pub fn config(&self) -> &RouteHeadConfig {
         &self.config
+    }
+
+    /// Per-class observed training counts `[fast_count, main_count]`.
+    pub fn class_counts(&self) -> [u32; ROUTE_CLASSES] {
+        match self.config.kind {
+            RouteHeadKind::TinymindPrototype => [
+                u32::from(self.prototype.count(0)),
+                u32::from(self.prototype.count(1)),
+            ],
+            RouteHeadKind::TinymindDense => self.dense_counts,
+            RouteHeadKind::SnnLinear => [0, 0],
+        }
+    }
+
+    /// Whether the active routing head has observed at least one training
+    /// example for both classes (`0 = fast` and `1 = main`).
+    pub fn has_both_classes(&self) -> bool {
+        let counts = self.class_counts();
+        counts[0] > 0 && counts[1] > 0
     }
 
     /// Encode a variable-length input embedding + SNN scalar telemetry into a
@@ -236,6 +257,7 @@ impl TinymindRouteHead {
             }
         }
         self.dense.train_class(features, route, lr, None);
+        self.dense_counts[route] = self.dense_counts[route].saturating_add(1);
     }
 
     /// Capture serializable state for `.cortex.zst` persistence.

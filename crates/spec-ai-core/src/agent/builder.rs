@@ -325,17 +325,23 @@ impl AgentBuilder {
         let fast_provider = if profile.fast_reasoning {
             match (&profile.fast_model_provider, &profile.fast_model_name) {
                 (Some(provider_name), Some(model_name)) => {
-                    let fast_config = ModelConfig {
+                    let mut fast_app_config = self.config.clone().unwrap_or_default();
+                    let inherited_key = if fast_app_config.model.provider == *provider_name {
+                        fast_app_config.model.api_key_source.clone()
+                    } else {
+                        None
+                    };
+                    fast_app_config.model = ModelConfig {
                         provider: provider_name.clone(),
                         model_name: Some(model_name.clone()),
                         code_model: None,
                         embeddings_model: None,
-                        api_key_source: None,
+                        api_key_source: inherited_key,
                         temperature: profile.fast_model_temperature,
                         default_effort: None,
                         effort_routes: Default::default(),
                     };
-                    match create_provider(&fast_config) {
+                    match create_provider_with_tools(&fast_app_config, &tool_registry) {
                         Ok(provider) => Some(provider),
                         Err(err) => {
                             warn!(

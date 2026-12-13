@@ -94,6 +94,26 @@ pub trait CortexBackend: Send {
     }
     /// Restore persisted Knowledge Graph salience weights, if supported.
     fn restore_graph_salience(&mut self, _snap: spec_ai_neocortex::GraphSalienceSnapshot) {}
+    /// Lightweight per-step routing prediction directly on the routing head.
+    fn predict_step_route(
+        &self,
+        _input: &[f32],
+        _novelty: f32,
+        _population_rate_hz: f32,
+        _active_fraction: f32,
+    ) -> ([f32; 2], [u32; 2]) {
+        ([0.5, 0.5], [0, 0])
+    }
+    /// Lightweight per-step supervised routing update directly on the routing head.
+    fn train_step_route(
+        &mut self,
+        _input: &[f32],
+        _novelty: f32,
+        _population_rate_hz: f32,
+        _active_fraction: f32,
+        _route: usize,
+    ) {
+    }
 }
 impl CortexBackend for CortexObserver {
     fn observe(&mut self, input: &[f32]) -> CortexSignals {
@@ -113,6 +133,25 @@ impl CortexBackend for CortexObserver {
     }
     fn restore_graph_salience(&mut self, snap: spec_ai_neocortex::GraphSalienceSnapshot) {
         self.restore_graph_salience(snap);
+    }
+    fn predict_step_route(
+        &self,
+        input: &[f32],
+        novelty: f32,
+        population_rate_hz: f32,
+        active_fraction: f32,
+    ) -> ([f32; 2], [u32; 2]) {
+        self.predict_route_for_embedding(input, novelty, population_rate_hz, active_fraction)
+    }
+    fn train_step_route(
+        &mut self,
+        input: &[f32],
+        novelty: f32,
+        population_rate_hz: f32,
+        active_fraction: f32,
+        route: usize,
+    ) {
+        self.train_route_for_embedding(input, novelty, population_rate_hz, active_fraction, route);
     }
 }
 
@@ -210,7 +249,19 @@ pub struct CortexSidecar {
     snapshot: Option<PathBuf>,
     pending_salience: Option<spec_ai_neocortex::GraphSalienceSnapshot>,
     turns: usize,
+    tool_loop_calls: usize,
     turn_span: tracing::Span,
+}
+
+/// Per-call routing decision for the tool loop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToolLoopRouteDecision {
+    /// Whether to dispatch this LLM call to the fast model.
+    pub use_fast: bool,
+    /// Predicted `[P(fast), P(main)]` probabilities.
+    pub probs: [f32; 2],
+    /// Whether the decision came from cold-start exploration (before both classes were seen).
+    pub cold_start_probe: bool,
 }
 
 impl CortexSidecar {
@@ -277,7 +328,79 @@ impl CortexSidecar {
             snapshot: None,
             pending_salience: None,
             turns: 0,
+            tool_loop_calls: 0,
             turn_span: tracing::Span::none(),
+        }
+    }
+
+    /// Decide whether the next tool-loop LLM call should use the fast model (`0`)
+    /// or the main model (`1`). Returns `None` when cortex routing is disabled.
+    pub fn decide_tool_loop_route(
+        &mut self,
+        step_embedding: &[f32],
+    ) -> Option<ToolLoopRouteDecision> {
+        if self.mode != CortexMode::Advise || !self.config.route_with_cortex {
+            return None;
+        }
+        self.tool_loop_calls = self.tool_loop_calls.saturating_add(1);
+        let (probs, counts) = self
+            .backend
+            .lock()
+            .ok()
+            .map(|b| {
+                b.predict_step_route(
+                    step_embedding,
+                    self.last_signals.novelty,
+                    self.last_signals.population_rate_hz,
+                    self.last_signals.active_fraction,
+                )
+            })
+            .unwrap_or(([0.5, 0.5], [0, 0]));
+
+        let has_both = counts[0] > 0 && counts[1] > 0;
+        if !has_both {
+            // If fast has succeeded >= 8 consecutive times with zero failures,
+            // exit 1-in-4 probing and use fast until a failure teaches the main boundary.
+            if counts[0] >= 8 && counts[1] == 0 {
+                return Some(ToolLoopRouteDecision {
+                    use_fast: true,
+                    probs,
+                    cold_start_probe: false,
+                });
+            }
+            // Cold-start exploration: send every 4th call to fast so the router
+            // observes both outcomes before switching to learned routing.
+            let use_fast = self.tool_loop_calls % 4 == 0;
+            return Some(ToolLoopRouteDecision {
+                use_fast,
+                probs,
+                cold_start_probe: true,
+            });
+        }
+
+        let threshold = self.config.route_confidence.clamp(0.5, 0.99);
+        let use_fast = probs[0].is_finite() && probs[0] >= threshold;
+        Some(ToolLoopRouteDecision {
+            use_fast,
+            probs,
+            cold_start_probe: false,
+        })
+    }
+
+    /// Apply immediate online supervised feedback (`0 = fast`, `1 = main`) for
+    /// a tool-loop step embedding.
+    pub fn train_tool_loop_route(&mut self, step_embedding: &[f32], route: usize) {
+        if self.mode != CortexMode::Advise || !self.config.route_with_cortex {
+            return;
+        }
+        if let Ok(mut b) = self.backend.lock() {
+            b.train_step_route(
+                step_embedding,
+                self.last_signals.novelty,
+                self.last_signals.population_rate_hz,
+                self.last_signals.active_fraction,
+                route,
+            );
         }
     }
 
@@ -942,5 +1065,62 @@ mod tests {
         assert!(is_correction("No, that's wrong", Some("question")));
         assert!(is_correction("question", Some("question")));
         assert!(!is_correction("Thanks, now explain more", Some("question")));
+    }
+
+    #[test]
+    fn tool_loop_router_explores_every_fourth_call_then_routes_by_confidence() {
+        let mut config = CortexConfig {
+            route_with_cortex: false,
+            route_confidence: 0.65,
+            ..Default::default()
+        };
+        let observer = CortexObserver::new(config.observer.clone()).unwrap();
+        let mut disabled =
+            CortexSidecar::with_backend(CortexMode::Advise, config.clone(), Box::new(observer));
+        assert_eq!(disabled.decide_tool_loop_route(&[1.0, 0.0, 0.0, 0.0]), None);
+
+        config.route_with_cortex = true;
+        let observer = CortexObserver::new(config.observer.clone()).unwrap();
+        let mut sidecar =
+            CortexSidecar::with_backend(CortexMode::Advise, config, Box::new(observer));
+        let fast_emb = vec![1.0, 0.0, 0.0, 0.0];
+        let main_emb = vec![0.0, 1.0, 0.0, 0.0];
+
+        // Cold start: calls 1..3 go to main, call 4 probes fast.
+        for call in 1..=4 {
+            let d = sidecar.decide_tool_loop_route(&fast_emb).unwrap();
+            assert!(d.cold_start_probe, "call {call} should be cold_start_probe");
+            assert_eq!(d.use_fast, call == 4, "call {call} fast decision mismatch");
+        }
+
+        // After 8 consecutive fast successes with zero failures, exit probing and route fast.
+        for _ in 0..8 {
+            sidecar.train_tool_loop_route(&fast_emb, 0);
+        }
+        let d_unopposed = sidecar.decide_tool_loop_route(&fast_emb).unwrap();
+        assert!(!d_unopposed.cold_start_probe);
+        assert!(
+            d_unopposed.use_fast,
+            "8 fast successes with 0 failures should route fast"
+        );
+
+        // Once a main failure is observed, both classes are active and PrototypeHead discriminates.
+        sidecar.train_tool_loop_route(&main_emb, 1);
+
+        let d_fast = sidecar.decide_tool_loop_route(&fast_emb).unwrap();
+        assert!(!d_fast.cold_start_probe);
+        assert!(
+            d_fast.use_fast,
+            "expected fast_emb to route fast, probs={:?}",
+            d_fast.probs
+        );
+
+        let d_main = sidecar.decide_tool_loop_route(&main_emb).unwrap();
+        assert!(!d_main.cold_start_probe);
+        assert!(
+            !d_main.use_fast,
+            "expected main_emb to route main, probs={:?}",
+            d_main.probs
+        );
     }
 }

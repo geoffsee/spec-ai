@@ -90,7 +90,7 @@ impl ModelProvider for ValidationFailureProvider {
 async fn tool_validation_recovery_is_bounded_and_budgeted() {
     for (failures, code, budget, expected_calls, success) in [
         (2, "tool_use_failed", 10, 3, true),
-        (10, "tool_use_failed", 10, 3, false),
+        (10, "tool_use_failed", 10, 5, false),
         (10, "invalid_api_key", 10, 1, false),
         (10, "tool_use_failed", 1, 1, true),
     ] {
@@ -278,16 +278,16 @@ async fn groq_tool_use_failed_retries_non_streaming_and_streaming_paths() {
     assert_eq!(text, "Stream recovered.");
     assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
 
-    // Streaming path stops retrying after 2 retries (3 total attempts).
+    // Streaming path stops retrying after 4 retries (5 total attempts).
     let (mut agent, _dir) = create_test_agent("groq-stream-retry-exhausted");
     let provider = Arc::new(GroqToolUseFailureProvider {
         calls: std::sync::atomic::AtomicUsize::new(0),
-        failures: 5,
+        failures: 6,
         wrap_context: false,
     });
     agent.provider = provider.clone();
     assert!(agent.run_step_streaming("Edit file").await.is_err());
-    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 5);
 }
 
 #[async_trait]

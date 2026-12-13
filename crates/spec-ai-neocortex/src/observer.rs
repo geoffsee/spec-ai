@@ -519,6 +519,50 @@ impl CortexObserver {
         }
     }
 
+    /// Lightweight per-step routing prediction directly on the `tinymind` head
+    /// without running a full SNN tick. Returns `([P(fast), P(main)], [fast_count, main_count])`.
+    pub fn predict_route_for_embedding(
+        &self,
+        input: &[f32],
+        novelty: f32,
+        population_rate_hz: f32,
+        active_fraction: f32,
+    ) -> ([f32; ROUTE_CLASSES], [u32; ROUTE_CLASSES]) {
+        if self.config.route_head.kind == RouteHeadKind::SnnLinear
+            || self.config.num_routes != ROUTE_CLASSES
+        {
+            return ([0.5, 0.5], [0, 0]);
+        }
+        let features =
+            self.route_head
+                .encode_features(input, novelty, population_rate_hz, active_fraction);
+        (
+            self.route_head.predict_proba(&features),
+            self.route_head.class_counts(),
+        )
+    }
+
+    /// Lightweight per-step supervised online update directly on the `tinymind` head.
+    pub fn train_route_for_embedding(
+        &mut self,
+        input: &[f32],
+        novelty: f32,
+        population_rate_hz: f32,
+        active_fraction: f32,
+        route: usize,
+    ) {
+        if self.config.route_head.kind == RouteHeadKind::SnnLinear
+            || self.config.num_routes != ROUTE_CLASSES
+            || route >= ROUTE_CLASSES
+        {
+            return;
+        }
+        let features =
+            self.route_head
+                .encode_features(input, novelty, population_rate_hz, active_fraction);
+        self.route_head.train(&features, route);
+    }
+
     /// Scalar reinforcement in `[-1, 1]` for the most recent observation.
     pub fn reward(&mut self, reward: f32) {
         let _span =

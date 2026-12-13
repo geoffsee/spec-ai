@@ -470,6 +470,29 @@ tool_success = 0.4
     }
 
     #[test]
+    fn cortex_route_head_defaults_to_tinymind_prototype_and_switches_to_snn_linear() {
+        use spec_ai_neocortex::RouteHeadKind;
+
+        let default_cortex = CortexConfig::default();
+        assert_eq!(
+            default_cortex.observer.route_head.kind,
+            RouteHeadKind::TinymindPrototype
+        );
+
+        let switched: AgentProfile = toml::from_str(
+            r#"
+[cortex.observer.route_head]
+kind = "snn_linear"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            switched.cortex.unwrap().observer.route_head.kind,
+            RouteHeadKind::SnnLinear
+        );
+    }
+
+    #[test]
     fn test_default_agent_profile() {
         let profile = AgentProfile::default();
         assert_eq!(profile.memory_k, 10);

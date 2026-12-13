@@ -29,11 +29,11 @@ pub const ROUTE_CLASSES: usize = 2;
 #[serde(rename_all = "snake_case")]
 pub enum RouteHeadKind {
     /// Legacy linear readout over SNN L5 excitatory spike counts (`OnlineDecoder`).
-    #[default]
     SnnLinear,
     /// `tinymind::head::DenseHead<f32, 260, 2>` with fused SGD + softmax cross-entropy.
     TinymindDense,
     /// `tinymind::head::PrototypeHead<f32, 260, 2>` (EMA nearest-class-mean centroids).
+    #[default]
     TinymindPrototype,
 }
 
@@ -62,7 +62,7 @@ pub struct RouteHeadConfig {
 impl Default for RouteHeadConfig {
     fn default() -> Self {
         Self {
-            kind: RouteHeadKind::SnnLinear,
+            kind: RouteHeadKind::TinymindPrototype,
             learning_rate: 0.3,
             weight_decay: 0.001,
             class_weights: [1.0, 1.0],

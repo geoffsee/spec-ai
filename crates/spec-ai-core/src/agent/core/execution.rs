@@ -1,6 +1,121 @@
 use super::*;
 use crate::agent::model::ToolCall;
+use std::collections::HashMap;
 use tracing::Instrument;
+
+/// Number of identical failed `rg` or `file_edit` calls allowed before the
+/// retry-loop guard stops further identical retries and forces a change of approach.
+const MAX_IDENTICAL_FAILED_RETRIES: usize = 2;
+
+/// Tracks identical failed `rg` and `file_edit` calls within a single turn to
+/// stop runaway retry loops before they waste tokens.
+#[derive(Default)]
+struct RetryLoopGuard {
+    failed_counts: HashMap<String, usize>,
+}
+
+impl RetryLoopGuard {
+    fn is_guarded_tool(tool_name: &str) -> bool {
+        matches!(tool_name, "rg" | "file_edit")
+    }
+
+    fn canonical_key(tool_name: &str, args: &Value) -> String {
+        let canonical = canonicalize_json(args);
+        let serialized = serde_json::to_string(&canonical).unwrap_or_else(|_| args.to_string());
+        let hash = blake3::hash(serialized.as_bytes()).to_hex().to_string();
+        format!("{tool_name}:{hash}")
+    }
+
+    fn change_approach_hint(tool_name: &str) -> &'static str {
+        match tool_name {
+            "rg" => {
+                "Change approach: escape regex metacharacters, pass fixed_strings=true for literal text, simplify the pattern, or read the file directly with file_read."
+            },
+            "file_edit" => {
+                "Change approach: re-read the file with file_read to verify exact lines, include more unique surrounding context, or rewrite the file with file_write."
+            },
+            _ => "Change approach instead of retrying the same arguments.",
+        }
+    }
+
+    /// Rejects empty or missing `rg` patterns before invoking the tool.
+    fn validate_before_call(tool_name: &str, args: &Value) -> Option<String> {
+        if tool_name != "rg" {
+            return None;
+        }
+        let pattern = args.get("pattern").and_then(Value::as_str);
+        match pattern {
+            Some(pat) if !pat.trim().is_empty() => None,
+            _ => Some(
+                "rg rejected before execution: 'pattern' must be a non-empty string. Provide a concrete search pattern (or fixed_strings=true for literal text), or use file_read / glob instead."
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// Returns a stop-and-change-approach error if an identical `rg` or `file_edit`
+    /// call has already failed `MAX_IDENTICAL_FAILED_RETRIES` times in this turn.
+    fn check_blocked(&self, tool_name: &str, args: &Value) -> Option<String> {
+        if !Self::is_guarded_tool(tool_name) {
+            return None;
+        }
+        let key = Self::canonical_key(tool_name, args);
+        let count = self.failed_counts.get(&key).copied().unwrap_or(0);
+        if count >= MAX_IDENTICAL_FAILED_RETRIES {
+            Some(format!(
+                "RETRY_LOOP_STOPPED: Identical '{tool_name}' call already failed {count} times with the same arguments. Do NOT retry it unchanged. {}",
+                Self::change_approach_hint(tool_name)
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Records a failed `rg` or `file_edit` call. When the failure count reaches
+    /// `MAX_IDENTICAL_FAILED_RETRIES`, returns an explicit warning instructing the
+    /// model to stop and change approach.
+    fn record_failure(&mut self, tool_name: &str, args: &Value) -> Option<String> {
+        if !Self::is_guarded_tool(tool_name) {
+            return None;
+        }
+        let key = Self::canonical_key(tool_name, args);
+        let entry = self.failed_counts.entry(key).or_insert(0);
+        *entry += 1;
+        if *entry >= MAX_IDENTICAL_FAILED_RETRIES {
+            Some(format!(
+                "RETRY_LOOP_WARNING: This exact '{tool_name}' call has now failed {} times. Stop retrying identical arguments. {}",
+                *entry,
+                Self::change_approach_hint(tool_name)
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Clears tracked failures when a file mutation succeeds so subsequent calls
+    /// against updated file contents are evaluated fresh.
+    fn record_success(&mut self, tool_name: &str) {
+        if matches!(tool_name, "file_edit" | "file_write") {
+            self.failed_counts.clear();
+        }
+    }
+}
+
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = serde_json::Map::with_capacity(map.len());
+            for k in keys {
+                sorted.insert(k.clone(), canonicalize_json(&map[k]));
+            }
+            Value::Object(sorted)
+        },
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
 
 struct ModelLoopState {
     goal_context: Option<GoalContext>,
@@ -9,6 +124,7 @@ struct ModelLoopState {
     accumulated_usage: Option<TokenUsage>,
     approval_denied: bool,
     tool_images: Vec<ImageAttachment>,
+    retry_guard: RetryLoopGuard,
 }
 
 struct ModelLoopOutcome {
@@ -239,6 +355,7 @@ impl AgentCore {
                         accumulated_usage,
                         approval_denied: false,
                         tool_images: Vec::new(),
+                        retry_guard: RetryLoopGuard::default(),
                     },
                 )
                 .await?;
@@ -738,6 +855,47 @@ impl AgentCore {
             let tool_args = &tool_call.arguments;
             let resolved_args = self.resolve_tool_args_for_working_dir(tool_name, tool_args);
 
+            if let Some(rejection_msg) =
+                RetryLoopGuard::validate_before_call(tool_name, resolved_args.as_ref()).or_else(
+                    || {
+                        state
+                            .retry_guard
+                            .check_blocked(tool_name, resolved_args.as_ref())
+                    },
+                )
+            {
+                self.emit_event(RunEvent::ToolCall {
+                    run_id: run_id.to_string(),
+                    tool_name: tool_name.clone(),
+                    arguments: resolved_args.as_ref().clone(),
+                });
+                if let Err(hit) = safety.record_tool_call(tool_name, resolved_args.as_ref()) {
+                    return Some(hit);
+                }
+                let result = ToolResult::failure(rejection_msg);
+                if let Err(err) =
+                    self.log_tool_result(run_id, tool_name, resolved_args.as_ref(), &result)
+                {
+                    warn!("Failed to log pre-call rejected tool result: {}", err);
+                }
+                self.emit_tool_result(run_id, tool_name, &result);
+                let (hit, _) = self.handle_tool_success(
+                    &tool_call.id,
+                    tool_name,
+                    tool_args,
+                    resolved_args.as_ref(),
+                    &result,
+                    transcript,
+                    safety,
+                    state,
+                    false,
+                );
+                if let Some(hit) = hit {
+                    return Some(hit);
+                }
+                continue;
+            }
+
             if tool_name == "file_read"
                 && let Some(prior_call_id) = file_read_ledger.lookup_unchanged(
                     resolved_args.as_ref(),
@@ -773,6 +931,7 @@ impl AgentCore {
                     &tool_call.id,
                     tool_name,
                     tool_args,
+                    resolved_args.as_ref(),
                     &result,
                     transcript,
                     safety,
@@ -813,12 +972,16 @@ impl AgentCore {
                         &tool_call.id,
                         tool_name,
                         tool_args,
+                        resolved_args.as_ref(),
                         &result,
                         transcript,
                         safety,
                         state,
                         false,
                     );
+                    if result.success {
+                        state.retry_guard.record_success(tool_name);
+                    }
                     if tool_name == "file_read"
                         && result.success
                         && let Some(idx) = exchange_idx
@@ -836,7 +999,14 @@ impl AgentCore {
                     if let Some(hit) = safety.limit_hit() {
                         return Some(hit);
                     }
-                    let error_msg = format!("Error executing tool '{}': {}", tool_name, e);
+                    let mut error_msg = format!("Error executing tool '{}': {}", tool_name, e);
+                    if let Some(warning) = state
+                        .retry_guard
+                        .record_failure(tool_name, resolved_args.as_ref())
+                    {
+                        error_msg.push('\n');
+                        error_msg.push_str(&warning);
+                    }
                     warn!("{}", error_msg);
                     transcript.push_tool_error(
                         &tool_call.id,
@@ -866,6 +1036,7 @@ impl AgentCore {
         tool_call_id: &str,
         tool_name: &str,
         tool_args: &Value,
+        resolved_args: &Value,
         result: &ToolResult,
         transcript: &mut pruning::ToolLoopTranscript,
         safety: &RunSafetyBudget,
@@ -939,14 +1110,27 @@ impl AgentCore {
             };
             (None, Some(exchange_idx))
         } else {
+            let retry_warning = if !error_message.starts_with("RETRY_LOOP_STOPPED:") {
+                state.retry_guard.record_failure(tool_name, resolved_args)
+            } else {
+                None
+            };
             let continuation = if matches!(tool_name, "start_process" | "spawn_agent")
                 && !state.approval_denied
             {
                 "Diagnose and fix the cause before retrying, then continue the task. Do not resubmit the same job unchanged."
+            } else if retry_warning.is_some() || error_message.starts_with("RETRY_LOOP_STOPPED:") {
+                "Stop retrying the same tool call and change approach."
             } else {
                 "Please continue without this tool."
             };
-            let mut formatted = format!("\n\nTOOL_ERROR: {}\n\n{}", error_message, continuation);
+            let mut formatted = format!("\n\nTOOL_ERROR: {}", error_message);
+            if let Some(warning) = retry_warning {
+                formatted.push('\n');
+                formatted.push_str(&warning);
+            }
+            formatted.push_str("\n\n");
+            formatted.push_str(continuation);
             if state.approval_denied {
                 formatted.push_str("\nThe required action was denied. Do not repeat or bypass it. Explain the blocker instead of claiming completion.");
             }
@@ -1565,5 +1749,93 @@ impl AgentCore {
         }
 
         Ok(info)
+    }
+}
+
+#[cfg(test)]
+mod retry_guard_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rejects_empty_missing_or_whitespace_rg_pattern_before_call() {
+        assert!(RetryLoopGuard::validate_before_call("rg", &json!({})).is_some());
+        assert!(RetryLoopGuard::validate_before_call("rg", &json!({"pattern": ""})).is_some());
+        assert!(
+            RetryLoopGuard::validate_before_call("rg", &json!({"pattern": "   \t\n"})).is_some()
+        );
+        assert!(RetryLoopGuard::validate_before_call("rg", &json!({"pattern": null})).is_some());
+        assert!(
+            RetryLoopGuard::validate_before_call("rg", &json!({"pattern": "fn main"})).is_none()
+        );
+        assert!(RetryLoopGuard::validate_before_call("file_read", &json!({})).is_none());
+    }
+
+    #[test]
+    fn blocks_identical_failed_rg_after_two_failures_and_allows_changed_approach() {
+        let mut guard = RetryLoopGuard::default();
+        let args = json!({"pattern": "mod tests {", "path": "src/lib.rs"});
+        let args_reordered = json!({"path": "src/lib.rs", "pattern": "mod tests {"});
+
+        assert!(guard.check_blocked("rg", &args).is_none());
+        assert!(guard.record_failure("rg", &args).is_none());
+        assert!(guard.check_blocked("rg", &args).is_none());
+
+        let warning = guard.record_failure("rg", &args_reordered);
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|w| w.contains("RETRY_LOOP_WARNING")),
+            "expected warning on 2nd identical failure, got: {warning:?}"
+        );
+
+        let blocked = guard.check_blocked("rg", &args);
+        assert!(
+            blocked
+                .as_deref()
+                .is_some_and(|b| b.contains("RETRY_LOOP_STOPPED") && b.contains("fixed_strings")),
+            "expected blocked on 3rd identical attempt, got: {blocked:?}"
+        );
+
+        // Changing approach (adding fixed_strings=true) is allowed.
+        let fixed_args =
+            json!({"pattern": "mod tests {", "path": "src/lib.rs", "fixed_strings": true});
+        assert!(guard.check_blocked("rg", &fixed_args).is_none());
+    }
+
+    #[test]
+    fn blocks_identical_failed_file_edit_and_resets_after_file_mutation() {
+        let mut guard = RetryLoopGuard::default();
+        let edit_args = json!({"path": "src/lib.rs", "old_string": "foo", "new_string": "bar"});
+
+        assert!(guard.record_failure("file_edit", &edit_args).is_none());
+        assert!(guard.record_failure("file_edit", &edit_args).is_some());
+        assert!(
+            guard
+                .check_blocked("file_edit", &edit_args)
+                .as_deref()
+                .is_some_and(|b| b.contains("RETRY_LOOP_STOPPED") && b.contains("file_read"))
+        );
+
+        // Non-guarded tools are unaffected.
+        assert!(
+            guard
+                .record_failure("shell", &json!({"cmd": "cargo test"}))
+                .is_none()
+        );
+        assert!(
+            guard
+                .record_failure("shell", &json!({"cmd": "cargo test"}))
+                .is_none()
+        );
+        assert!(
+            guard
+                .check_blocked("shell", &json!({"cmd": "cargo test"}))
+                .is_none()
+        );
+
+        // Successful file_write resets tracked failures because file contents changed.
+        guard.record_success("file_write");
+        assert!(guard.check_blocked("file_edit", &edit_args).is_none());
     }
 }

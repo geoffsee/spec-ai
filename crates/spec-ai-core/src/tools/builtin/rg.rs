@@ -359,7 +359,13 @@ fn build_fallback_regex(args: &RgArgs) -> Result<Regex> {
         .multi_line(args.multiline)
         .dot_matches_new_line(args.multiline)
         .build()
-        .context("Invalid search pattern for built-in rg fallback")
+        .map_err(|err| {
+            anyhow!(
+                "Invalid regex pattern '{}' for rg: {}. Hint: escape regex metacharacters or set fixed_strings=true for literal search.",
+                args.pattern,
+                err
+            )
+        })
 }
 
 fn glob_to_regex(glob: &str) -> Result<(bool, Regex)> {
@@ -791,5 +797,18 @@ mod tests {
         let parsed_empty: Value = serde_json::from_str(&empty_res.output).unwrap();
         assert_eq!(parsed_empty["match_count"], 0);
         assert_eq!(parsed_empty["output"], "No matches found.");
+
+        // Invalid regex in fallback reports syntax error and fixed_strings hint.
+        let invalid_err = tool
+            .execute(serde_json::json!({
+                "pattern": "mod tests {"
+            }))
+            .await
+            .unwrap_err();
+        let msg = invalid_err.to_string();
+        assert!(
+            msg.contains("fixed_strings=true"),
+            "expected fixed_strings hint in error: {msg}"
+        );
     }
 }

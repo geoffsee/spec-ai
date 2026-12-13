@@ -18,6 +18,7 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 spec-ai-otel = { workspace = true }
+tinymind = { version = "0.4.1", features = ["std"] }
 zstd = { workspace = true }
 
 [dev-dependencies]

@@ -3,7 +3,10 @@
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use serde_json::{Value, json};
-use spec_ai_core::neocortex::{CortexObserver, CortexSignals, ObserverConfig};
+use spec_ai_core::neocortex::{
+    CortexObserver, CortexSignals, ObserverConfig, RouteHeadConfig, RouteHeadKind,
+    TinymindRouteHead,
+};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -294,12 +297,69 @@ fn observer(seed: u64) -> Result<CortexObserver> {
     })
 }
 
-fn observe(cortex: &mut CortexObserver, example: &Example) -> (usize, bool, f64) {
+fn observe(cortex: &mut CortexObserver, example: &Example) -> (CortexSignals, usize, f64) {
     let started = Instant::now();
     let signal = cortex.observe(&example.vector);
     // Measure actual call wall time, even when the stub reports latency_ms=0.
     let latency = started.elapsed().as_secs_f64() * 1000.0;
-    (cortex_prediction(&signal), signal.healthy, latency)
+    let pred = cortex_prediction(&signal);
+    (signal, pred, latency)
+}
+
+fn build_tinymind_heads(seed: u64) -> [TinymindRouteHead; 3] {
+    [
+        TinymindRouteHead::new(
+            RouteHeadConfig {
+                kind: RouteHeadKind::TinymindDense,
+                learning_rate: 0.3,
+                weight_decay: 0.001,
+                class_weights: [1.0, 1.0],
+                main_threshold: 0.5,
+                ..Default::default()
+            },
+            seed,
+        ),
+        TinymindRouteHead::new(
+            RouteHeadConfig {
+                kind: RouteHeadKind::TinymindDense,
+                learning_rate: 0.3,
+                weight_decay: 0.001,
+                class_weights: [1.5, 1.0],
+                main_threshold: 0.65,
+                ..Default::default()
+            },
+            seed,
+        ),
+        TinymindRouteHead::new(
+            RouteHeadConfig {
+                kind: RouteHeadKind::TinymindPrototype,
+                prototype_ema_cap: 0,
+                ..Default::default()
+            },
+            seed,
+        ),
+    ]
+}
+
+fn predict_tinymind(
+    head: &TinymindRouteHead,
+    example: &Example,
+    signal: &CortexSignals,
+) -> (usize, bool, f64) {
+    let started = Instant::now();
+    let feats = head.encode_features(
+        &example.vector,
+        signal.novelty,
+        signal.population_rate_hz,
+        signal.active_fraction,
+    );
+    let pred = if signal.healthy {
+        head.predict(&feats)
+    } else {
+        1
+    };
+    let latency = started.elapsed().as_secs_f64() * 1000.0;
+    (pred, signal.healthy, latency)
 }
 
 struct SeedResult {
@@ -318,40 +378,73 @@ fn run_seed(data: &[Example], seed: u64) -> Result<SeedResult> {
     let mut rng = Rng(seed ^ 0x12345678);
     let mut logistic = Logistic::new(DIM);
     let mut cortex = observer(seed)?;
-    for _ in 0..EPOCHS {
+    let mut tm_heads = build_tinymind_heads(seed);
+    for epoch in 0..EPOCHS {
         rng.shuffle(&mut train);
         for i in &train {
             let example = &data[*i];
             logistic.train(&example.vector, example.route);
-            cortex.observe(&example.vector);
+            let sig = cortex.observe(&example.vector);
             cortex.train_route(example.route);
+            for head in &mut tm_heads {
+                // PrototypeHead is one-pass; avoid over-counting across epochs.
+                if head.config().kind == RouteHeadKind::TinymindPrototype && epoch > 0 {
+                    continue;
+                }
+                let feats = head.encode_features(
+                    &example.vector,
+                    sig.novelty,
+                    sig.population_rate_hz,
+                    sig.active_fraction,
+                );
+                head.train(&feats, example.route);
+            }
         }
     }
-    let mut offline = vec![Metrics::default(); 4];
+    let mut offline = vec![Metrics::default(); 7];
     for i in &test {
         let example = &data[*i];
         offline[0].record(heuristic(&example.prompt), example.route, None);
         offline[1].record(1, example.route, None);
         offline[2].record(logistic.predict(&example.vector), example.route, None);
-        let (route, healthy, latency) = observe(&mut cortex, example);
-        offline[3].record(route, example.route, Some((healthy, latency)));
+        let (sig, route, latency) = observe(&mut cortex, example);
+        offline[3].record(route, example.route, Some((sig.healthy, latency)));
+        for (idx, head) in tm_heads.iter().enumerate() {
+            let (pred, healthy, tm_lat) = predict_tinymind(head, example, &sig);
+            offline[4 + idx].record(pred, example.route, Some((healthy, tm_lat)));
+        }
     }
     // Fresh learners: predict before training, all 300 examples in stored order.
     let mut logistic = Logistic::new(DIM);
     let mut cortex = observer(seed)?;
-    let mut online = vec![Metrics::default(); 2];
-    let mut windows = vec![vec![Metrics::default(); 2]; data.len().div_ceil(WINDOW)];
+    let mut tm_online = build_tinymind_heads(seed);
+    let mut online = vec![Metrics::default(); 5];
+    let mut windows = vec![vec![Metrics::default(); 5]; data.len().div_ceil(WINDOW)];
     for (i, example) in data.iter().enumerate() {
-        let predictions = [(logistic.predict(&example.vector), None), {
-            let (route, healthy, latency) = observe(&mut cortex, example);
-            (route, Some((healthy, latency)))
-        }];
+        let (sig, cortex_route, cortex_lat) = observe(&mut cortex, example);
+        let mut predictions = vec![
+            (logistic.predict(&example.vector), None),
+            (cortex_route, Some((sig.healthy, cortex_lat))),
+        ];
+        for head in &tm_online {
+            let (pred, healthy, tm_lat) = predict_tinymind(head, example, &sig);
+            predictions.push((pred, Some((healthy, tm_lat))));
+        }
         for (router, (route, signal)) in predictions.into_iter().enumerate() {
             online[router].record(route, example.route, signal);
             windows[i / WINDOW][router].record(route, example.route, signal);
         }
         logistic.train(&example.vector, example.route);
         cortex.train_route(example.route);
+        for head in &mut tm_online {
+            let feats = head.encode_features(
+                &example.vector,
+                sig.novelty,
+                sig.population_rate_hz,
+                sig.active_fraction,
+            );
+            head.train(&feats, example.route);
+        }
     }
     Ok(SeedResult {
         seed,
@@ -432,23 +525,36 @@ pub fn run(args: RoutingArgs) -> Result<()> {
         "always-main",
         "logistic offline",
         "cortex offline",
+        "tinymind-dense (CE) offline",
+        "tinymind-dense (cost) offline",
+        "tinymind-proto offline",
     ];
-    let offline: Vec<_> = (0..4)
+    let online_names = [
+        "logistic online",
+        "cortex online",
+        "tinymind-dense (CE) online",
+        "tinymind-dense (cost) online",
+        "tinymind-proto online",
+    ];
+    let offline: Vec<_> = (0..names.len())
         .map(|i| aggregate(&results.iter().map(|r| &r.offline[i]).collect::<Vec<_>>()))
         .collect();
-    let online: Vec<_> = (0..2)
+    let online: Vec<_> = (0..online_names.len())
         .map(|i| aggregate(&results.iter().map(|r| &r.online[i]).collect::<Vec<_>>()))
         .collect();
-    let wins =
-        offline[3][3].0 < offline[0][3].0 && offline[3][3].0 <= offline[2][3].0 + offline[2][3].1;
+    let win_ceiling = offline[2][3].0 + offline[2][3].1;
+    let wins = offline[3][3].0 < offline[0][3].0 && offline[3][3].0 <= win_ceiling;
+    let tinymind_wins = (4..names.len())
+        .any(|i| offline[i][3].0 < offline[0][3].0 && offline[i][3].0 <= win_ceiling);
     let header = "| Router | Accuracy | Wrong-fast/all | Fast rate | Cost/acceptable | Healthy | Observe ms |\n\
                   |---|---:|---:|---:|---:|---:|---:|\n";
     let mut table = header.to_owned();
     for (i, name) in names.iter().enumerate() {
-        table.push_str(&table_row(name, &offline[i], i == 3));
+        table.push_str(&table_row(name, &offline[i], i >= 3));
     }
-    table.push_str(&table_row("logistic online", &online[0], false));
-    table.push_str(&table_row("cortex online", &online[1], true));
+    for (i, name) in online_names.iter().enumerate() {
+        table.push_str(&table_row(name, &online[i], i >= 1));
+    }
     let mut report = format!(
         "# Offline routing experiment\n\n\
          Dataset: {} prompts ({fast} fast_ok, {} main_needed); FNV-1a fingerprint `{:016x}`.\n\n\
@@ -491,11 +597,12 @@ pub fn run(args: RoutingArgs) -> Result<()> {
     }
     report.push_str(
         "## Prequential accuracy by fixed 50-prompt window\n\n\
-        | Prompts | Logistic online | Cortex online |\n|---|---:|---:|\n",
+        | Prompts | Logistic online | Cortex online | Dense (CE) online | Dense (cost) online | Proto online |\n\
+        |---|---:|---:|---:|---:|---:|\n",
     );
     let mut window_json = Vec::new();
     for window in 0..results[0].windows.len() {
-        let metrics: Vec<_> = (0..2)
+        let metrics: Vec<_> = (0..online_names.len())
             .map(|i| {
                 aggregate(
                     &results
@@ -508,15 +615,24 @@ pub fn run(args: RoutingArgs) -> Result<()> {
         let first = window * WINDOW + 1;
         let last = ((window + 1) * WINDOW).min(data.len());
         report.push_str(&format!(
-            "| {first}–{last} | {:.2}% ± {:.2}% | {:.2}% ± {:.2}% |\n",
+            "| {first}–{last} | {:.2}% ± {:.2}% | {:.2}% ± {:.2}% | {:.2}% ± {:.2}% | {:.2}% ± {:.2}% | {:.2}% ± {:.2}% |\n",
             metrics[0][0].0 * 100.0,
             metrics[0][0].1 * 100.0,
             metrics[1][0].0 * 100.0,
-            metrics[1][0].1 * 100.0
+            metrics[1][0].1 * 100.0,
+            metrics[2][0].0 * 100.0,
+            metrics[2][0].1 * 100.0,
+            metrics[3][0].0 * 100.0,
+            metrics[3][0].1 * 100.0,
+            metrics[4][0].0 * 100.0,
+            metrics[4][0].1 * 100.0,
         ));
         window_json.push(json!({"first":first,"last":last,
             "logistic":aggregate_json(&metrics[0],false),
-            "cortex":aggregate_json(&metrics[1],true)}));
+            "cortex":aggregate_json(&metrics[1],true),
+            "tinymind_dense_ce":aggregate_json(&metrics[2],true),
+            "tinymind_dense_cost":aggregate_json(&metrics[3],true),
+            "tinymind_proto":aggregate_json(&metrics[4],true)}));
     }
     report.push_str("\n## Limits\n\n\
         This synthetic, balanced author-labeled dataset only tests learning the written rubric. \
@@ -536,20 +652,29 @@ pub fn run(args: RoutingArgs) -> Result<()> {
             "online_order":"stored dataset order; fresh learners; predict before train",
             "logistic_learning_rate":0.3,"logistic_l2":0.001,
             "cortex_config":ObserverConfig::default()},
-        "decision":{"wins_routing":wins,
-            "rule":"cortex offline mean cost < heuristic mean cost AND <= logistic mean cost + logistic sample std"},
+        "decision":{"wins_routing":wins,"tinymind_wins_routing":tinymind_wins,"win_ceiling":win_ceiling,
+            "rule":"offline mean cost < heuristic mean cost AND <= logistic mean cost + logistic sample std"},
         "offline": names.iter().enumerate().map(|(i,name)| json!({
-            "router":name,"metrics":aggregate_json(&offline[i],i==3)})).collect::<Vec<_>>(),
+            "router":name,"metrics":aggregate_json(&offline[i],i>=3)})).collect::<Vec<_>>(),
         "online":{"logistic":aggregate_json(&online[0],false),
-            "cortex":aggregate_json(&online[1],true)},
+            "cortex":aggregate_json(&online[1],true),
+            "tinymind_dense_ce":aggregate_json(&online[2],true),
+            "tinymind_dense_cost":aggregate_json(&online[3],true),
+            "tinymind_proto":aggregate_json(&online[4],true)},
         "online_windows":window_json,
         "runs":results.iter().map(|r| json!({
             "seed":r.seed,"train_ids":r.train_ids,"test_ids":r.test_ids,
             "offline":r.offline.iter().enumerate().map(|(i,m)|json!({
-                "router":names[i],"metrics":m.json(i==3)})).collect::<Vec<_>>(),
-            "online":{"logistic":r.online[0].json(false),"cortex":r.online[1].json(true)},
+                "router":names[i],"metrics":m.json(i>=3)})).collect::<Vec<_>>(),
+            "online":{"logistic":r.online[0].json(false),"cortex":r.online[1].json(true),
+                "tinymind_dense_ce":r.online[2].json(true),
+                "tinymind_dense_cost":r.online[3].json(true),
+                "tinymind_proto":r.online[4].json(true)},
             "windows":r.windows.iter().map(|w|json!({
-                "logistic":w[0].json(false),"cortex":w[1].json(true)})).collect::<Vec<_>>()
+                "logistic":w[0].json(false),"cortex":w[1].json(true),
+                "tinymind_dense_ce":w[2].json(true),
+                "tinymind_dense_cost":w[3].json(true),
+                "tinymind_proto":w[4].json(true)})).collect::<Vec<_>>()
         })).collect::<Vec<_>>()
     });
     if let Some(parent) = args.out.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -559,8 +684,9 @@ pub fn run(args: RoutingArgs) -> Result<()> {
     let json_path = args.out.with_extension("json");
     std::fs::write(&json_path, serde_json::to_string_pretty(&json)? + "\n")?;
     println!(
-        "\n{table}\nDecision rule: cortex wins only if offline mean cost < heuristic mean cost \
-        AND <= logistic mean cost + one logistic cost std.\nWins routing: {wins}\nMarkdown: {}\nJSON: {}",
+        "\n{table}\nDecision rule: wins only if offline mean cost < heuristic mean cost \
+        AND <= logistic mean cost + one logistic cost std ({win_ceiling:.3}).\n\
+        SNN Cortex wins routing: {wins}\nTinymind wins routing: {tinymind_wins}\nMarkdown: {}\nJSON: {}",
         args.out.display(),
         json_path.display()
     );

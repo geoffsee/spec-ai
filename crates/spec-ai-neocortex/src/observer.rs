@@ -12,6 +12,9 @@ use crate::core::{Neocortex, NeocortexSnapshot};
 use crate::decoder::OnlineDecoder;
 use crate::discrete_memory::{DiscreteMemorySnapshot, DiscreteSequenceMemory, SDR};
 use crate::encoding::{SparseProjection, drive_to_sdr_indices};
+use crate::route_head::{
+    ROUTE_CLASSES, ROUTE_DIM, RouteHeadConfig, RouteHeadKind, RouteHeadSnapshot, TinymindRouteHead,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
@@ -128,6 +131,10 @@ pub struct ObserverConfig {
     pub context_drive_ns: f32,
     /// Number of L4 excitatory projection units (at least one).
     pub l4_excitatory: usize,
+    /// Online routing head selection and hyperparameters.
+    /// Defaults to `SnnLinear` for backwards compatibility.
+    #[serde(default)]
+    pub route_head: RouteHeadConfig,
 }
 
 impl Default for ObserverConfig {
@@ -143,6 +150,7 @@ impl Default for ObserverConfig {
             deep_feedforward_probability: 0.5,
             context_drive_ns: 6.0,
             l4_excitatory: 128,
+            route_head: RouteHeadConfig::default(),
         }
     }
 }
@@ -186,6 +194,8 @@ struct ObserverSnapshot {
     observations: u64,
     #[serde(default)]
     familiarity_trace: VecDeque<Vec<f32>>,
+    #[serde(default)]
+    route_head_state: Option<RouteHeadSnapshot>,
 }
 
 /// Runs the cortex for observation and learning.
@@ -198,8 +208,10 @@ pub struct CortexObserver {
     familiarity_projection: SparseProjection,
     familiarity_trace: VecDeque<Vec<f32>>,
     readout: OnlineDecoder,
+    route_head: TinymindRouteHead,
     feature_indices: Vec<usize>,
     last_features: Vec<f32>,
+    last_route_features: [f32; ROUTE_DIM],
     observations: u64,
 }
 
@@ -248,6 +260,7 @@ impl CortexObserver {
             config.seed ^ 0x8EAD_0001,
         );
         let discrete = DiscreteSequenceMemory::new(config.discrete(), config.seed)?;
+        let route_head = TinymindRouteHead::new(config.route_head.clone(), config.seed);
         let features = vec![0.0; feature_indices.len()];
 
         Ok(Self {
@@ -259,8 +272,10 @@ impl CortexObserver {
             familiarity_projection,
             familiarity_trace: VecDeque::new(),
             readout,
+            route_head,
             feature_indices,
             last_features: features,
+            last_route_features: [0.0; ROUTE_DIM],
             observations: 0,
         })
     }
@@ -361,6 +376,8 @@ impl CortexObserver {
         let active_fraction = spiked.len() as f32 / neurons as f32;
         let healthy = active_fraction >= self.config.healthy_min_active_fraction;
 
+        let novelty = self.observe_novelty(input, &drive);
+
         let features = Self::normalize_features(
             self.feature_indices
                 .iter()
@@ -369,14 +386,20 @@ impl CortexObserver {
                 .map(|&i| self.network.neurons[i].state.spike_count as f32)
                 .collect(),
         );
+        let route_features =
+            self.route_head
+                .encode_features(input, novelty, population_rate_hz, active_fraction);
         let route_probs = if healthy {
-            self.readout.predict_proba(&features)
+            if self.config.route_head.kind != RouteHeadKind::SnnLinear && routes == ROUTE_CLASSES {
+                self.route_head.predict_proba(&route_features).to_vec()
+            } else {
+                self.readout.predict_proba(&features)
+            }
         } else {
             vec![1.0 / routes as f32; routes]
         };
         self.last_features = features;
-
-        let novelty = self.observe_novelty(input, &drive);
+        self.last_route_features = route_features;
 
         CortexSignals {
             healthy,
@@ -475,11 +498,16 @@ impl CortexObserver {
     /// Supervised label for the most recent observation.
     pub fn train_route(&mut self, route: usize) {
         let _span = tracing::info_span!("neocortex.observer.train_route", route).entered();
-        if route >= self.config.num_routes.max(1) || self.last_features.is_empty() {
+        let routes = self.config.num_routes.max(1);
+        if route >= routes || self.last_features.is_empty() {
             return;
         }
-        let features = self.last_features.clone();
-        self.readout.update(&features, route);
+        if self.config.route_head.kind != RouteHeadKind::SnnLinear && routes == ROUTE_CLASSES {
+            self.route_head.train(&self.last_route_features, route);
+        } else {
+            let features = self.last_features.clone();
+            self.readout.update(&features, route);
+        }
     }
 
     /// Scalar reinforcement in `[-1, 1]` for the most recent observation.
@@ -500,6 +528,8 @@ impl CortexObserver {
             dopamine: self.network.dopamine,
             observations: self.observations,
             familiarity_trace: self.familiarity_trace.clone(),
+            route_head_state: (self.config.route_head.kind != RouteHeadKind::SnnLinear)
+                .then(|| self.route_head.snapshot()),
         }
     }
 
@@ -571,6 +601,9 @@ impl CortexObserver {
             trace.pop_front();
         }
         observer.familiarity_trace = trace;
+        if let Some(route_head_state) = snapshot.route_head_state {
+            observer.route_head.restore(route_head_state);
+        }
         Ok(observer)
     }
 }
@@ -1219,5 +1252,58 @@ mod tests {
         std::fs::write(&legacy_path, serde_json::to_string(&value).unwrap()).unwrap();
         let mut legacy = CortexObserver::load(&legacy_path).unwrap();
         assert!(legacy.observe(&unseen).healthy);
+    }
+
+    #[test]
+    fn tinymind_route_heads_persist_and_restore_bit_identically() {
+        for kind in [
+            RouteHeadKind::TinymindDense,
+            RouteHeadKind::TinymindPrototype,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("tinymind.cortex.zst");
+            let mut observer = CortexObserver::new(ObserverConfig {
+                seed: 42,
+                route_head: RouteHeadConfig {
+                    kind,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+
+            let mut fast = vec![0.0f32; 64];
+            let mut main = vec![0.0f32; 64];
+            for i in 0..32 {
+                fast[i] = 1.0;
+                main[32 + i] = 1.0;
+            }
+            for _ in 0..4 {
+                observer.observe(&fast);
+                observer.train_route(0);
+                observer.observe(&main);
+                observer.train_route(1);
+            }
+            observer.save(&path).unwrap();
+
+            let mut restored = CortexObserver::load(&path).unwrap();
+            let expected_fast = observer.observe(&fast);
+            let actual_fast = restored.observe(&fast);
+            assert_eq!(expected_fast.route_probs, actual_fast.route_probs);
+            assert!(
+                actual_fast.route_probs[0] > 0.6,
+                "kind={kind:?} expected fast prob > 0.6, got {:?}",
+                actual_fast.route_probs
+            );
+
+            let expected_main = observer.observe(&main);
+            let actual_main = restored.observe(&main);
+            assert_eq!(expected_main.route_probs, actual_main.route_probs);
+            assert!(
+                actual_main.route_probs[1] > 0.6,
+                "kind={kind:?} expected main prob > 0.6, got {:?}",
+                actual_main.route_probs
+            );
+        }
     }
 }

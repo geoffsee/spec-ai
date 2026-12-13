@@ -7747,6 +7747,7 @@ dependencies = [
  "serde_json",
  "spec-ai-otel",
  "tempfile",
+ "tinymind",
  "tokio",
  "tracing",
  "zstd",
@@ -8666,6 +8667,12 @@ checksum = "2c9d3793400a45f954c52e73d068316d76b6f4e36977e3fcebb13a2721e80237"
 dependencies = [
  "crunchy",
 ]
+
+[[package]]
+name = "tinymind"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a7e1afad4db5b275cf98067153b0dc62ddba41e6ba8644803df1195df858688"
 
 [[package]]
 name = "tinystr"

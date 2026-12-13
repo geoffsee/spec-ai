@@ -650,6 +650,65 @@ impl AgentCore {
             if result.success { 1.0 } else { 0.1 },
         )?;
 
+        // Link ToolResult to canonical File hub across sessions and feed
+        // self-supervised positive salience updates back to `tinymind`.
+        let args_str = args.to_string();
+        if let Some(target_file) = super::graph_extract::extract_tool_target_file(
+            tool_name,
+            &args_str,
+            self.working_dir.as_deref(),
+        ) {
+            let key = super::graph_extract::canonical_entity_key("File", &target_file);
+            let mut file_props = json!({
+                "name": target_file,
+                "type": "File",
+                "last_tool": tool_name,
+            });
+            if result.success
+                && matches!(tool_name, "file_read" | "file_edit" | "file_write")
+                && let Some(summary) = self
+                    .working_dir
+                    .as_deref()
+                    .map(|wd| wd.join(&target_file))
+                    .and_then(|p| super::graph_extract::extract_file_summary(&p))
+                && let Some(obj) = file_props.as_object_mut()
+            {
+                obj.insert("line_count".to_string(), json!(summary.line_count));
+                if !summary.symbols.is_empty() {
+                    obj.insert("symbols".to_string(), json!(summary.symbols));
+                }
+            }
+            if let Ok(file_node_id) = self.persistence.upsert_canonical_graph_node(
+                &self.session_id,
+                NodeType::Entity,
+                "File",
+                &key,
+                &file_props,
+                None,
+            ) {
+                let is_mutation = matches!(tool_name, "file_edit" | "file_write");
+                let _ = self.persistence.insert_graph_edge(
+                    &self.session_id,
+                    tool_node_id,
+                    file_node_id,
+                    EdgeType::RelatesTo,
+                    Some(if is_mutation {
+                        "edits_file"
+                    } else {
+                        "reads_file"
+                    }),
+                    None,
+                    if is_mutation { 1.0 } else { 0.6 },
+                );
+            }
+            if let Ok(mut recalled) = self.recalled_graph_hubs.lock()
+                && let Some(feats) = recalled.remove(&key)
+                && let Ok(mut head) = self.graph_salience.lock()
+            {
+                head.train(&feats, true);
+            }
+        }
+
         if let Some(payload) = prompt_payload {
             let response_preview = payload
                 .get("response")

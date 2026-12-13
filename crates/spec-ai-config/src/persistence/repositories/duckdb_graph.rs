@@ -219,4 +219,49 @@ impl GraphRepository for DuckDBGraphRepository {
             .traverse_neighbors(session_id, node_id, direction, depth)
             .map(|nodes| nodes.into_iter().map(from_kg_node).collect())
     }
+
+    async fn upsert_canonical_graph_node(
+        &self,
+        session_id: &str,
+        node_type: NodeType,
+        label: &str,
+        canonical_key: &str,
+        properties: &JsonValue,
+        embedding_id: Option<i64>,
+    ) -> Result<i64> {
+        self.kg_store.upsert_canonical_node(
+            session_id,
+            node_type,
+            label,
+            canonical_key,
+            properties,
+            embedding_id,
+        )
+    }
+
+    async fn list_project_graph_nodes(
+        &self,
+        node_type: Option<NodeType>,
+        limit: Option<i64>,
+    ) -> Result<Vec<GraphNode>> {
+        self.kg_store
+            .list_project_graph_nodes(node_type, limit)
+            .map(|nodes| nodes.into_iter().map(from_kg_node).collect())
+    }
+
+    async fn traverse_project_neighbors(
+        &self,
+        node_id: i64,
+        direction: TraversalDirection,
+        depth: usize,
+        max_nodes: usize,
+    ) -> Result<Vec<(GraphNode, usize, f32)>> {
+        self.kg_store
+            .traverse_project_neighbors(node_id, direction, depth, max_nodes)
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|(node, d, w)| (from_kg_node(node), d, w))
+                    .collect()
+            })
+    }
 }

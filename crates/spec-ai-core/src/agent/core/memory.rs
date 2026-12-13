@@ -221,11 +221,13 @@ impl AgentCore {
             }
         }
 
-        // If graph memory enabled, expand semantic matches with graph connections
+        // If graph memory enabled, expand semantic matches with project-scoped
+        // graph hubs reranked by the online `tinymind` GraphSalienceHead.
         if self.profile.enable_graph && self.profile.graph_memory {
             let mut graph_expanded = Vec::new();
 
             self.expand_semantic_graph_messages(
+                query,
                 &semantic_context,
                 graph_depth,
                 &mut graph_expanded,
@@ -282,60 +284,262 @@ impl AgentCore {
 
     fn expand_semantic_graph_messages(
         &self,
+        query: &str,
         semantic_context: &[Message],
         graph_depth: usize,
         graph_expanded: &mut Vec<Message>,
     ) -> Result<()> {
-        for msg in semantic_context {
-            // Find message node in graph
-            let nodes = self.persistence.list_graph_nodes(
-                &self.session_id,
-                Some(NodeType::Message),
-                Some(100),
-            )?;
-
-            for node in nodes {
-                if node.properties["message_id"].as_i64() != Some(msg.id) {
-                    continue;
-                }
-                // Traverse to find related information
-                let neighbors = self.persistence.traverse_neighbors(
-                    &self.session_id,
-                    node.id,
-                    TraversalDirection::Both,
-                    graph_depth,
-                )?;
-
-                // Include related facts, concepts, and entities
-                for neighbor in neighbors.into_iter().filter(|neighbor| {
-                    matches!(
-                        neighbor.node_type,
-                        NodeType::Fact | NodeType::Concept | NodeType::Entity
-                    )
-                }) {
-                    // Create a synthetic message for graph context
-                    let graph_content = format!(
-                        "[Graph Context - {} {}]: {}",
-                        neighbor.node_type.as_str(),
-                        neighbor.label,
-                        neighbor.properties
-                    );
-
-                    // Add as system message for context
-                    let graph_msg = Message {
-                        id: -1, // Synthetic ID
-                        session_id: self.session_id.clone(),
-                        role: MessageRole::System,
-                        content: graph_content,
-                        created_at: Utc::now(),
-                    };
-
-                    graph_expanded.push(graph_msg);
-                }
+        // Apply negative self-supervised feedback to any hubs recalled on the
+        // previous turn that were never touched by a tool call.
+        if let Ok(mut prev_recalled) = self.recalled_graph_hubs.lock()
+            && !prev_recalled.is_empty()
+            && let Ok(mut head) = self.graph_salience.lock()
+        {
+            for (_key, feats) in prev_recalled.drain() {
+                head.train(&feats, false);
             }
         }
 
+        let query_entities = self.extract_entities_from_text(query);
+        let query_keys: HashSet<String> = query_entities
+            .iter()
+            .map(|e| graph_extract::canonical_entity_key(&e.entity_type, &e.name))
+            .collect();
+
+        // Collect unique candidate nodes: (canonical_key, node, hop_depth, edge_weight, query_match)
+        let mut candidates: HashMap<String, (crate::persistence::GraphNode, usize, f32, bool)> =
+            HashMap::new();
+        self.collect_project_entity_candidates(&query_keys, &mut candidates);
+        self.collect_semantic_neighbor_candidates(
+            semantic_context,
+            graph_depth,
+            &query_keys,
+            &mut candidates,
+        );
+
+        // 3. Score candidates with the online `tinymind` GraphSalienceHead.
+        let cortex_novelty = self
+            .cortex
+            .as_ref()
+            .filter(|c| c.last_signals.healthy && c.last_signals.novelty.is_finite())
+            .map(|c| c.last_signals.novelty.clamp(0.0, 1.0))
+            .unwrap_or(0.5);
+
+        let mut scored: Vec<(
+            f32,
+            bool,
+            String,
+            crate::persistence::GraphNode,
+            [f32; crate::neocortex::SALIENCE_DIM],
+        )> = {
+            let head = self
+                .graph_salience
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            candidates
+                .into_iter()
+                .map(|(key, (node, hop, weight, matched))| {
+                    let touch_count = node
+                        .properties
+                        .get("touch_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1) as f32;
+                    let is_cross_session = if node.session_id != self.session_id {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let feats: [f32; crate::neocortex::SALIENCE_DIM] = [
+                        if matched { 1.0 } else { 0.35 },
+                        1.0 / (hop as f32).max(1.0),
+                        weight.clamp(0.0, 1.0),
+                        0.8,
+                        (touch_count.ln_1p() / 4.0).clamp(0.0, 1.0),
+                        if node.label == "File" { 1.0 } else { 0.0 },
+                        if node.label == "Symbol" { 1.0 } else { 0.0 },
+                        if node.node_type == NodeType::Fact {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        if node.node_type == NodeType::Goal {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        is_cross_session,
+                        cortex_novelty,
+                        1.0,
+                    ];
+                    let score = head.score(&feats);
+                    (score, matched, key, node, feats)
+                })
+                .collect()
+        };
+
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        // Record top 6 recalled hubs for self-supervised tool_log feedback and
+        // pack them into a single compact `[Repo Graph]` system message with
+        // actionable `File -> Symbol` summaries instead of 12 bare filename lines.
+        let mut recalled_map = self
+            .recalled_graph_hubs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut lines = Vec::new();
+        for (score, matched, key, neighbor, feats) in scored {
+            if lines.len() >= 6 {
+                break;
+            }
+            if neighbor.label != "File" && !matched && score < 0.55 {
+                continue;
+            }
+            recalled_map.insert(key, feats);
+            let name = neighbor
+                .properties
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&neighbor.label);
+            let touches = neighbor
+                .properties
+                .get("touch_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1);
+            let scope = if neighbor.session_id != self.session_id {
+                "prior session"
+            } else {
+                "current session"
+            };
+            let line_info = neighbor
+                .properties
+                .get("line_count")
+                .and_then(|v| v.as_u64())
+                .map(|n| format!("{n} lines, "))
+                .unwrap_or_default();
+            let symbols: Vec<&str> = neighbor
+                .properties
+                .get("symbols")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            let line = if symbols.is_empty() {
+                format!(
+                    "- {} `{}` ({}touched {}x, {})",
+                    neighbor.label, name, line_info, touches, scope
+                )
+            } else {
+                format!(
+                    "- {} `{}` ({}touched {}x, {}): {}",
+                    neighbor.label,
+                    name,
+                    line_info,
+                    touches,
+                    scope,
+                    symbols.join(", ")
+                )
+            };
+            lines.push(line);
+        }
+
+        if !lines.is_empty() {
+            let graph_content = format!(
+                "[Repo Graph — top recalled workspace hubs]\n{}",
+                lines.join("\n")
+            );
+            graph_expanded.push(Message {
+                id: -1,
+                session_id: self.session_id.clone(),
+                role: MessageRole::System,
+                content: graph_content,
+                created_at: Utc::now(),
+            });
+        }
+
         Ok(())
+    }
+
+    fn collect_project_entity_candidates(
+        &self,
+        query_keys: &HashSet<String>,
+        candidates: &mut HashMap<String, (crate::persistence::GraphNode, usize, f32, bool)>,
+    ) {
+        let Ok(project_entities) = self
+            .persistence
+            .list_project_graph_nodes(Some(NodeType::Entity), Some(80))
+        else {
+            return;
+        };
+        for node in project_entities {
+            let Some(key) = node
+                .properties
+                .get("canonical_key")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let matched = query_keys.contains(&key);
+            if !matched && !matches!(node.label.as_str(), "File" | "Symbol") {
+                continue;
+            }
+            let (hop, weight) = if matched { (1, 1.0) } else { (2, 0.7) };
+            candidates
+                .entry(key)
+                .or_insert((node, hop, weight, matched));
+        }
+    }
+
+    fn collect_semantic_neighbor_candidates(
+        &self,
+        semantic_context: &[Message],
+        graph_depth: usize,
+        query_keys: &HashSet<String>,
+        candidates: &mut HashMap<String, (crate::persistence::GraphNode, usize, f32, bool)>,
+    ) {
+        if semantic_context.is_empty() {
+            return;
+        }
+        let Ok(msg_nodes) = self
+            .persistence
+            .list_project_graph_nodes(Some(NodeType::Message), Some(100))
+        else {
+            return;
+        };
+        let msg_ids: HashSet<i64> = semantic_context.iter().map(|m| m.id).collect();
+        for node in msg_nodes {
+            let Some(mid) = node.properties["message_id"].as_i64() else {
+                continue;
+            };
+            if !msg_ids.contains(&mid) {
+                continue;
+            }
+            let Ok(neighbors) = self.persistence.traverse_project_neighbors(
+                node.id,
+                TraversalDirection::Both,
+                graph_depth.min(2),
+                24,
+            ) else {
+                continue;
+            };
+            for (neighbor, hop, weight) in neighbors {
+                if !matches!(
+                    neighbor.node_type,
+                    NodeType::Fact | NodeType::Concept | NodeType::Entity
+                ) {
+                    continue;
+                }
+                let key = neighbor
+                    .properties
+                    .get("canonical_key")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("node:{}", neighbor.id));
+                let matched = query_keys.contains(&key);
+                candidates
+                    .entry(key)
+                    .or_insert((neighbor, hop, weight, matched));
+            }
+        }
     }
 
     fn expand_recent_graph_messages(
@@ -550,9 +754,9 @@ impl AgentCore {
             embedding_id,
         )?;
 
-        // Extract entities and concepts from the message content
+        // Extract code-aware entities and module concepts from the message content
         let mut entities = self.extract_entities_from_text(content);
-        let mut concepts = self.extract_concepts_from_text(content);
+        let mut concepts = graph_extract::extract_concepts(&entities);
 
         // Also extract entities and concepts from reasoning if available
         // This provides richer context for the knowledge graph
@@ -562,7 +766,7 @@ impl AgentCore {
                 message_id
             );
             let reasoning_entities = self.extract_entities_from_text(reasoning_text);
-            let reasoning_concepts = self.extract_concepts_from_text(reasoning_text);
+            let reasoning_concepts = graph_extract::extract_concepts(&reasoning_entities);
 
             // Merge reasoning entities with content entities (boosting confidence for duplicates)
             for mut reasoning_entity in reasoning_entities {
@@ -596,12 +800,14 @@ impl AgentCore {
             }
         }
 
-        // Create nodes for entities
+        // Upsert canonical entity hubs across sessions in `project.db`
         for entity in entities {
-            let entity_node_id = self.persistence.insert_graph_node(
+            let key = graph_extract::canonical_entity_key(&entity.entity_type, &entity.name);
+            let entity_node_id = self.persistence.upsert_canonical_graph_node(
                 &self.session_id,
                 NodeType::Entity,
                 &entity.entity_type,
+                &key,
                 &json!({
                     "name": entity.name,
                     "type": entity.entity_type,
@@ -610,7 +816,7 @@ impl AgentCore {
                 None,
             )?;
 
-            // Create edge from message to entity
+            // Create edge from message to canonical entity hub
             self.persistence.insert_graph_edge(
                 &self.session_id,
                 message_node_id,
@@ -622,12 +828,14 @@ impl AgentCore {
             )?;
         }
 
-        // Create nodes for concepts
+        // Upsert canonical concept hubs across sessions in `project.db`
         for concept in concepts {
-            let concept_node_id = self.persistence.insert_graph_node(
+            let key = graph_extract::canonical_entity_key("concept", &concept.name);
+            let concept_node_id = self.persistence.upsert_canonical_graph_node(
                 &self.session_id,
                 NodeType::Concept,
                 "Concept",
+                &key,
                 &json!({
                     "name": concept.name,
                     "extracted_from": message_id,
@@ -635,7 +843,7 @@ impl AgentCore {
                 None,
             )?;
 
-            // Create edge from message to concept
+            // Create edge from message to canonical concept hub
             self.persistence.insert_graph_edge(
                 &self.session_id,
                 message_node_id,
@@ -680,90 +888,8 @@ impl AgentCore {
         Ok(())
     }
 
-    // Entity extraction - can use fast model if configured
+    // Deterministic code & workspace entity extraction (zero LLM calls).
     fn extract_entities_from_text(&self, text: &str) -> Vec<ExtractedEntity> {
-        // If fast reasoning is enabled and task is delegated to fast model, use it
-        if self.profile.fast_reasoning
-            && self.fast_provider.is_some()
-            && self
-                .profile
-                .fast_model_tasks
-                .contains(&"entity_extraction".to_string())
-        {
-            // Use fast model for entity extraction (would be async in production)
-            debug!("Using fast model for entity extraction");
-            // For now, fall back to simple extraction
-            // In production, this would call the fast model async
-        }
-
-        let mut entities = Vec::new();
-
-        // Simple pattern matching for demonstration
-        // In production, use a proper NER model or fast LLM
-
-        // Extract URLs
-        let url_regex = regex::Regex::new(r"https?://[^\s]+").unwrap();
-        for mat in url_regex.find_iter(text) {
-            entities.push(ExtractedEntity {
-                name: mat.as_str().to_string(),
-                entity_type: "URL".to_string(),
-                confidence: 0.9,
-            });
-        }
-
-        // Extract email addresses
-        let email_regex =
-            regex::Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b").unwrap();
-        for mat in email_regex.find_iter(text) {
-            entities.push(ExtractedEntity {
-                name: mat.as_str().to_string(),
-                entity_type: "Email".to_string(),
-                confidence: 0.9,
-            });
-        }
-
-        // Extract quoted text as potential entities
-        let quote_regex = regex::Regex::new(r#""([^"]+)""#).unwrap();
-        for cap in quote_regex.captures_iter(text) {
-            if let Some(quoted) = cap.get(1) {
-                entities.push(ExtractedEntity {
-                    name: quoted.as_str().to_string(),
-                    entity_type: "Quote".to_string(),
-                    confidence: 0.7,
-                });
-            }
-        }
-
-        entities
-    }
-
-    // Concept extraction (simplified - in production use topic modeling)
-    fn extract_concepts_from_text(&self, text: &str) -> Vec<ExtractedConcept> {
-        let mut concepts = Vec::new();
-
-        // Keywords that indicate concepts (simplified)
-        let concept_keywords = vec![
-            ("graph", "Knowledge Graph"),
-            ("memory", "Memory System"),
-            ("embedding", "Embeddings"),
-            ("tool", "Tool Usage"),
-            ("agent", "Agent System"),
-            ("database", "Database"),
-            ("query", "Query Processing"),
-            ("node", "Graph Node"),
-            ("edge", "Graph Edge"),
-        ];
-
-        let text_lower = text.to_lowercase();
-        for (keyword, concept_name) in concept_keywords {
-            if text_lower.contains(keyword) {
-                concepts.push(ExtractedConcept {
-                    name: concept_name.to_string(),
-                    relevance: 0.6,
-                });
-            }
-        }
-
-        concepts
+        graph_extract::extract_entities(text, self.working_dir.as_deref())
     }
 }

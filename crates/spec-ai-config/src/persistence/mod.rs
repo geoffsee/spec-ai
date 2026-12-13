@@ -794,6 +794,95 @@ impl Persistence {
         }
     }
 
+    /// Upsert a canonical graph node across all sessions in the project database.
+    pub fn upsert_canonical_graph_node(
+        &self,
+        session_id: &str,
+        node_type: spec_ai_knowledge_graph::NodeType,
+        label: &str,
+        canonical_key: &str,
+        properties: &serde_json::Value,
+        embedding_id: Option<i64>,
+    ) -> anyhow::Result<i64> {
+        let rt = tokio::runtime::Handle::try_current().ok();
+        match rt {
+            Some(handle) => block_on_handle(
+                &handle,
+                self.backend.graph_repository().upsert_canonical_graph_node(
+                    session_id,
+                    node_type,
+                    label,
+                    canonical_key,
+                    properties,
+                    embedding_id,
+                ),
+            ),
+            None => {
+                let rt = tokio::runtime::Runtime::new()?;
+                rt.block_on(self.backend.graph_repository().upsert_canonical_graph_node(
+                    session_id,
+                    node_type,
+                    label,
+                    canonical_key,
+                    properties,
+                    embedding_id,
+                ))
+            },
+        }
+    }
+
+    /// List graph nodes across all sessions in the project database.
+    pub fn list_project_graph_nodes(
+        &self,
+        node_type: Option<spec_ai_knowledge_graph::NodeType>,
+        limit: Option<i64>,
+    ) -> anyhow::Result<Vec<GraphNode>> {
+        let rt = tokio::runtime::Handle::try_current().ok();
+        match rt {
+            Some(handle) => block_on_handle(
+                &handle,
+                self.backend
+                    .graph_repository()
+                    .list_project_graph_nodes(node_type, limit),
+            ),
+            None => {
+                let rt = tokio::runtime::Runtime::new()?;
+                rt.block_on(
+                    self.backend
+                        .graph_repository()
+                        .list_project_graph_nodes(node_type, limit),
+                )
+            },
+        }
+    }
+
+    /// Traverse project-wide neighbors returning `(node, hop_depth, edge_weight)`.
+    pub fn traverse_project_neighbors(
+        &self,
+        node_id: i64,
+        direction: spec_ai_knowledge_graph::TraversalDirection,
+        depth: usize,
+        max_nodes: usize,
+    ) -> anyhow::Result<Vec<(GraphNode, usize, f32)>> {
+        let rt = tokio::runtime::Handle::try_current().ok();
+        match rt {
+            Some(handle) => block_on_handle(
+                &handle,
+                self.backend
+                    .graph_repository()
+                    .traverse_project_neighbors(node_id, direction, depth, max_nodes),
+            ),
+            None => {
+                let rt = tokio::runtime::Runtime::new()?;
+                rt.block_on(
+                    self.backend
+                        .graph_repository()
+                        .traverse_project_neighbors(node_id, direction, depth, max_nodes),
+                )
+            },
+        }
+    }
+
     // ---------- Transcriptions ----------
 
     /// Insert a transcription chunk and return its ID.

@@ -777,6 +777,211 @@ impl KnowledgeGraphStore {
         Ok(result)
     }
 
+    /// Upsert a canonical node across all sessions in the project database by
+    /// `(node_type, properties->>'canonical_key')`. Increments `touch_count` and
+    /// merges any new properties on hit, or inserts a new node on miss.
+    pub fn upsert_canonical_node(
+        &self,
+        session_id: &str,
+        node_type: NodeType,
+        label: &str,
+        canonical_key: &str,
+        properties: &JsonValue,
+        embedding_id: Option<i64>,
+    ) -> Result<i64> {
+        let existing: Option<(i64, String)> = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT id, properties FROM graph_nodes
+                 WHERE node_type = ?
+                   AND json_extract_string(properties, '$.canonical_key') = ?
+                 ORDER BY id ASC
+                 LIMIT 1",
+            )?;
+            let mut rows = stmt.query(params![node_type.as_str(), canonical_key])?;
+            if let Some(row) = rows.next()? {
+                Some((row.get(0)?, row.get(1)?))
+            } else {
+                None
+            }
+        };
+
+        if let Some((existing_id, existing_props_str)) = existing {
+            let mut merged = serde_json::from_str::<JsonValue>(&existing_props_str)
+                .unwrap_or_else(|_| JsonValue::Object(Map::new()));
+            let Some(obj) = merged.as_object_mut() else {
+                return Ok(existing_id);
+            };
+            let prev_count = obj.get("touch_count").and_then(|v| v.as_u64()).unwrap_or(1);
+            if let Some(new_map) = properties.as_object() {
+                for (k, v) in new_map.iter().filter(|(k, v)| {
+                    k.as_str() != "touch_count" && k.as_str() != "canonical_key" && !v.is_null()
+                }) {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+            obj.insert("canonical_key".to_string(), JsonValue::from(canonical_key));
+            obj.insert("touch_count".to_string(), JsonValue::from(prev_count + 1));
+            obj.insert("last_session_id".to_string(), JsonValue::from(session_id));
+            self.update_graph_node(existing_id, &merged)?;
+            return Ok(existing_id);
+        }
+
+        let mut initial = properties.clone();
+        if let Some(obj) = initial.as_object_mut() {
+            obj.insert("canonical_key".to_string(), JsonValue::from(canonical_key));
+            obj.entry("touch_count".to_string())
+                .or_insert_with(|| JsonValue::from(1u64));
+            obj.insert("last_session_id".to_string(), JsonValue::from(session_id));
+        }
+        self.insert_graph_node(session_id, node_type, label, &initial, embedding_id)
+    }
+
+    /// List graph nodes across all sessions in the project database, ordered by
+    /// most recently updated first.
+    pub fn list_project_graph_nodes(
+        &self,
+        node_type: Option<NodeType>,
+        limit: Option<i64>,
+    ) -> Result<Vec<GraphNode>> {
+        let conn = self.conn();
+        let lim = limit.unwrap_or(100);
+        if let Some(nt) = node_type {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, node_type, label, properties, embedding_id,
+                        CAST(created_at AS TEXT), CAST(updated_at AS TEXT)
+                 FROM graph_nodes
+                 WHERE node_type = ?
+                 ORDER BY updated_at DESC, id DESC
+                 LIMIT ?",
+            )?;
+            let mut rows = stmt.query(params![nt.as_str(), lim])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(Self::row_to_graph_node(row)?);
+            }
+            Ok(out)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, node_type, label, properties, embedding_id,
+                        CAST(created_at AS TEXT), CAST(updated_at AS TEXT)
+                 FROM graph_nodes
+                 ORDER BY updated_at DESC, id DESC
+                 LIMIT ?",
+            )?;
+            let mut rows = stmt.query(params![lim])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(Self::row_to_graph_node(row)?);
+            }
+            Ok(out)
+        }
+    }
+
+    /// List graph edges across all sessions in the project database.
+    pub fn list_project_graph_edges(
+        &self,
+        source_id: Option<i64>,
+        target_id: Option<i64>,
+    ) -> Result<Vec<GraphEdge>> {
+        let conn = self.conn();
+        match (source_id, target_id) {
+            (Some(src), Some(tgt)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, session_id, source_id, target_id, edge_type, predicate, properties, weight,
+                            CAST(temporal_start AS TEXT), CAST(temporal_end AS TEXT), CAST(created_at AS TEXT)
+                     FROM graph_edges WHERE source_id = ? AND target_id = ?",
+                )?;
+                let query = stmt.query(params![src, tgt])?;
+                Self::collect_graph_edges(query)
+            },
+            (Some(src), None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, session_id, source_id, target_id, edge_type, predicate, properties, weight,
+                            CAST(temporal_start AS TEXT), CAST(temporal_end AS TEXT), CAST(created_at AS TEXT)
+                     FROM graph_edges WHERE source_id = ?",
+                )?;
+                let query = stmt.query(params![src])?;
+                Self::collect_graph_edges(query)
+            },
+            (None, Some(tgt)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, session_id, source_id, target_id, edge_type, predicate, properties, weight,
+                            CAST(temporal_start AS TEXT), CAST(temporal_end AS TEXT), CAST(created_at AS TEXT)
+                     FROM graph_edges WHERE target_id = ?",
+                )?;
+                let query = stmt.query(params![tgt])?;
+                Self::collect_graph_edges(query)
+            },
+            (None, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, session_id, source_id, target_id, edge_type, predicate, properties, weight,
+                            CAST(temporal_start AS TEXT), CAST(temporal_end AS TEXT), CAST(created_at AS TEXT)
+                     FROM graph_edges LIMIT 500",
+                )?;
+                let query = stmt.query([])?;
+                Self::collect_graph_edges(query)
+            },
+        }
+    }
+
+    /// Project-scoped BFS neighbor traversal returning `(GraphNode, hop_depth, edge_weight)`.
+    pub fn traverse_project_neighbors(
+        &self,
+        node_id: i64,
+        direction: TraversalDirection,
+        depth: usize,
+        max_nodes: usize,
+    ) -> Result<Vec<(GraphNode, usize, f32)>> {
+        if depth == 0 || max_nodes == 0 {
+            return Ok(vec![]);
+        }
+        let mut visited = HashSet::new();
+        let mut result = Vec::new();
+        let mut queue = VecDeque::new();
+        queue.push_back((node_id, 0usize, 1.0f32));
+        visited.insert(node_id);
+
+        while let Some((current_id, current_depth, current_weight)) = queue.pop_front() {
+            if current_depth > 0
+                && let Some(node) = self.get_graph_node(current_id)?
+            {
+                result.push((node, current_depth, current_weight));
+                if result.len() >= max_nodes {
+                    break;
+                }
+            }
+            if current_depth >= depth {
+                continue;
+            }
+            let edges = match direction {
+                TraversalDirection::Outgoing => {
+                    self.list_project_graph_edges(Some(current_id), None)?
+                },
+                TraversalDirection::Incoming => {
+                    self.list_project_graph_edges(None, Some(current_id))?
+                },
+                TraversalDirection::Both => {
+                    let mut out_edges = self.list_project_graph_edges(Some(current_id), None)?;
+                    out_edges.extend(self.list_project_graph_edges(None, Some(current_id))?);
+                    out_edges
+                },
+            };
+            for edge in edges {
+                let next_id = match direction {
+                    TraversalDirection::Outgoing => edge.target_id,
+                    TraversalDirection::Incoming => edge.source_id,
+                    TraversalDirection::Both if edge.source_id == current_id => edge.target_id,
+                    TraversalDirection::Both => edge.source_id,
+                };
+                if visited.insert(next_id) {
+                    queue.push_back((next_id, current_depth + 1, edge.weight));
+                }
+            }
+        }
+        Ok(result)
+    }
+
     fn row_to_graph_node(row: &duckdb::Row) -> Result<GraphNode> {
         let id: i64 = row.get(0)?;
         let session_id: String = row.get(1)?;

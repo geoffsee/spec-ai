@@ -32,13 +32,33 @@ pub struct TurnOutcome {
     pub correction: bool,
 }
 
+/// Smoothing constant for bounded tool-outcome rate `(s - e) / (s + e + k)`.
+const TOOL_RATE_SMOOTHING_K: f32 = 4.0;
+
 /// Score outcome facts with configurable weights; label 0 means fast, 1 main.
 pub fn score_outcome(
     outcome: &TurnOutcome,
     weights: &CortexOutcomeWeights,
 ) -> (f32, Option<usize>) {
-    let reward = outcome.tool_successes as f32 * weights.tool_success
-        + outcome.tool_errors as f32 * weights.tool_error
+    let s = outcome.tool_successes as f32;
+    let e = outcome.tool_errors as f32;
+    let tool_total = s + e;
+    let tool_term = if tool_total > 0.0 {
+        let rate = (s - e) / (tool_total + TOOL_RATE_SMOOTHING_K);
+        if rate >= 0.0 {
+            // Cap positive tool contribution so turn-level penalties (safety_stop,
+            // provider_error, correction) can always pull the reward negative even
+            // on 20–60+ tool-call turns.
+            let pos_scale = (weights.tool_success * 2.5).clamp(0.0, 0.5);
+            rate * pos_scale
+        } else {
+            let neg_scale = weights.tool_error.abs().clamp(0.0, 1.0);
+            rate * neg_scale
+        }
+    } else {
+        0.0
+    };
+    let reward = tool_term
         + f32::from(outcome.safety_stop) * weights.safety_stop
         + f32::from(outcome.provider_error) * weights.provider_error
         + f32::from(outcome.fast_accepted) * weights.fast_accepted
@@ -831,27 +851,74 @@ mod tests {
             ),
             (-0.2, Some(1))
         );
-        assert_eq!(
-            score_outcome(
-                &TurnOutcome {
-                    tool_errors: 99,
-                    ..Default::default()
-                },
-                &weights
-            )
-            .0,
-            -1.0
+        let many_errors = score_outcome(
+            &TurnOutcome {
+                tool_errors: 99,
+                ..Default::default()
+            },
+            &weights,
+        )
+        .0;
+        assert!((-1.0..-0.3).contains(&many_errors), "got {many_errors}");
+
+        let many_successes = score_outcome(
+            &TurnOutcome {
+                tool_successes: 60,
+                ..Default::default()
+            },
+            &weights,
+        )
+        .0;
+        assert!(
+            many_successes > 0.3 && many_successes < 0.5,
+            "clean 60-tool turn should be meaningfully positive without saturating at 1.0: {many_successes}"
         );
+
+        // Safety stop, provider error, and correction must pull reward negative even after 60 successes.
+        let safety_stopped = score_outcome(
+            &TurnOutcome {
+                tool_successes: 60,
+                safety_stop: true,
+                ..Default::default()
+            },
+            &weights,
+        )
+        .0;
+        assert!(
+            safety_stopped < 0.0,
+            "60-tool safety_stop must be negative, got {safety_stopped}"
+        );
+        let provider_failed = score_outcome(
+            &TurnOutcome {
+                tool_successes: 60,
+                provider_error: true,
+                ..Default::default()
+            },
+            &weights,
+        )
+        .0;
+        assert!(
+            provider_failed < 0.0,
+            "60-tool provider_error must be negative, got {provider_failed}"
+        );
+        let corrected = score_outcome(
+            &TurnOutcome {
+                tool_successes: 60,
+                correction: true,
+                ..Default::default()
+            },
+            &weights,
+        )
+        .0;
+        assert!(
+            corrected < 0.0,
+            "60-tool correction must be negative, got {corrected}"
+        );
+
+        // Zero-tool turn yields neutral 0.0.
         assert_eq!(
-            score_outcome(
-                &TurnOutcome {
-                    tool_successes: 99,
-                    ..Default::default()
-                },
-                &weights
-            )
-            .0,
-            1.0
+            score_outcome(&TurnOutcome::default(), &weights),
+            (0.0, None)
         );
         assert!(
             score_outcome(

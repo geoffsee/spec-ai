@@ -3,20 +3,52 @@ use crate::agent::model::ToolCall;
 use std::collections::HashMap;
 use tracing::Instrument;
 
-/// Number of identical failed `rg` or `file_edit` calls allowed before the
+/// Number of identical failed `rg`, `file_edit`, or `search` calls allowed before the
 /// retry-loop guard stops further identical retries and forces a change of approach.
 const MAX_IDENTICAL_FAILED_RETRIES: usize = 2;
 
-/// Tracks identical failed `rg` and `file_edit` calls within a single turn to
-/// stop runaway retry loops before they waste tokens.
-#[derive(Default)]
+/// Default number of identical `search` calls (whether successful or failed) allowed
+/// without an intervening file mutation before the retry-loop guard intercepts the next
+/// identical call and nudges the model to change approach before `max_repeated_tool_calls`
+/// terminates the run.
+const MAX_IDENTICAL_SEARCH_REPEATS: usize = 2;
+
+/// Tracks identical failed `rg`, `file_edit`, and `search` calls — as well as repeated
+/// identical `search` calls with no intervening file edits — within a single turn to
+/// stop runaway retry loops before they waste tokens or trip `max_repeated_tool_calls`.
 struct RetryLoopGuard {
     failed_counts: HashMap<String, usize>,
+    search_call_counts: HashMap<String, usize>,
+    search_repeat_limit: usize,
+}
+
+impl Default for RetryLoopGuard {
+    fn default() -> Self {
+        Self {
+            failed_counts: HashMap::new(),
+            search_call_counts: HashMap::new(),
+            search_repeat_limit: MAX_IDENTICAL_SEARCH_REPEATS,
+        }
+    }
 }
 
 impl RetryLoopGuard {
+    /// Creates a guard whose `search` repeat limit is strictly below
+    /// `max_repeated_tool_calls` (when `max_repeated_tool_calls > 1`) so repeated
+    /// identical `search` calls are intercepted with a recoverable nudge before the
+    /// fatal safety limit terminates the run.
+    fn with_max_repeated_tool_calls(max_repeated_tool_calls: usize) -> Self {
+        let search_repeat_limit =
+            MAX_IDENTICAL_SEARCH_REPEATS.min(max_repeated_tool_calls.saturating_sub(1).max(1));
+        Self {
+            failed_counts: HashMap::new(),
+            search_call_counts: HashMap::new(),
+            search_repeat_limit,
+        }
+    }
+
     fn is_guarded_tool(tool_name: &str) -> bool {
-        matches!(tool_name, "rg" | "file_edit")
+        matches!(tool_name, "rg" | "file_edit" | "search")
     }
 
     fn canonical_key(tool_name: &str, args: &Value) -> String {
@@ -34,36 +66,85 @@ impl RetryLoopGuard {
             "file_edit" => {
                 "Change approach: re-read the file with file_read to verify exact lines, include more unique surrounding context, or rewrite the file with file_write."
             },
+            "search" => {
+                "You already ran this exact search query. Change the query, use `rg` or `file_read` on a specific path, or proceed to editing."
+            },
             _ => "Change approach instead of retrying the same arguments.",
         }
     }
 
-    /// Rejects empty or missing `rg` patterns before invoking the tool.
+    /// Rejects empty or missing `rg` patterns or `search` queries before invoking the tool.
     fn validate_before_call(tool_name: &str, args: &Value) -> Option<String> {
-        if tool_name != "rg" {
-            return None;
-        }
-        let pattern = args.get("pattern").and_then(Value::as_str);
-        match pattern {
-            Some(pat) if !pat.trim().is_empty() => None,
-            _ => Some(
-                "rg rejected before execution: 'pattern' must be a non-empty string. Provide a concrete search pattern (or fixed_strings=true for literal text), or use file_read / glob instead."
-                    .to_string(),
-            ),
+        match tool_name {
+            "rg" => {
+                let pattern = args.get("pattern").and_then(Value::as_str);
+                match pattern {
+                    Some(pat) if !pat.trim().is_empty() => None,
+                    _ => Some(
+                        "rg rejected before execution: 'pattern' must be a non-empty string. Provide a concrete search pattern (or fixed_strings=true for literal text), or use file_read / glob instead."
+                            .to_string(),
+                    ),
+                }
+            },
+            "search" => {
+                let query = args.get("query").and_then(Value::as_str);
+                match query {
+                    Some(q) if !q.trim().is_empty() => None,
+                    _ => Some(
+                        "search rejected before execution: 'query' must be a non-empty string. Provide a concrete search query, or use `rg` / `file_read` on a specific path instead."
+                            .to_string(),
+                    ),
+                }
+            },
+            _ => None,
         }
     }
 
-    /// Returns a stop-and-change-approach error if an identical `rg` or `file_edit`
-    /// call has already failed `MAX_IDENTICAL_FAILED_RETRIES` times in this turn.
+    /// Returns a stop-and-change-approach error if an identical `rg`, `file_edit`, or
+    /// `search` call has already failed `MAX_IDENTICAL_FAILED_RETRIES` times, or if an
+    /// identical `search` call has already been executed `search_repeat_limit` times
+    /// without an intervening file mutation.
     fn check_blocked(&self, tool_name: &str, args: &Value) -> Option<String> {
         if !Self::is_guarded_tool(tool_name) {
             return None;
         }
         let key = Self::canonical_key(tool_name, args);
-        let count = self.failed_counts.get(&key).copied().unwrap_or(0);
-        if count >= MAX_IDENTICAL_FAILED_RETRIES {
+        let failed_count = self.failed_counts.get(&key).copied().unwrap_or(0);
+        if tool_name == "search" {
+            let search_count = self.search_call_counts.get(&key).copied().unwrap_or(0);
+            let effective_count = search_count.max(failed_count);
+            if failed_count >= MAX_IDENTICAL_FAILED_RETRIES
+                || effective_count >= self.search_repeat_limit
+            {
+                let repeat_count = effective_count + 1;
+                tracing::info!(
+                    event = "retry_loop_guard_search_blocked",
+                    tool_name = "search",
+                    repeat_count = repeat_count,
+                    prior_calls = effective_count,
+                    failed_calls = failed_count,
+                    "Blocked repeated identical search call before max_repeated_tool_calls"
+                );
+                let detail = if failed_count >= MAX_IDENTICAL_FAILED_RETRIES {
+                    format!(
+                        "Identical 'search' call already failed {failed_count} times with the same arguments."
+                    )
+                } else {
+                    format!(
+                        "You already ran this exact 'search' query {effective_count} times with the same arguments and no intervening file edits."
+                    )
+                };
+                return Some(format!(
+                    "RETRY_LOOP_STOPPED: {detail} Do NOT retry it unchanged. {}",
+                    Self::change_approach_hint(tool_name)
+                ));
+            }
+            return None;
+        }
+
+        if failed_count >= MAX_IDENTICAL_FAILED_RETRIES {
             Some(format!(
-                "RETRY_LOOP_STOPPED: Identical '{tool_name}' call already failed {count} times with the same arguments. Do NOT retry it unchanged. {}",
+                "RETRY_LOOP_STOPPED: Identical '{tool_name}' call already failed {failed_count} times with the same arguments. Do NOT retry it unchanged. {}",
                 Self::change_approach_hint(tool_name)
             ))
         } else {
@@ -71,7 +152,7 @@ impl RetryLoopGuard {
         }
     }
 
-    /// Records a failed `rg` or `file_edit` call. When the failure count reaches
+    /// Records a failed `rg`, `file_edit`, or `search` call. When the failure count reaches
     /// `MAX_IDENTICAL_FAILED_RETRIES`, returns an explicit warning instructing the
     /// model to stop and change approach.
     fn record_failure(&mut self, tool_name: &str, args: &Value) -> Option<String> {
@@ -79,6 +160,9 @@ impl RetryLoopGuard {
             return None;
         }
         let key = Self::canonical_key(tool_name, args);
+        if tool_name == "search" {
+            *self.search_call_counts.entry(key.clone()).or_insert(0) += 1;
+        }
         let entry = self.failed_counts.entry(key).or_insert(0);
         *entry += 1;
         if *entry >= MAX_IDENTICAL_FAILED_RETRIES {
@@ -92,11 +176,16 @@ impl RetryLoopGuard {
         }
     }
 
-    /// Clears tracked failures when a file mutation succeeds so subsequent calls
+    /// Tracks successful `search` calls for identical-repeat detection, and clears tracked
+    /// failures and search repeat counts when a file mutation succeeds so subsequent calls
     /// against updated file contents are evaluated fresh.
-    fn record_success(&mut self, tool_name: &str) {
+    fn record_success(&mut self, tool_name: &str, args: &Value) {
         if matches!(tool_name, "file_edit" | "file_write") {
             self.failed_counts.clear();
+            self.search_call_counts.clear();
+        } else if tool_name == "search" {
+            let key = Self::canonical_key(tool_name, args);
+            *self.search_call_counts.entry(key).or_insert(0) += 1;
         }
     }
 }
@@ -355,7 +444,9 @@ impl AgentCore {
                         accumulated_usage,
                         approval_denied: false,
                         tool_images: Vec::new(),
-                        retry_guard: RetryLoopGuard::default(),
+                        retry_guard: RetryLoopGuard::with_max_repeated_tool_calls(
+                            self.safety_config.max_repeated_tool_calls,
+                        ),
                     },
                 )
                 .await?;
@@ -1008,7 +1099,9 @@ impl AgentCore {
                         false,
                     );
                     if result.success {
-                        state.retry_guard.record_success(tool_name);
+                        state
+                            .retry_guard
+                            .record_success(tool_name, resolved_args.as_ref());
                     }
                     if tool_name == "file_read"
                         && result.success
@@ -1868,7 +1961,7 @@ mod retry_guard_tests {
         );
 
         // Successful file_write resets tracked failures because file contents changed.
-        guard.record_success("file_write");
+        guard.record_success("file_write", &json!({"path": "src/lib.rs"}));
         assert!(guard.check_blocked("file_edit", &edit_args).is_none());
     }
 
@@ -1897,5 +1990,104 @@ mod retry_guard_tests {
             third.contains("RETRY_LOOP_STOPPED"),
             "expected RETRY_LOOP_STOPPED on 3rd attempt, got: {third}"
         );
+    }
+
+    #[test]
+    fn retry_loop_guard_blocks_repeated_identical_search_before_max_repeated_tool_calls() {
+        // With max_repeated_tool_calls = 3 (as in spec-ai.config.toml), the 3rd identical
+        // search call must be intercepted with a recoverable nudge before a 4th call could
+        // trip max_repeated_tool_calls.
+        let mut guard = RetryLoopGuard::with_max_repeated_tool_calls(3);
+        let args = json!({"query": "RetryLoopGuard", "root": "crates/spec-ai-core"});
+        let args_reordered = json!({"root": "crates/spec-ai-core", "query": "RetryLoopGuard"});
+
+        assert!(guard.check_blocked("search", &args).is_none());
+        guard.record_success("search", &args);
+        assert!(guard.check_blocked("search", &args).is_none());
+        guard.record_success("search", &args_reordered);
+
+        let blocked = guard
+            .check_blocked("search", &args)
+            .expect("3rd identical search call should be intercepted");
+        assert!(
+            blocked.contains("RETRY_LOOP_STOPPED")
+                && blocked.contains("rg")
+                && blocked.contains("file_read")
+                && blocked.contains("editing"),
+            "expected actionable search nudge, got: {blocked}"
+        );
+
+        // With a tighter max_repeated_tool_calls = 2, the 2nd identical search call must
+        // be intercepted so the model receives the nudge before the fatal limit fires.
+        let mut tight_guard = RetryLoopGuard::with_max_repeated_tool_calls(2);
+        assert!(tight_guard.check_blocked("search", &args).is_none());
+        tight_guard.record_success("search", &args);
+        let tight_blocked = tight_guard
+            .check_blocked("search", &args)
+            .expect("2nd identical search should be intercepted when max_repeated_tool_calls=2");
+        assert!(tight_blocked.contains("RETRY_LOOP_STOPPED"));
+
+        // An intervening file mutation resets search repeat tracking.
+        guard.record_success("file_edit", &json!({"path": "src/lib.rs"}));
+        assert!(guard.check_blocked("search", &args).is_none());
+    }
+
+    #[test]
+    fn retry_loop_guard_blocks_repeated_failed_search_and_rejects_empty_query() {
+        assert!(RetryLoopGuard::validate_before_call("search", &json!({})).is_some());
+        assert!(RetryLoopGuard::validate_before_call("search", &json!({"query": ""})).is_some());
+        assert!(
+            RetryLoopGuard::validate_before_call("search", &json!({"query": "  \t\n"})).is_some()
+        );
+        assert!(
+            RetryLoopGuard::validate_before_call("search", &json!({"query": "fn main"})).is_none()
+        );
+
+        let mut guard = RetryLoopGuard::default();
+        let bad_regex = json!({"query": "[unclosed", "regex": true});
+
+        assert!(guard.check_blocked("search", &bad_regex).is_none());
+        assert!(guard.record_failure("search", &bad_regex).is_none());
+        assert!(guard.check_blocked("search", &bad_regex).is_none());
+
+        let warning = guard
+            .record_failure("search", &bad_regex)
+            .expect("2nd failed search should emit warning");
+        assert!(warning.contains("RETRY_LOOP_WARNING"));
+
+        let blocked = guard
+            .check_blocked("search", &bad_regex)
+            .expect("3rd failed search should be blocked");
+        assert!(
+            blocked.contains("RETRY_LOOP_STOPPED")
+                && blocked.contains("rg")
+                && blocked.contains("file_read"),
+            "expected actionable search block message, got: {blocked}"
+        );
+    }
+
+    #[test]
+    fn retry_loop_guard_allows_distinct_search_queries() {
+        let mut guard = RetryLoopGuard::with_max_repeated_tool_calls(3);
+        let queries = [
+            json!({"query": "RetryLoopGuard"}),
+            json!({"query": "max_repeated_tool_calls"}),
+            json!({"query": "RetryLoopGuard", "root": "crates/spec-ai-core"}),
+            json!({"query": "RetryLoopGuard", "root": "crates/spec-ai-cli"}),
+            json!({"query": "RetryLoopGuard", "file_extensions": ["rs"]}),
+        ];
+
+        for query in &queries {
+            assert!(
+                guard.check_blocked("search", query).is_none(),
+                "distinct query should not be blocked: {query}"
+            );
+            guard.record_success("search", query);
+        }
+
+        // A second call to one of the earlier distinct queries is still allowed (count 1 -> 2),
+        // while a different query remains unblocked.
+        assert!(guard.check_blocked("search", &queries[0]).is_none());
+        assert!(guard.check_blocked("search", &queries[1]).is_none());
     }
 }

@@ -2794,3 +2794,117 @@ async fn last_turn_usage_preserved_on_mid_flight_error_and_reset_on_immediate_er
     );
     assert_eq!(agent.last_turn_usage(), None);
 }
+
+#[derive(Debug)]
+struct RepeatingSearchUntilNudgedProvider {
+    calls: std::sync::atomic::AtomicUsize,
+    root: String,
+    saw_retry_loop_nudge: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl ModelProvider for RepeatingSearchUntilNudgedProvider {
+    async fn generate(&self, prompt: &str, _config: &GenerationConfig) -> Result<ModelResponse> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if prompt.contains("RETRY_LOOP_STOPPED") {
+            self.saw_retry_loop_nudge
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return Ok(ModelResponse {
+                content: "Changed approach after search retry guard nudge.".to_string(),
+                model: "repeating-search-mock".to_string(),
+                usage: None,
+                finish_reason: Some("stop".to_string()),
+                tool_calls: None,
+                reasoning: None,
+            });
+        }
+
+        Ok(ModelResponse {
+            content: String::new(),
+            model: "repeating-search-mock".to_string(),
+            usage: None,
+            finish_reason: Some("tool_calls".to_string()),
+            tool_calls: Some(vec![ToolCall {
+                id: format!("search-call-{call}"),
+                function_name: "search".to_string(),
+                arguments: json!({
+                    "query": "target_symbol",
+                    "root": self.root,
+                }),
+            }]),
+            reasoning: None,
+        })
+    }
+
+    async fn stream(
+        &self,
+        _prompt: &str,
+        _config: &GenerationConfig,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ModelStreamItem>> + Send>>> {
+        anyhow::bail!("RepeatingSearchUntilNudgedProvider does not support streaming")
+    }
+
+    fn metadata(&self) -> ProviderMetadata {
+        ProviderMetadata {
+            name: "RepeatingSearchUntilNudgedProvider".to_string(),
+            supported_models: vec!["repeating-search-mock".to_string()],
+            supports_streaming: false,
+        }
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
+#[tokio::test]
+async fn retry_loop_guard_intercepts_repeated_search_before_max_repeated_tool_calls() {
+    let (mut agent, dir) = create_test_agent("retry-loop-search-intercept");
+    std::fs::write(dir.path().join("sample.rs"), "fn target_symbol() {}\n").unwrap();
+
+    agent.profile.enable_graph = false;
+    agent.profile.allowed_tools = Some(vec!["search".to_string()]);
+    agent
+        .tool_registry
+        .register(Arc::new(crate::tools::builtin::SearchTool::new()));
+    agent.set_approval_override(Some(ApprovalMode::Allow));
+    agent = agent.with_safety_config(SafetyConfig {
+        max_repeated_tool_calls: 3,
+        max_tool_loop_iterations: 10,
+        ..SafetyConfig::default()
+    });
+
+    let provider = Arc::new(RepeatingSearchUntilNudgedProvider {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        root: dir.path().to_string_lossy().to_string(),
+        saw_retry_loop_nudge: std::sync::atomic::AtomicBool::new(false),
+    });
+    agent.provider = provider.clone();
+
+    let output = agent.run_step("Find target_symbol").await.unwrap();
+
+    assert!(
+        provider
+            .saw_retry_loop_nudge
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "expected model to receive RETRY_LOOP_STOPPED nudge before max_repeated_tool_calls"
+    );
+    assert_eq!(output.finish_reason.as_deref(), Some("stop"));
+    assert!(
+        output.safety.limit_hit.is_none(),
+        "run should recover via nudge instead of hitting safety limit: {:?}",
+        output.safety.limit_hit
+    );
+    assert_eq!(output.tool_invocations.len(), 3);
+    assert!(output.tool_invocations[0].success);
+    assert!(output.tool_invocations[1].success);
+    assert!(!output.tool_invocations[2].success);
+    assert!(
+        output.tool_invocations[2]
+            .error
+            .as_deref()
+            .is_some_and(|err| err.contains("RETRY_LOOP_STOPPED") && err.contains("file_read")),
+        "expected 3rd search to fail with RETRY_LOOP_STOPPED nudge, got: {:?}",
+        output.tool_invocations[2].error
+    );
+}

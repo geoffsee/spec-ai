@@ -119,12 +119,61 @@ impl SafetyStats {
     }
 }
 
+const CONVERGENCE_LOOKBACK_CALLS: usize = 8;
+
 #[derive(Debug)]
 struct SafetyState {
     config: SafetyConfig,
     stats: SafetyStats,
     repeated_tool_calls: HashMap<String, usize>,
     reserved: spec_ai_supervisor::BudgetAllowance,
+    /// `(model_call_index, error_count)` snapshots from `cargo` / compiler check runs.
+    check_error_history: Vec<(usize, usize)>,
+}
+
+impl SafetyState {
+    /// Returns `true` when the latest failing check (`error_count > 0`) has
+    /// strictly fewer errors than the check recorded at least
+    /// `CONVERGENCE_LOOKBACK_CALLS` model calls earlier.
+    fn is_converging(&self) -> bool {
+        let Some(&(latest_call, latest_errors)) = self.check_error_history.last() else {
+            return false;
+        };
+        if latest_errors == 0 || latest_call < CONVERGENCE_LOOKBACK_CALLS {
+            return false;
+        }
+        let target_call = latest_call - CONVERGENCE_LOOKBACK_CALLS;
+        let Some(&(_, earlier_errors)) = self
+            .check_error_history
+            .iter()
+            .rev()
+            .find(|&&(call, _)| call <= target_call)
+        else {
+            return false;
+        };
+        latest_errors < earlier_errors
+    }
+
+    fn allow_converging_extension(&self, limit_name: &str, configured: u64, observed: u64) -> bool {
+        let hard_ceiling = configured.saturating_mul(2);
+        if observed <= hard_ceiling && self.is_converging() {
+            spec_ai_otel::instrument::record_counter(
+                "agent.safety.converging_limit_extended",
+                1,
+                &[spec_ai_otel::KeyValue::new("limit", limit_name.to_string())],
+            );
+            tracing::info!(
+                limit = limit_name,
+                configured,
+                observed,
+                hard_ceiling,
+                "Extending turn limit while failing-check error count is converging"
+            );
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Shared, cloneable safety budget for all cost-bearing work in one run.
@@ -145,6 +194,7 @@ impl RunSafetyBudget {
                 stats,
                 repeated_tool_calls: HashMap::new(),
                 reserved: Default::default(),
+                check_error_history: Vec::new(),
             })),
         }
     }
@@ -190,6 +240,47 @@ impl RunSafetyBudget {
         clamped
     }
 
+    /// Parse the failing error/test count from a compiler/clippy/cargo-test
+    /// shell output. Returns `None` if the output does not look like a check run.
+    pub fn parse_check_error_count(output: &str) -> Option<usize> {
+        let mut saw_check_marker = false;
+        let mut errors = 0usize;
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("error: could not compile")
+                || trimmed.starts_with("error: aborting due to")
+                || trimmed.starts_with("error: build failed")
+            {
+                saw_check_marker = true;
+                continue;
+            }
+            if trimmed.starts_with("error[") || trimmed.starts_with("error:") {
+                saw_check_marker = true;
+                errors += 1;
+            } else if trimmed.starts_with("test ") && trimmed.ends_with("... FAILED") {
+                saw_check_marker = true;
+                errors += 1;
+            } else if trimmed.starts_with("test result: ok.")
+                || trimmed.starts_with("test result: FAILED.")
+                || trimmed.starts_with("Finished `")
+            {
+                saw_check_marker = true;
+            }
+        }
+        saw_check_marker.then_some(errors)
+    }
+
+    /// Record a shell tool output if it looks like a compiler/clippy/test check,
+    /// tracking `(model_call_count, error_count)` for converging-turn extension.
+    pub fn record_shell_check_output(&self, output: &str) {
+        let Some(error_count) = Self::parse_check_error_count(output) else {
+            return;
+        };
+        let mut state = self.inner.lock().expect("safety budget poisoned");
+        let call_idx = state.stats.model_calls;
+        state.check_error_history.push((call_idx, error_count));
+    }
+
     pub fn record_loop_iteration(&self) -> Result<(), SafetyLimitHit> {
         let mut state = self.inner.lock().expect("safety budget poisoned");
         if !state.config.enabled {
@@ -201,7 +292,13 @@ impl RunSafetyBudget {
         spec_ai_otel::instrument::record_counter("agent.loop.iterations", 1, &[]);
         let observed = state.stats.loop_iterations;
         let configured = state.config.max_tool_loop_iterations as u64;
-        if observed as u64 > configured {
+        if observed as u64 > configured
+            && !state.allow_converging_extension(
+                "max_tool_loop_iterations",
+                configured,
+                observed as u64,
+            )
+        {
             return Err(Self::set_hit(
                 &mut state,
                 "max_tool_loop_iterations",
@@ -225,7 +322,13 @@ impl RunSafetyBudget {
             .model_calls
             .saturating_add(state.reserved.model_calls as usize);
         let configured = state.config.max_model_calls_per_run as u64;
-        if model_calls as u64 > configured {
+        if model_calls as u64 > configured
+            && !state.allow_converging_extension(
+                "max_model_calls_per_run",
+                configured,
+                model_calls as u64,
+            )
+        {
             return Err(Self::set_hit(
                 &mut state,
                 "max_model_calls_per_run",
@@ -323,7 +426,13 @@ impl RunSafetyBudget {
             .tool_calls
             .saturating_add(state.reserved.tool_calls as usize);
         let configured = state.config.max_tool_calls_per_run as u64;
-        if tool_calls as u64 > configured {
+        if tool_calls as u64 > configured
+            && !state.allow_converging_extension(
+                "max_tool_calls_per_run",
+                configured,
+                tool_calls as u64,
+            )
+        {
             return Err(Self::set_hit(
                 &mut state,
                 "max_tool_calls_per_run",
@@ -861,5 +970,70 @@ mod tests {
         assert_eq!(final_stats.total_tokens, 10_000);
         assert_eq!(final_stats.uncached_tokens, 3_500);
         assert_eq!(final_stats.effective_total_tokens(Some(0.0)), 3_500);
+    }
+
+    #[test]
+    fn converging_turn_limit_extends_up_to_2x_only_while_errors_fall_over_8_calls() {
+        let cfg = SafetyConfig {
+            enabled: true,
+            max_model_calls_per_run: 10,
+            max_tool_loop_iterations: 10,
+            max_tool_calls_per_run: 20,
+            ..SafetyConfig::default()
+        };
+        let budget = RunSafetyBudget::new(cfg);
+
+        // Call 1: 4 clippy errors
+        budget.record_model_call("p").unwrap();
+        budget.record_loop_iteration().unwrap();
+        budget.record_shell_check_output(
+            "error: lint 1\nerror: lint 2\nerror: lint 3\nerror: lint 4\nerror: could not compile `policygate`",
+        );
+
+        // Calls 2..=10: advance to base limit, with check at call 10 showing 2 errors (< 4 from 9 calls earlier)
+        for _ in 2..=10 {
+            budget.record_model_call("p").unwrap();
+            budget.record_loop_iteration().unwrap();
+        }
+        budget.record_shell_check_output(
+            "error: lint 1\nerror: lint 2\nerror: could not compile `policygate`",
+        );
+
+        // Call 11..=20: converging (2 < 4 from >=8 calls ago) -> extended up to 2x ceiling (20)
+        for _ in 11..=20 {
+            budget.record_model_call("p").unwrap();
+            budget.record_loop_iteration().unwrap();
+        }
+
+        // Call 21: exceeds hard 2x ceiling -> MUST fail even though still converging
+        let hit = budget.record_model_call("p").unwrap_err();
+        assert_eq!(hit.limit, "max_model_calls_per_run");
+        assert_eq!(hit.configured, 10);
+        assert_eq!(hit.observed, 21);
+
+        // Flat or rising error count must NOT extend past base limit
+        let flat_budget = RunSafetyBudget::new(SafetyConfig {
+            enabled: true,
+            max_model_calls_per_run: 10,
+            max_tool_loop_iterations: 10,
+            ..SafetyConfig::default()
+        });
+        flat_budget.record_model_call("p").unwrap();
+        flat_budget.record_shell_check_output("error: a\nerror: b\nerror: could not compile `x`");
+        for _ in 2..=10 {
+            flat_budget.record_model_call("p").unwrap();
+        }
+        flat_budget.record_shell_check_output("error: a\nerror: b\nerror: could not compile `x`");
+        assert!(flat_budget.record_model_call("p").is_err());
+
+        // Passing check (0 errors) does not need extension; non-check output returns None
+        assert_eq!(
+            RunSafetyBudget::parse_check_error_count("test result: ok. 12 passed; 0 failed"),
+            Some(0)
+        );
+        assert_eq!(
+            RunSafetyBudget::parse_check_error_count("hello world"),
+            None
+        );
     }
 }

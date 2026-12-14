@@ -795,6 +795,7 @@ impl AgentCore {
                     sdk_tool_calls.len() as u64,
                     &[spec_ai_otel::KeyValue::new("outcome", "requested")],
                 );
+                let invocations_before = state.tool_invocations.len();
                 if let Some(hit) = self
                     .process_sdk_tool_calls(
                         run_id,
@@ -811,6 +812,12 @@ impl AgentCore {
                     safety_stop = Some(hit);
                     break;
                 }
+
+                state.tool_invocations[invocations_before..]
+                    .iter()
+                    .filter(|inv| inv.name == "shell")
+                    .filter_map(|inv| inv.output.as_deref())
+                    .for_each(|out| safety.record_shell_check_output(out));
 
                 let goal_completed = state.goal_context.as_ref().is_some_and(|goal| {
                     goal.requires_tool

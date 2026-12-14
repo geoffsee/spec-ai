@@ -552,7 +552,7 @@ pub struct ModelConfig {
 pub struct EmbeddingsConfig {
     /// Embeddings provider (`"openai"`, `"mlx"`, `"lmstudio"`, `"model2vec"`, `"ort"`).
     pub provider: String,
-    /// Model identifier (e.g. `"minishlab/potion-base-2M"`,
+    /// Model identifier (e.g. `"minishlab/blink-code-16M"`,
     /// `"ibm-granite/granite-embedding-small-english-r2"`, `"text-embedding-3-small"`,
     /// or a local directory path for local backends).
     pub model: String,
@@ -576,9 +576,9 @@ impl EmbeddingsConfig {
     /// `model.embeddings_model` are unset for non-mock chat providers.
     pub const DEFAULT_LOCAL_PROVIDER: &'static str = "model2vec";
 
-    /// Default local embeddings model (`~7.6 MB`, sub-millisecond median latency,
-    /// lazy-cached in `~/.spec-ai/models/`).
-    pub const DEFAULT_LOCAL_MODEL: &'static str = "minishlab/potion-base-2M";
+    /// Default local embeddings model (code-focused static embeddings,
+    /// sub-millisecond median latency, lazy-cached in `~/.spec-ai/models/`).
+    pub const DEFAULT_LOCAL_MODEL: &'static str = "minishlab/blink-code-16M";
 
     /// Known supported embeddings provider identifiers.
     pub const SUPPORTED_PROVIDERS: [&'static str; 7] = [
@@ -1708,12 +1708,12 @@ provider = "mock"
 
 [embeddings]
 provider = "model2vec"
-model = "minishlab/potion-base-2M"
+model = "minishlab/blink-code-16M"
 "#;
         let config: AppConfig = toml::from_str(toml_str).unwrap();
         let emb = config.embeddings.as_ref().expect("embeddings section");
         assert_eq!(emb.provider, "model2vec");
-        assert_eq!(emb.model, "minishlab/potion-base-2M");
+        assert_eq!(emb.model, "minishlab/blink-code-16M");
         assert!(emb.base_url.is_none());
         assert!(emb.api_key_source.is_none());
         assert!(emb.cache_dir.is_none());
@@ -1764,7 +1764,7 @@ embeddings_model = "text-embedding-3-small"
 
         let local_default = EmbeddingsConfig::default_local();
         assert_eq!(local_default.provider, "model2vec");
-        assert_eq!(local_default.model, "minishlab/potion-base-2M");
+        assert_eq!(local_default.model, "minishlab/blink-code-16M");
         assert!(local_default.validate().is_ok());
 
         let unknown = EmbeddingsConfig {

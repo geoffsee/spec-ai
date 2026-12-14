@@ -251,7 +251,7 @@ impl EmbeddingsService for OpenAIEmbeddingsService {
 ///    When falling back, `model.api_key_source` is ONLY forwarded to OpenAI
 ///    embeddings when `model.provider` is `"openai"` (never leaking non-OpenAI
 ///    chat credentials such as Anthropic keys into OpenAI embeddings).
-/// 3. Default local embeddings (`model2vec` / `minishlab/potion-base-2M`) for
+/// 3. Default local embeddings (`model2vec` / `minishlab/blink-code-16M`) for
 ///    non-mock chat providers so semantic memory and Neocortex novelty recall
 ///    work out of the box without an external proxy. When `model.provider` is
 ///    `"mock"`, returns `Ok(None)` so unit tests and offline mock runs never
@@ -582,7 +582,7 @@ mod tests {
             .unwrap()
             .expect("non-mock provider should default to local model2vec embeddings");
         assert_eq!(client.provider_name(), "model2vec");
-        assert_eq!(client.model(), "minishlab/potion-base-2M");
+        assert_eq!(client.model(), "minishlab/blink-code-16M");
     }
 
     #[test]
@@ -611,7 +611,7 @@ mod tests {
         config.model.api_key_source = Some("env:NONEXISTENT_ANTHROPIC_KEY_XYZ".to_string());
         config.embeddings = Some(EmbeddingsConfig {
             provider: "model2vec".to_string(),
-            model: "minishlab/potion-base-2M".to_string(),
+            model: "minishlab/blink-code-16M".to_string(),
             ..Default::default()
         });
 
@@ -619,7 +619,7 @@ mod tests {
             .unwrap()
             .expect("client should be created");
         assert_eq!(client.provider_name(), "model2vec");
-        assert_eq!(client.model(), "minishlab/potion-base-2M");
+        assert_eq!(client.model(), "minishlab/blink-code-16M");
     }
 
     #[test]
@@ -628,7 +628,7 @@ mod tests {
             ("openai", "text-embedding-3-small"),
             ("mlx", "mlx-community/embed"),
             ("lmstudio", "text-embedding-nomic"),
-            ("model2vec", "minishlab/potion-base-2M"),
+            ("model2vec", "minishlab/blink-code-16M"),
             ("ort", "ibm-granite/granite-embedding-small-english-r2"),
         ] {
             let mut config = AppConfig::default();

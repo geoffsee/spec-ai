@@ -167,7 +167,7 @@ fn decode_tensor_f32(dtype: Dtype, data: &[u8]) -> Result<Vec<f32>> {
 }
 
 /// Pure-Rust static token embedding service compatible with Model2Vec models
-/// (such as `minishlab/potion-base-2M`).
+/// (such as `minishlab/blink-code-16M`).
 ///
 /// Supports loading from a local directory containing `tokenizer.json` and
 /// `model.safetensors`, or lazily downloading those files from Hugging Face

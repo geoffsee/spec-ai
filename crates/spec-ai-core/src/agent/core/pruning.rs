@@ -574,14 +574,25 @@ fn extract_shell_exit_code(output: &str) -> Option<i64> {
     None
 }
 
+/// Maximum number of subsequent tool exchanges a failing shell output may stay
+/// pinned before normal pruning resumes, preventing unbounded context bloat
+/// when a turn gets stuck in a long edit/search loop (Experiment 06).
+const PINNED_FAILING_SHELL_MAX_AGE_EXCHANGES: usize = 12;
+
 /// Return the segment index of the most recent shell exchange if and only if
-/// that exchange completed with a non-zero exit code.
+/// that exchange completed with a non-zero exit code and occurred within
+/// `PINNED_FAILING_SHELL_MAX_AGE_EXCHANGES` subsequent tool exchanges.
 fn latest_failing_shell_index(segments: &[ToolLoopSegment]) -> Option<usize> {
+    let mut subsequent_exchanges = 0usize;
     for (idx, segment) in segments.iter().enumerate().rev() {
         let ToolLoopSegment::ToolExchange(ex) = segment else {
             continue;
         };
         if ex.deduplicated || !is_shell_tool(&ex.tool_name) {
+            subsequent_exchanges += 1;
+            if subsequent_exchanges > PINNED_FAILING_SHELL_MAX_AGE_EXCHANGES {
+                return None;
+            }
             continue;
         }
         return match &ex.outcome {
@@ -2466,5 +2477,65 @@ mod tests {
         );
         assert_eq!(extract_shell_exit_code("stdout ok\nexit_code=1\n"), Some(1));
         assert_eq!(extract_shell_exit_code("PAYLOAD_1_PAYLOAD_1_"), None);
+    }
+
+    #[test]
+    fn pinned_failing_shell_expires_after_max_age_exchanges() {
+        let mut transcript = ToolLoopTranscript::new("base\n".into());
+        let config = PruneConfig {
+            recent_tool_results_to_keep: 2,
+            stale_tool_result_max_chars: 100,
+            checkpoint_interval: 3,
+            checkpoint_max_unpruned_chars: 0,
+        };
+        let failing_shell =
+            make_shell_json_output("cargo clippy", 101, &"ERR_TTL_CHECK ".repeat(40));
+
+        transcript.push_tool_success(
+            "call-0",
+            "shell",
+            &json!({"command": "cargo clippy"}),
+            failing_shell.clone(),
+            "\n\ncontinue".into(),
+        );
+
+        // Push 6 subsequent file_read exchanges -> checkpoint advances, still <= 12 -> pinned.
+        for i in 1..=6 {
+            transcript.push_tool_success(
+                format!("call-{i}"),
+                "file_read",
+                &json!({"path": format!("src/f{i}.rs")}),
+                "short".into(),
+                "\n\ncontinue".into(),
+            );
+        }
+        let mid = transcript.render(config);
+        assert!(mid.checkpoint_advanced);
+        assert!(
+            mid.prompt.contains("ERR_TTL_CHECK"),
+            "failing shell output should stay pinned within max age"
+        );
+
+        // Push 9 more exchanges (total 15 > PINNED_FAILING_SHELL_MAX_AGE_EXCHANGES = 12).
+        // Next checkpoint must release the pin and prune the stale shell output.
+        for i in 7..=15 {
+            transcript.push_tool_success(
+                format!("call-{i}"),
+                "file_read",
+                &json!({"path": format!("src/f{i}.rs")}),
+                "short".into(),
+                "\n\ncontinue".into(),
+            );
+        }
+        let expired = transcript.render(config);
+        assert!(expired.checkpoint_advanced);
+        assert!(
+            !expired.prompt.contains("ERR_TTL_CHECK"),
+            "failing shell pin must expire after PINNED_FAILING_SHELL_MAX_AGE_EXCHANGES"
+        );
+        assert!(expired.prompt.contains(&format!(
+            "[pruned tool result: shell ({} chars); re-read if needed]",
+            failing_shell.chars().count()
+        )));
     }
 }

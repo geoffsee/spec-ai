@@ -606,11 +606,20 @@ impl AgentCore {
 
             let use_fast = step_route_ctx.as_ref().is_some_and(|(_, d)| d.use_fast);
             if let Some((_, decision)) = &step_route_ctx {
+                let route_name = if decision.use_fast { "fast" } else { "main" };
+                spec_ai_otel::instrument::record_counter(
+                    "cortex.tool_loop_route.decision",
+                    1,
+                    &[
+                        spec_ai_otel::KeyValue::new("route", route_name),
+                        spec_ai_otel::KeyValue::new("cold_start_probe", decision.cold_start_probe),
+                    ],
+                );
                 info!(
                     target: "agent_cortex",
                     run_id = %run_id,
                     step = step_idx,
-                    route = if decision.use_fast { "fast" } else { "main" },
+                    route = route_name,
                     p_fast = decision.probs[0],
                     p_main = decision.probs[1],
                     cold_start_probe = decision.cold_start_probe,
@@ -783,6 +792,12 @@ impl AgentCore {
                         "Trained tool-loop router from fast-model tool execution"
                     );
                     cortex.train_tool_loop_route(step_emb, label);
+                    let route_label = ["fast", "main"][label.min(1)];
+                    spec_ai_otel::instrument::record_counter(
+                        "cortex.tool_loop_route.train",
+                        1,
+                        &[spec_ai_otel::KeyValue::new("label", route_label)],
+                    );
                 }
                 if let Some(hit) = tool_hit {
                     final_response = RunSafetyBudget::safety_response(&hit);
@@ -1363,6 +1378,14 @@ impl AgentCore {
         };
         if let Some(cortex) = self.cortex.as_mut() {
             cortex.train_tool_loop_route(emb, label);
+            spec_ai_otel::instrument::record_counter(
+                "cortex.tool_loop_route.train",
+                1,
+                &[spec_ai_otel::KeyValue::new(
+                    "label",
+                    if label == 0 { "fast" } else { "main" },
+                )],
+            );
         }
     }
 
@@ -1400,6 +1423,7 @@ impl AgentCore {
         }
         *readonly_calls_since_check_fail += new_invocations.len();
         if *readonly_calls_since_check_fail >= 4 {
+            spec_ai_otel::instrument::record_counter("agent.loop.edit_progress_hint", 1, &[]);
             transcript.push_notice(
                 "\n\nEDIT_PROGRESS_HINT: You have run multiple consecutive read/search calls since the last failing check without editing any file. Apply a targeted file_edit (or file_write) to fix the reported error/warning, then re-run the check.",
             );
@@ -1562,6 +1586,11 @@ impl AgentCore {
             let Some(reason) = redo_reason else {
                 return (attempt, true, None);
             };
+            spec_ai_otel::instrument::record_counter(
+                "cortex.tool_loop_route.redo",
+                1,
+                &[spec_ai_otel::KeyValue::new("reason", reason)],
+            );
             info!(
                 target: "agent_cortex",
                 run_id = %run_id,

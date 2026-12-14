@@ -1,4 +1,4 @@
-use crate::files::{EditRequest, FileScope, FileService};
+use crate::files::{EditOutcome, EditRequest, FileScope, FileService};
 use crate::tools::{Tool, ToolExecutionContext, ToolResult};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -7,13 +7,30 @@ use serde_json::Value;
 use std::sync::Arc;
 
 #[derive(Debug, Deserialize)]
-struct FileEditArgs {
-    path: String,
+struct FileEditItemArgs {
+    #[serde(alias = "file_path")]
+    path: Option<String>,
+    #[serde(alias = "old_text")]
     old_string: String,
+    #[serde(alias = "new_text")]
     new_string: String,
     expected_replacements: Option<usize>,
     #[serde(default)]
     replace_all: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileEditArgs {
+    #[serde(alias = "file_path")]
+    path: Option<String>,
+    #[serde(alias = "old_text")]
+    old_string: Option<String>,
+    #[serde(alias = "new_text")]
+    new_string: Option<String>,
+    expected_replacements: Option<usize>,
+    #[serde(default)]
+    replace_all: bool,
+    edits: Option<Vec<FileEditItemArgs>>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -27,7 +44,33 @@ struct FileEditOutput {
     warning: Option<String>,
 }
 
-/// Exact search-and-replace edits on text files.
+#[derive(Debug, serde::Serialize)]
+struct FileEditBatchOutput {
+    edit_count: usize,
+    file_count: usize,
+    total_replacements: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    no_op: bool,
+    message: String,
+    files: Vec<FileEditOutput>,
+}
+
+fn outcome_to_output(outcome: EditOutcome) -> FileEditOutput {
+    let message = if outcome.no_op {
+        "No changes needed: file already matches the requested text.".to_string()
+    } else {
+        format!("Replaced {} occurrence(s)", outcome.replacements)
+    };
+    FileEditOutput {
+        path: outcome.path.to_string_lossy().into_owned(),
+        replacements: outcome.replacements,
+        no_op: outcome.no_op,
+        message,
+        warning: outcome.checkpoint_warning,
+    }
+}
+
+/// Exact search-and-replace edits on text files (single edit or atomic multi-edit batch).
 pub struct FileEditTool {
     files: Arc<FileService>,
 }
@@ -55,7 +98,7 @@ impl Tool for FileEditTool {
     }
 
     fn description(&self) -> &str {
-        "Edits a text file by replacing an exact old_string with new_string. Read the whole file with file_read first in this session. Fails when old_string is not found or matches a different number of times than expected_replacements (default 1); set replace_all to replace every occurrence."
+        "Edits one or more text files by replacing exact old_string matches with new_string. For a single edit, pass path, old_string, and new_string. To batch multiple edits in one call (same file or multiple files), pass edits: [{old_string, new_string, path?}] with an optional top-level default path. All edits for a file are validated and applied atomically. Read each target file in full with file_read first in this session."
     }
 
     fn parameters(&self) -> Value {
@@ -64,28 +107,60 @@ impl Tool for FileEditTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Relative or absolute path of the file to edit"
+                    "description": "Relative or absolute path of the file to edit (required for single edit; optional default path for items in edits)"
                 },
                 "old_string": {
                     "type": "string",
-                    "description": "Exact text to replace, including whitespace and indentation"
+                    "description": "Exact text to replace, including whitespace and indentation (single-edit mode)"
                 },
                 "new_string": {
                     "type": "string",
-                    "description": "Replacement text"
+                    "description": "Replacement text (single-edit mode)"
                 },
                 "expected_replacements": {
                     "type": "integer",
-                    "description": "How many occurrences old_string must match (default 1)",
+                    "description": "How many occurrences old_string must match (default 1, single-edit mode)",
                     "minimum": 1
                 },
                 "replace_all": {
                     "type": "boolean",
-                    "description": "Replace every occurrence of old_string",
+                    "description": "Replace every occurrence of old_string (single-edit mode)",
                     "default": false
+                },
+                "edits": {
+                    "type": "array",
+                    "description": "Batch of edits to apply atomically per file. Each item replaces old_string with new_string and uses its own path if provided, otherwise the top-level path.",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {
+                                "type": "string",
+                                "description": "Optional file path override for this edit (defaults to top-level path)"
+                            },
+                            "old_string": {
+                                "type": "string",
+                                "description": "Exact text to replace, including whitespace and indentation"
+                            },
+                            "new_string": {
+                                "type": "string",
+                                "description": "Replacement text"
+                            },
+                            "expected_replacements": {
+                                "type": "integer",
+                                "description": "How many occurrences old_string must match (default 1)",
+                                "minimum": 1
+                            },
+                            "replace_all": {
+                                "type": "boolean",
+                                "description": "Replace every occurrence of old_string",
+                                "default": false
+                            }
+                        },
+                        "required": ["old_string", "new_string"]
+                    }
                 }
-            },
-            "required": ["path", "old_string", "new_string"]
+            }
         })
     }
 
@@ -102,14 +177,92 @@ impl Tool for FileEditTool {
         let args: FileEditArgs =
             serde_json::from_value(args).context("Failed to parse file_edit arguments")?;
         let scope = FileScope::from_context(&context);
+
+        if let Some(edits) = args.edits {
+            if args.old_string.is_some() || args.new_string.is_some() {
+                return Ok(ToolResult::failure(
+                    "Provide either (old_string, new_string) for a single edit or edits[] for batch edits, not both.",
+                ));
+            }
+            if edits.is_empty() {
+                return Ok(ToolResult::failure("edits must not be empty."));
+            }
+
+            let mut requests = Vec::with_capacity(edits.len());
+            for (index, item) in edits.iter().enumerate() {
+                let Some(path) = item.path.as_deref().or(args.path.as_deref()) else {
+                    return Ok(ToolResult::failure(format!(
+                        "edits[{index}] is missing 'path' and no top-level 'path' was provided"
+                    )));
+                };
+                requests.push(EditRequest {
+                    path,
+                    old_string: &item.old_string,
+                    new_string: &item.new_string,
+                    expected_replacements: item.expected_replacements,
+                    replace_all: item.replace_all,
+                });
+            }
+
+            let outcomes = match self.files.edit_batch(&scope, &requests).await {
+                Ok(outcomes) => outcomes,
+                Err(e) => return Ok(ToolResult::failure(format!("{e:#}"))),
+            };
+
+            let edit_count = edits.len();
+            let file_count = outcomes.len();
+            let total_replacements: usize = outcomes.iter().map(|o| o.replacements).sum();
+            let all_no_op = outcomes.iter().all(|o| o.no_op);
+
+            if edit_count > 1 {
+                tracing::info!(
+                    event = "file_edit_multi_applied",
+                    edit_count = edit_count,
+                    file_count = file_count,
+                    total_replacements = total_replacements,
+                    no_op = all_no_op,
+                    "Applied multi-edit batch"
+                );
+            }
+
+            let files: Vec<FileEditOutput> = outcomes.into_iter().map(outcome_to_output).collect();
+            let message = if all_no_op {
+                "No changes needed: all files already match the requested text.".to_string()
+            } else {
+                format!(
+                    "Applied {edit_count} edit(s) ({total_replacements} replacement(s)) across {file_count} file(s)"
+                )
+            };
+            let output = FileEditBatchOutput {
+                edit_count,
+                file_count,
+                total_replacements,
+                no_op: all_no_op,
+                message,
+                files,
+            };
+            return Ok(ToolResult::success(
+                serde_json::to_string(&output)
+                    .context("Failed to serialize file_edit batch output")?,
+            ));
+        }
+
+        let (Some(path), Some(old_string), Some(new_string)) =
+            (args.path, args.old_string, args.new_string)
+        else {
+            return Ok(ToolResult::failure(
+                "Missing required parameters: provide either (path, old_string, new_string) for a single edit or edits[] for batch edits.",
+            ));
+        };
+
         let outcome = match self
             .files
             .edit(
                 &scope,
                 EditRequest {
-                    path: &args.path,
-                    old_string: &args.old_string,
-                    new_string: &args.new_string,
+                    path: &path,
+                    old_string: &old_string,
+                    new_string: &new_string,
                     expected_replacements: args.expected_replacements,
                     replace_all: args.replace_all,
                 },
@@ -119,18 +272,7 @@ impl Tool for FileEditTool {
             Ok(outcome) => outcome,
             Err(e) => return Ok(ToolResult::failure(format!("{e:#}"))),
         };
-        let message = if outcome.no_op {
-            "No changes needed: file already matches the requested text.".to_string()
-        } else {
-            format!("Replaced {} occurrence(s)", outcome.replacements)
-        };
-        let output = FileEditOutput {
-            path: outcome.path.to_string_lossy().into_owned(),
-            replacements: outcome.replacements,
-            no_op: outcome.no_op,
-            message,
-            warning: outcome.checkpoint_warning,
-        };
+        let output = outcome_to_output(outcome);
         Ok(ToolResult::success(
             serde_json::to_string(&output).context("Failed to serialize file_edit output")?,
         ))
@@ -468,5 +610,496 @@ fn second() {
             "multi-byte UTF-8 diagnostic should remain bounded, got {} bytes",
             utf8_msg.len()
         );
+    }
+
+    #[tokio::test]
+    async fn single_edit_backwards_compatible_replaces_text() {
+        let h = EditHarness::new();
+        fs::write(h.root.join("single.rs"), "let x = 1;\nlet y = 2;\n").unwrap();
+        assert!(h.read_file("single.rs", "s1").await.success);
+
+        let res = h
+            .edit_file(
+                json!({
+                    "path": h.path("single.rs"),
+                    "old_string": "let x = 1;",
+                    "new_string": "let x = 42;"
+                }),
+                "s1",
+                "r1",
+            )
+            .await;
+
+        assert!(res.success, "expected single edit success, got {res:?}");
+        let parsed: Value = serde_json::from_str(&res.output).unwrap();
+        assert_eq!(parsed["replacements"], 1);
+        assert_eq!(parsed["message"], "Replaced 1 occurrence(s)");
+        assert!(parsed.get("files").is_none());
+        assert_eq!(
+            fs::read_to_string(h.root.join("single.rs")).unwrap(),
+            "let x = 42;\nlet y = 2;\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_edit_applies_multiple_hunks_in_arbitrary_order_atomically() {
+        let h = EditHarness::new();
+        let original = "\
+fn alpha() -> i32 {
+    let val = 1;
+    val
+}
+
+fn beta() -> i32 {
+    let tag = \"old\";
+    let tag2 = \"old\";
+    0
+}
+
+fn gamma() -> i32 {
+    let result = 100;
+    result
+}
+";
+        fs::write(h.root.join("multi.rs"), original).unwrap();
+        assert!(h.read_file("multi.rs", "s1").await.success);
+
+        // Hunks intentionally listed out of file order (gamma -> alpha -> beta with replace_all).
+        let res = h
+            .edit_file(
+                json!({
+                    "path": h.path("multi.rs"),
+                    "edits": [
+                        {
+                            "old_string": "let result = 100;",
+                            "new_string": "let result = 200;"
+                        },
+                        {
+                            "old_text": "let val = 1;",
+                            "new_text": "let val = 2;"
+                        },
+                        {
+                            "old_string": "\"old\"",
+                            "new_string": "\"new\"",
+                            "replace_all": true
+                        }
+                    ]
+                }),
+                "s1",
+                "r1",
+            )
+            .await;
+
+        assert!(res.success, "expected multi-edit success, got {res:?}");
+        let parsed: Value = serde_json::from_str(&res.output).unwrap();
+        assert_eq!(parsed["edit_count"], 3);
+        assert_eq!(parsed["file_count"], 1);
+        assert_eq!(parsed["total_replacements"], 4);
+        assert_eq!(parsed["files"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["files"][0]["replacements"], 4);
+
+        let updated = fs::read_to_string(h.root.join("multi.rs")).unwrap();
+        assert!(updated.contains("let val = 2;"));
+        assert!(updated.contains("let tag = \"new\";"));
+        assert!(updated.contains("let tag2 = \"new\";"));
+        assert!(updated.contains("let result = 200;"));
+        assert!(!updated.contains("\"old\""));
+        assert_eq!(h.files.checkpoints("s1").unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn multi_edit_batches_edits_across_multiple_files_and_supports_default_path() {
+        let h = EditHarness::new();
+        fs::write(
+            h.root.join("a.rs"),
+            "pub const A: i32 = 1;\npub const A2: i32 = 2;\n",
+        )
+        .unwrap();
+        fs::write(h.root.join("b.rs"), "pub const B: i32 = 10;\n").unwrap();
+        assert!(h.read_file("a.rs", "s1").await.success);
+        assert!(h.read_file("b.rs", "s1").await.success);
+
+        let res = h
+            .edit_file(
+                json!({
+                    "path": h.path("a.rs"),
+                    "edits": [
+                        {
+                            "old_string": "pub const A: i32 = 1;",
+                            "new_string": "pub const A: i32 = 11;"
+                        },
+                        {
+                            "path": h.path("b.rs"),
+                            "old_string": "pub const B: i32 = 10;",
+                            "new_string": "pub const B: i32 = 20;"
+                        },
+                        {
+                            "old_string": "pub const A2: i32 = 2;",
+                            "new_string": "pub const A2: i32 = 22;"
+                        }
+                    ]
+                }),
+                "s1",
+                "r1",
+            )
+            .await;
+
+        assert!(res.success, "expected multi-file edit success, got {res:?}");
+        let parsed: Value = serde_json::from_str(&res.output).unwrap();
+        assert_eq!(parsed["edit_count"], 3);
+        assert_eq!(parsed["file_count"], 2);
+        assert_eq!(parsed["total_replacements"], 3);
+        assert_eq!(
+            fs::read_to_string(h.root.join("a.rs")).unwrap(),
+            "pub const A: i32 = 11;\npub const A2: i32 = 22;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(h.root.join("b.rs")).unwrap(),
+            "pub const B: i32 = 20;\n"
+        );
+
+        // Undo reverts both files together from the single run checkpoint.
+        let undo = h.files.undo("s1", None).await.unwrap();
+        assert!(
+            matches!(undo, crate::files::UndoOutcome::Restored { ref restored, .. } if restored.len() == 2),
+            "expected both files restored, got {undo:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(h.root.join("a.rs")).unwrap(),
+            "pub const A: i32 = 1;\npub const A2: i32 = 2;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(h.root.join("b.rs")).unwrap(),
+            "pub const B: i32 = 10;\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_edit_rejects_overlapping_hunks_without_modifying_file() {
+        let h = EditHarness::new();
+        let original = "fn demo() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\n";
+        fs::write(h.root.join("overlap.rs"), original).unwrap();
+        assert!(h.read_file("overlap.rs", "s1").await.success);
+
+        // Partial overlap across line 3.
+        let partial = h
+            .edit_file(
+                json!({
+                    "path": h.path("overlap.rs"),
+                    "edits": [
+                        {
+                            "old_string": "    let a = 1;\n    let b = 2;",
+                            "new_string": "    let a = 10;\n    let b = 20;"
+                        },
+                        {
+                            "old_string": "    let b = 2;\n    let c = 3;",
+                            "new_string": "    let b = 200;\n    let c = 300;"
+                        }
+                    ]
+                }),
+                "s1",
+                "r1",
+            )
+            .await;
+
+        assert!(!partial.success, "overlapping hunks must be rejected");
+        let err = partial.error.as_deref().unwrap();
+        assert!(err.contains("Overlapping edits"), "{err}");
+        assert!(err.contains("edits[0]"), "{err}");
+        assert!(err.contains("edits[1]"), "{err}");
+        assert_eq!(
+            fs::read_to_string(h.root.join("overlap.rs")).unwrap(),
+            original,
+            "file must remain untouched after overlap rejection"
+        );
+        assert!(h.files.checkpoints("s1").unwrap().is_empty());
+
+        // Duplicate identical target span is also rejected.
+        let duplicate = h
+            .edit_file(
+                json!({
+                    "path": h.path("overlap.rs"),
+                    "edits": [
+                        {
+                            "old_string": "let a = 1;",
+                            "new_string": "let a = 10;"
+                        },
+                        {
+                            "old_string": "let a = 1;",
+                            "new_string": "let a = 20;"
+                        }
+                    ]
+                }),
+                "s1",
+                "r2",
+            )
+            .await;
+
+        assert!(!duplicate.success);
+        let dup_err = duplicate.error.as_deref().unwrap();
+        assert!(dup_err.contains("Overlapping edits"), "{dup_err}");
+        assert_eq!(
+            fs::read_to_string(h.root.join("overlap.rs")).unwrap(),
+            original
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_edit_rejects_mismatched_hunk_with_index_diagnostic_and_rolls_back_all_files() {
+        let h = EditHarness::new();
+        let orig_a = "let alpha = 1;\nlet beta = 2;\n";
+        let orig_b = "let gamma = 3;\nlet delta = 4;\n";
+        fs::write(h.root.join("a.rs"), orig_a).unwrap();
+        fs::write(h.root.join("b.rs"), orig_b).unwrap();
+        assert!(h.read_file("a.rs", "s1").await.success);
+        assert!(h.read_file("b.rs", "s1").await.success);
+
+        // Hunk 0 in a.rs matches, but hunk 1 in b.rs fails with 0 matches.
+        let res = h
+            .edit_file(
+                json!({
+                    "edits": [
+                        {
+                            "path": h.path("a.rs"),
+                            "old_string": "let alpha = 1;",
+                            "new_string": "let alpha = 99;"
+                        },
+                        {
+                            "path": h.path("b.rs"),
+                            "old_string": "let gamma = 999;",
+                            "new_string": "let gamma = 30;"
+                        }
+                    ]
+                }),
+                "s1",
+                "r1",
+            )
+            .await;
+
+        assert!(!res.success);
+        let err = res.error.as_deref().unwrap();
+        assert!(err.contains("edits[1] failed"), "{err}");
+        assert!(err.contains("0 matches"), "{err}");
+        assert!(err.contains("L1: let gamma = 3;"), "{err}");
+
+        // Atomic rollback: neither a.rs nor b.rs was modified.
+        assert_eq!(fs::read_to_string(h.root.join("a.rs")).unwrap(), orig_a);
+        assert_eq!(fs::read_to_string(h.root.join("b.rs")).unwrap(), orig_b);
+        assert!(h.files.checkpoints("s1").unwrap().is_empty());
+
+        // Unexpected occurrence count also cites hunk index and leaves file untouched.
+        fs::write(h.root.join("dup.rs"), "let v = 1;\nlet v = 1;\n").unwrap();
+        assert!(h.read_file("dup.rs", "s1").await.success);
+        let count_err = h
+            .edit_file(
+                json!({
+                    "path": h.path("dup.rs"),
+                    "edits": [
+                        {
+                            "old_string": "let v = 1;",
+                            "new_string": "let v = 2;"
+                        }
+                    ]
+                }),
+                "s1",
+                "r2",
+            )
+            .await;
+        assert!(!count_err.success);
+        let msg = count_err.error.as_deref().unwrap();
+        assert!(msg.contains("edits[0] failed"), "{msg}");
+        assert!(msg.contains("matched 2 times"), "{msg}");
+        assert_eq!(
+            fs::read_to_string(h.root.join("dup.rs")).unwrap(),
+            "let v = 1;\nlet v = 1;\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_edit_validates_argument_combinations_and_noop_batch() {
+        let h = EditHarness::new();
+        fs::write(h.root.join("val.rs"), "let a = 1;\nlet b = 2;\n").unwrap();
+        assert!(h.read_file("val.rs", "s1").await.success);
+
+        // Empty edits array.
+        let empty = h
+            .edit_file(json!({"path": h.path("val.rs"), "edits": []}), "s1", "r1")
+            .await;
+        assert!(!empty.success);
+        assert!(
+            empty
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("must not be empty")
+        );
+
+        // Both edits and single-edit fields.
+        let both = h
+            .edit_file(
+                json!({
+                    "path": h.path("val.rs"),
+                    "old_string": "let a = 1;",
+                    "new_string": "let a = 2;",
+                    "edits": [{"old_string": "let b = 2;", "new_string": "let b = 3;"}]
+                }),
+                "s1",
+                "r2",
+            )
+            .await;
+        assert!(!both.success);
+        assert!(both.error.as_deref().unwrap().contains("not both"));
+
+        // Missing path on an edit item when no top-level path is set.
+        let no_path = h
+            .edit_file(
+                json!({
+                    "edits": [{"old_string": "let a = 1;", "new_string": "let a = 2;"}]
+                }),
+                "s1",
+                "r3",
+            )
+            .await;
+        assert!(!no_path.success);
+        assert!(
+            no_path
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("edits[0] is missing 'path'")
+        );
+
+        // Neither single-edit nor edits provided.
+        let neither = h
+            .edit_file(json!({"path": h.path("val.rs")}), "s1", "r4")
+            .await;
+        assert!(!neither.success);
+        assert!(
+            neither
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Missing required parameters")
+        );
+
+        // All no-op batch succeeds without writing or recording a checkpoint.
+        let noop = h
+            .edit_file(
+                json!({
+                    "path": h.path("val.rs"),
+                    "edits": [
+                        {"old_string": "let a = 1;", "new_string": "let a = 1;"},
+                        {"old_string": "let b = 2;", "new_string": "let b = 2;"}
+                    ]
+                }),
+                "s1",
+                "r5",
+            )
+            .await;
+        assert!(noop.success, "expected no-op batch success, got {noop:?}");
+        let parsed: Value = serde_json::from_str(&noop.output).unwrap();
+        assert_eq!(parsed["no_op"], true);
+        assert_eq!(parsed["total_replacements"], 0);
+        assert!(h.files.checkpoints("s1").unwrap().is_empty());
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedLogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogWriter {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_edit_emits_tracing_event_when_multiple_hunks_succeed() {
+        let h = EditHarness::new();
+        fs::write(h.root.join("t1.rs"), "let x = 1;\n").unwrap();
+        fs::write(h.root.join("t2.rs"), "let y = 2;\n").unwrap();
+        assert!(h.read_file("t1.rs", "s1").await.success);
+        assert!(h.read_file("t2.rs", "s1").await.success);
+
+        let writer = SharedLogWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(writer.clone())
+            .finish();
+
+        let (res, logged) = {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            tracing::callsite::rebuild_interest_cache();
+            let first = futures::executor::block_on(h.edit_file(
+                json!({
+                    "edits": [
+                        {"path": h.path("t1.rs"), "old_string": "let x = 1;", "new_string": "let x = 10;"},
+                        {"path": h.path("t2.rs"), "old_string": "let y = 2;", "new_string": "let y = 20;"}
+                    ]
+                }),
+                "s1",
+                "r1",
+            ));
+            let mut logged = String::from_utf8(writer.0.lock().unwrap().clone()).unwrap();
+            if logged.is_empty() {
+                // Under parallel `cargo test`, another test thread with NoSubscriber can
+                // register this callsite concurrently right before we hit it; rebuild the
+                // interest cache now that the callsite is registered and verify again.
+                tracing::callsite::rebuild_interest_cache();
+                let second = futures::executor::block_on(h.edit_file(
+                    json!({
+                        "edits": [
+                            {"path": h.path("t1.rs"), "old_string": "let x = 10;", "new_string": "let x = 11;"},
+                            {"path": h.path("t2.rs"), "old_string": "let y = 20;", "new_string": "let y = 21;"}
+                        ]
+                    }),
+                    "s1",
+                    "r2",
+                ));
+                assert!(
+                    second.success,
+                    "expected second edit success, got {second:?}"
+                );
+                logged = String::from_utf8(writer.0.lock().unwrap().clone()).unwrap();
+            }
+            (first, logged)
+        };
+        assert!(res.success, "expected success, got {res:?}");
+        assert!(
+            logged.contains("event=\"file_edit_multi_applied\""),
+            "expected file_edit_multi_applied event in logs, got: {logged}"
+        );
+        assert!(logged.contains("edit_count=2"), "{logged}");
+        assert!(logged.contains("file_count=2"), "{logged}");
+    }
+
+    #[test]
+    fn schema_exposes_single_and_multi_edit_parameters() {
+        let tool = FileEditTool::default();
+        assert_eq!(tool.name(), "file_edit");
+        assert!(tool.description().contains("edits"));
+        let schema = tool.parameters();
+        let props = schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("path"));
+        assert!(props.contains_key("old_string"));
+        assert!(props.contains_key("new_string"));
+        assert!(props.contains_key("edits"));
+        let item_props = props["edits"]["items"]["properties"].as_object().unwrap();
+        assert!(item_props.contains_key("path"));
+        assert!(item_props.contains_key("old_string"));
+        assert!(item_props.contains_key("new_string"));
     }
 }

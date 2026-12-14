@@ -80,6 +80,7 @@ impl AgentCore {
         }
 
         // Add tool instructions
+        let system_bytes = prompt.len();
         let available_tools = self.tool_registry.list();
         tracing::debug!("Tool registry has {} tools", available_tools.len());
         if !available_tools.is_empty() {
@@ -97,8 +98,10 @@ impl AgentCore {
             }
             prompt.push('\n');
         }
+        let tools_bytes = prompt.len() - system_bytes;
 
         // Add available skills (https://agentskills.io)
+        let before_skills = prompt.len();
         if !self.available_skills.is_empty() {
             prompt.push_str("<available_skills>\n");
             for skill in &self.available_skills {
@@ -112,24 +115,65 @@ impl AgentCore {
             }
             prompt.push_str("</available_skills>\n\n");
         }
+        let skills_bytes = prompt.len() - before_skills;
 
         // Add conversation context (bounded to resume context budget)
         let bounded_context = super::pruning::bound_context_messages(
             context_messages,
             self.safety_config.max_context_chars_on_resume,
         );
+        let mut repo_graph_bytes = 0usize;
+        let mut history_bytes = 0usize;
         if !bounded_context.is_empty() {
             prompt.push_str("Previous conversation:\n");
             for msg in &bounded_context {
-                prompt.push_str(&format!("{}: {}\n", msg.role.as_str(), msg.content));
+                let line = format!("{}: {}\n", msg.role.as_str(), msg.content);
+                if msg.content.starts_with("[Repo Graph") {
+                    repo_graph_bytes += line.len();
+                } else {
+                    history_bytes += line.len();
+                }
+                prompt.push_str(&line);
             }
             prompt.push('\n');
         }
 
         // Add current user input
+        let before_user = prompt.len();
         prompt.push_str(&format!("user: {}\n", input));
 
         prompt.push_str("assistant:");
+        let user_bytes = prompt.len() - before_user;
+        let total_bytes = prompt.len();
+
+        tracing::debug!(
+            target: "agent_prompt",
+            system_bytes,
+            tools_bytes,
+            skills_bytes,
+            repo_graph_bytes,
+            history_bytes,
+            user_bytes,
+            total_bytes,
+            "Built base_prompt section sizes"
+        );
+        spec_ai_otel::instrument::record_histogram("agent.prompt.bytes", total_bytes as f64, &[]);
+        for (section, bytes) in [
+            ("system", system_bytes),
+            ("tools", tools_bytes),
+            ("skills", skills_bytes),
+            ("repo_graph", repo_graph_bytes),
+            ("history", history_bytes),
+            ("user", user_bytes),
+        ] {
+            if bytes > 0 {
+                spec_ai_otel::instrument::record_histogram(
+                    "agent.prompt.section_bytes",
+                    bytes as f64,
+                    &[spec_ai_otel::KeyValue::new("section", section)],
+                );
+            }
+        }
 
         Ok(prompt)
     }

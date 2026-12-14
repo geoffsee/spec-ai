@@ -566,7 +566,20 @@ impl AgentCore {
             }
 
             let rendered = transcript.render(pruning::PruneConfig::from(&self.safety_config));
-            if rendered.pruned_count > 0 {
+            if rendered.pruned_count > 0 || rendered.checkpoint_advanced {
+                spec_ai_otel::instrument::record_counter(
+                    "agent.loop.prune_checkpoint",
+                    1,
+                    &[spec_ai_otel::KeyValue::new(
+                        "checkpoint_advanced",
+                        rendered.checkpoint_advanced,
+                    )],
+                );
+                spec_ai_otel::instrument::record_histogram(
+                    "agent.loop.prune_chars_saved",
+                    rendered.chars_saved as f64,
+                    &[],
+                );
                 debug!(
                     run_id = %run_id,
                     pruned_tool_results = rendered.pruned_count,
@@ -682,6 +695,11 @@ impl AgentCore {
                         && Self::is_tool_validation_error(&error)
                     {
                         tool_validation_retries += 1;
+                        spec_ai_otel::instrument::record_counter(
+                            "agent.llm.tool_use_failed_retry",
+                            1,
+                            &[spec_ai_otel::KeyValue::new("path", "tool_loop")],
+                        );
                         warn!(
                             retry = tool_validation_retries,
                             max_retries = Self::MAX_TOOL_USE_RETRIES,
@@ -860,6 +878,19 @@ impl AgentCore {
                 .check_blocked(tool_name, resolved_args.as_ref())
                 .or_else(|| RetryLoopGuard::validate_before_call(tool_name, resolved_args.as_ref()))
             {
+                let reason = if rejection_msg.contains("RETRY_LOOP_STOPPED") {
+                    "retry_loop_stopped"
+                } else {
+                    "pre_call_validation"
+                };
+                spec_ai_otel::instrument::record_counter(
+                    "agent.tool.retry_guard_blocked",
+                    1,
+                    &[
+                        spec_ai_otel::KeyValue::new("tool", tool_name.clone()),
+                        spec_ai_otel::KeyValue::new("reason", reason),
+                    ],
+                );
                 self.emit_event(RunEvent::ToolCall {
                     run_id: run_id.to_string(),
                     tool_name: tool_name.clone(),
@@ -917,6 +948,7 @@ impl AgentCore {
                     warn!("Failed to log deduplicated file_read result: {}", err);
                 }
                 self.emit_tool_result(run_id, tool_name, &result);
+                spec_ai_otel::instrument::record_counter("agent.tool.file_read_dedup", 1, &[]);
                 debug!(
                     run_id = %run_id,
                     tool_call_id = %tool_call.id,
@@ -1500,6 +1532,11 @@ impl AgentCore {
                         && Self::is_tool_validation_error(&error)
                     {
                         tool_validation_retries += 1;
+                        spec_ai_otel::instrument::record_counter(
+                            "agent.llm.tool_use_failed_retry",
+                            1,
+                            &[spec_ai_otel::KeyValue::new("path", "streaming")],
+                        );
                         warn!(
                             retry = tool_validation_retries,
                             max_retries = Self::MAX_TOOL_USE_RETRIES,

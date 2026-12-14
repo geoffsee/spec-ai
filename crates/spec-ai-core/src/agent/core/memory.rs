@@ -298,9 +298,15 @@ impl AgentCore {
             && !prev_recalled.is_empty()
             && let Ok(mut head) = self.graph_salience.lock()
         {
+            let neg_count = prev_recalled.len() as u64;
             for (_key, feats) in prev_recalled.drain() {
                 head.train(&feats, false);
             }
+            spec_ai_otel::instrument::record_counter(
+                "cortex.graph_salience.train",
+                neg_count,
+                &[spec_ai_otel::KeyValue::new("label", "neg")],
+            );
         }
 
         let query_entities = self.extract_entities_from_text(query);
@@ -327,6 +333,7 @@ impl AgentCore {
             .map(|c| c.last_signals.novelty.clamp(0.0, 1.0))
             .unwrap_or(0.5);
 
+        let candidates_total = candidates.len();
         let mut scored: Vec<(
             f32,
             bool,
@@ -394,6 +401,35 @@ impl AgentCore {
             let graph_content = format!(
                 "[Repo Graph — top recalled workspace hubs]\n{}",
                 lines.join("\n")
+            );
+            let scorer = if salience_on {
+                "salience_head"
+            } else {
+                "fixed_prior"
+            };
+            spec_ai_otel::instrument::record_counter(
+                "agent.memory.repo_graph_injected",
+                1,
+                &[spec_ai_otel::KeyValue::new("scorer", scorer)],
+            );
+            spec_ai_otel::instrument::record_histogram(
+                "agent.memory.repo_graph_bytes",
+                graph_content.len() as f64,
+                &[spec_ai_otel::KeyValue::new("scorer", scorer)],
+            );
+            spec_ai_otel::instrument::record_histogram(
+                "agent.memory.repo_graph_hubs",
+                lines.len() as f64,
+                &[spec_ai_otel::KeyValue::new("scorer", scorer)],
+            );
+            tracing::debug!(
+                target: "agent_memory",
+                scorer,
+                candidates_total,
+                hubs_injected = lines.len(),
+                bytes = graph_content.len(),
+                novelty = cortex_novelty,
+                "Injected compact [Repo Graph] context"
             );
             graph_expanded.push(Message {
                 id: -1,

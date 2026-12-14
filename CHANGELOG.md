@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.6.0](https://github.com/geoffsee/spec-ai/compare/v1.5.0...v1.6.0) (2026-12-14)
+
+
+### Features
+
+* **dev:** add scoped local coverage targets and spec-ai-lldb-mcp debugger bridge ([d6f47c1](https://github.com/geoffsee/spec-ai/commit/d6f47c1f76018f6e3ae5d58228769c289217621c))
+* **embeddings:** default local model2vec embeddings to minishlab/blink-code-16M ([#64](https://github.com/geoffsee/spec-ai/issues/64)) ([5b4766e](https://github.com/geoffsee/spec-ai/commit/5b4766e1bb070e5e0732cf29bfa65d52ff92796d))
+* **kg:** canonical project graph hubs and zero-LLM code entity extraction ([#61](https://github.com/geoffsee/spec-ai/issues/61)) ([6d2dc47](https://github.com/geoffsee/spec-ai/commit/6d2dc470fd4283aea26fabc7dda967b6a993167b))
+* **kg:** cross-session project hub recall with compact top-6 [Repo Graph] injection ([#62](https://github.com/geoffsee/spec-ai/issues/62)) ([aa2073a](https://github.com/geoffsee/spec-ai/commit/aa2073a901296bc7026939e22e7df27215f8effa))
+* **neocortex,kg:** add GraphSalienceHead with .cortex.zst persistence (off by default) ([#63](https://github.com/geoffsee/spec-ai/issues/63)) ([4549ede](https://github.com/geoffsee/spec-ai/commit/4549edea0bf602d568fec2c1f674f38dc54b0977))
+* **neocortex:** add tinymind-rs online routing heads (DenseHead & PrototypeHead) ([#56](https://github.com/geoffsee/spec-ai/issues/56)) ([c3d1917](https://github.com/geoffsee/spec-ai/commit/c3d19176ed491b6f39be56ad8cc82f67b3ffb967))
+* **telemetry:** instrument all agent loop stages and persist per-call cached_tokens ([#67](https://github.com/geoffsee/spec-ai/issues/67)) ([3ad350f](https://github.com/geoffsee/spec-ai/commit/3ad350faa7a59993b0d8078bfa8818d7c199c9d6))
+* **tools:** add multi-edit batch support to file_edit ([#72](https://github.com/geoffsee/spec-ai/issues/72)) ([#78](https://github.com/geoffsee/spec-ai/issues/78)) ([a52fdb0](https://github.com/geoffsee/spec-ai/commit/a52fdb0e86fd978181078031eea9d2e3d4c40611))
+
+
+### Bug Fixes
+
+* **acp:** include safetyLimit details in prompt response _meta ([#76](https://github.com/geoffsee/spec-ai/issues/76)) ([#81](https://github.com/geoffsee/spec-ai/issues/81)) ([6fa792b](https://github.com/geoffsee/spec-ai/commit/6fa792bddacab307ba743ce5937e8369d1940121))
+* **core:** stop rg and file_edit retry loops and reject empty rg patterns pre-call ([#59](https://github.com/geoffsee/spec-ai/issues/59)) ([052f8b4](https://github.com/geoffsee/spec-ai/commit/052f8b49e669c2050494d0e4b2baeccd118dbdeb))
+* **cortex:** bound score_outcome tool reward with smoothed rate ([#69](https://github.com/geoffsee/spec-ai/issues/69)) ([2b11b90](https://github.com/geoffsee/spec-ai/commit/2b11b901da78146b5477862935f6b29652f79f61))
+* **tools:** compact verbose shell output to prevent max_tool_output_bytes kills ([#74](https://github.com/geoffsee/spec-ai/issues/74)) ([#79](https://github.com/geoffsee/spec-ai/issues/79)) ([838ea02](https://github.com/geoffsee/spec-ai/commit/838ea02a91122e66e52eebecd1ebd912f1a019c0))
+* **tools:** extend RetryLoopGuard to intercept repeated search calls ([#75](https://github.com/geoffsee/spec-ai/issues/75)) ([#80](https://github.com/geoffsee/spec-ai/issues/80)) ([78d421b](https://github.com/geoffsee/spec-ai/commit/78d421b88d7caae43dfc3d96d10afbd75312fd66))
+
 ## [1.5.0](https://github.com/geoffsee/spec-ai/compare/v1.4.0...v1.5.0) (2026-12-13)
 
 

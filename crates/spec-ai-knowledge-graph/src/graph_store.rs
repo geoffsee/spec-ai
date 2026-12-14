@@ -2318,6 +2318,125 @@ mod tests {
 
         Ok(())
     }
+
+    #[test]
+    fn canonical_upsert_and_project_graph_queries_work_across_sessions() -> Result<()> {
+        let store = setup_store();
+
+        // Insert-on-miss in session_1
+        let id1 = store.upsert_canonical_node(
+            "session_1",
+            NodeType::Entity,
+            "src/lib.rs",
+            "file:src/lib.rs",
+            &serde_json::json!({"lang": "rust", "ignored_null": null}),
+            None,
+        )?;
+        // Merge-on-hit from session_2 increments touch_count and merges non-null properties
+        let id2 = store.upsert_canonical_node(
+            "session_2",
+            NodeType::Entity,
+            "src/lib.rs",
+            "file:src/lib.rs",
+            &serde_json::json!({"lines": 120, "ignored_null": null}),
+            None,
+        )?;
+        assert_eq!(id1, id2);
+        let merged = store.get_graph_node(id1)?.expect("canonical node exists");
+        assert_eq!(merged.properties["touch_count"], 2);
+        assert_eq!(merged.properties["canonical_key"], "file:src/lib.rs");
+        assert_eq!(merged.properties["lang"], "rust");
+        assert_eq!(merged.properties["lines"], 120);
+
+        let sym_id = store.upsert_canonical_node(
+            "session_2",
+            NodeType::Concept,
+            "PolicyEngine",
+            "symbol:PolicyEngine",
+            &serde_json::json!({"kind": "struct"}),
+            None,
+        )?;
+        let fact_id = store.upsert_canonical_node(
+            "session_1",
+            NodeType::Fact,
+            "deny-overrides-allow",
+            "fact:deny-overrides-allow",
+            &serde_json::json!({}),
+            None,
+        )?;
+
+        // list_project_graph_nodes with and without node_type filter
+        let files = store.list_project_graph_nodes(Some(NodeType::Entity), Some(10))?;
+        assert_eq!(files.len(), 1);
+        let all_nodes = store.list_project_graph_nodes(None, Some(10))?;
+        assert_eq!(all_nodes.len(), 3);
+        let limited = store.list_project_graph_nodes(None, Some(2))?;
+        assert_eq!(limited.len(), 2);
+
+        // Edges across sessions and all 4 filter combinations of list_project_graph_edges
+        store.insert_graph_edge(
+            "session_2",
+            id1,
+            sym_id,
+            EdgeType::PartOf,
+            Some("defines"),
+            None,
+            0.9,
+        )?;
+        store.insert_graph_edge(
+            "session_1",
+            sym_id,
+            fact_id,
+            EdgeType::RelatesTo,
+            Some("enforces"),
+            None,
+            0.8,
+        )?;
+
+        assert_eq!(
+            store
+                .list_project_graph_edges(Some(id1), Some(sym_id))?
+                .len(),
+            1
+        );
+        assert_eq!(store.list_project_graph_edges(Some(id1), None)?.len(), 1);
+        assert_eq!(
+            store.list_project_graph_edges(None, Some(fact_id))?.len(),
+            1
+        );
+        assert_eq!(store.list_project_graph_edges(None, None)?.len(), 2);
+
+        // traverse_project_neighbors: edge cases + Outgoing / Incoming / Both
+        assert!(
+            store
+                .traverse_project_neighbors(id1, TraversalDirection::Outgoing, 0, 10)?
+                .is_empty()
+        );
+        assert!(
+            store
+                .traverse_project_neighbors(id1, TraversalDirection::Outgoing, 2, 0)?
+                .is_empty()
+        );
+        let out_2hop =
+            store.traverse_project_neighbors(id1, TraversalDirection::Outgoing, 2, 10)?;
+        assert_eq!(out_2hop.len(), 2);
+        assert_eq!(out_2hop[0].0.id, sym_id);
+        assert_eq!(out_2hop[0].1, 1);
+        assert_eq!(out_2hop[1].0.id, fact_id);
+        assert_eq!(out_2hop[1].1, 2);
+
+        let capped = store.traverse_project_neighbors(id1, TraversalDirection::Outgoing, 2, 1)?;
+        assert_eq!(capped.len(), 1);
+
+        let incoming =
+            store.traverse_project_neighbors(fact_id, TraversalDirection::Incoming, 2, 10)?;
+        assert_eq!(incoming.len(), 2);
+
+        let both = store.traverse_project_neighbors(sym_id, TraversalDirection::Both, 1, 10)?;
+        assert_eq!(both.len(), 2);
+
+        Ok(())
+    }
 }
 
 /// KG rows: records a graph-store operation with bounded op/outcome labels.

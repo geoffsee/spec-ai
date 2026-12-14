@@ -32,9 +32,9 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
 
 use crate::convert::{
-    ConvertedPrompt, derive_session_title, extract_prompt_input, extract_shell_exit_code,
-    extract_tool_locations, format_timestamp_ms, format_tool_title, infer_tool_kind,
-    map_stop_reason,
+    ConvertedPrompt, derive_session_title, extract_prompt_input, extract_safety_limit_meta,
+    extract_shell_exit_code, extract_tool_locations, format_timestamp_ms, format_tool_title,
+    infer_tool_kind, map_stop_reason,
 };
 
 const LIST_SESSIONS_PAGE_SIZE: usize = 100;
@@ -1099,12 +1099,19 @@ async fn run_spawned_prompt_turn(
     state.maybe_release_project(&project_root).await;
 
     match execution {
-        Ok(TurnExecution::Completed { stop_reason, usage }) => {
-            responder.respond(prompt_response_with_usage(stop_reason, usage.as_ref()))
-        },
-        Ok(TurnExecution::Cancelled { usage }) => responder.respond(prompt_response_with_usage(
+        Ok(TurnExecution::Completed {
+            stop_reason,
+            usage,
+            safety_limit,
+        }) => responder.respond(prompt_response_with_meta(
+            stop_reason,
+            usage.as_ref(),
+            safety_limit,
+        )),
+        Ok(TurnExecution::Cancelled { usage }) => responder.respond(prompt_response_with_meta(
             v1::StopReason::Cancelled,
             usage.as_ref(),
+            None,
         )),
         Ok(TurnExecution::Failed { error, .. }) => responder.respond_with_error(error),
         Err(err) => responder.respond_with_error(err),
@@ -1120,14 +1127,20 @@ fn usage_json_value(usage: &TokenUsage) -> serde_json::Value {
     })
 }
 
-fn prompt_response_with_usage(
+fn prompt_response_with_meta(
     stop_reason: v1::StopReason,
     usage: Option<&TokenUsage>,
+    safety_limit: Option<serde_json::Value>,
 ) -> v1::PromptResponse {
     let mut response = v1::PromptResponse::new(stop_reason);
+    let mut meta = serde_json::Map::new();
     if let Some(u) = usage {
-        let mut meta = serde_json::Map::new();
         meta.insert("usage".to_string(), usage_json_value(u));
+    }
+    if let Some(limit) = safety_limit {
+        meta.insert("safetyLimit".to_string(), limit);
+    }
+    if !meta.is_empty() {
         response = response.meta(meta);
     }
     response
@@ -1203,6 +1216,7 @@ enum TurnExecution {
     Completed {
         stop_reason: v1::StopReason,
         usage: Option<TokenUsage>,
+        safety_limit: Option<serde_json::Value>,
     },
     Cancelled {
         usage: Option<TokenUsage>,
@@ -1431,6 +1445,10 @@ async fn try_execute_streaming_step(
             StreamingAttempt::Finished(Ok(TurnExecution::Completed {
                 stop_reason: map_stop_reason(output.finish_reason.as_deref()),
                 usage: output.token_usage,
+                safety_limit: extract_safety_limit_meta(
+                    output.finish_reason.as_deref(),
+                    output.safety.limit_hit.as_ref(),
+                ),
             }))
         },
         Ok(None) => StreamingAttempt::Finished(Ok(TurnExecution::Cancelled {
@@ -1877,6 +1895,7 @@ async fn execute_interactive_step(
         Completed {
             stop_reason: v1::StopReason,
             usage: Option<TokenUsage>,
+            safety_limit: Option<serde_json::Value>,
         },
         Cancelled,
         StepError(anyhow::Error),
@@ -1935,6 +1954,10 @@ async fn execute_interactive_step(
                             break InteractiveOutcome::Completed {
                                 stop_reason: map_stop_reason(output.finish_reason.as_deref()),
                                 usage: output.token_usage,
+                                safety_limit: extract_safety_limit_meta(
+                                    output.finish_reason.as_deref(),
+                                    output.safety.limit_hit.as_ref(),
+                                ),
                             };
                         }
                         Err(err) => {
@@ -1953,9 +1976,15 @@ async fn execute_interactive_step(
     engine.set_approval_sender(None);
 
     match outcome {
-        InteractiveOutcome::Completed { stop_reason, usage } => {
-            Ok(TurnExecution::Completed { stop_reason, usage })
-        },
+        InteractiveOutcome::Completed {
+            stop_reason,
+            usage,
+            safety_limit,
+        } => Ok(TurnExecution::Completed {
+            stop_reason,
+            usage,
+            safety_limit,
+        }),
         InteractiveOutcome::Cancelled => {
             let usage = engine.last_turn_usage();
             if let Some(ref u) = usage {
@@ -2183,7 +2212,7 @@ mod tests {
             total_tokens: 505,
             cached_tokens: 300,
         };
-        let response = prompt_response_with_usage(v1::StopReason::EndTurn, Some(&usage));
+        let response = prompt_response_with_meta(v1::StopReason::EndTurn, Some(&usage), None);
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["stopReason"], "end_turn");
         assert_eq!(
@@ -2195,14 +2224,100 @@ mod tests {
                 "totalTokens": 505,
             })
         );
+        assert!(json["_meta"].get("safetyLimit").is_none());
     }
 
     #[test]
     fn prompt_response_without_usage_omits_meta() {
-        let response = prompt_response_with_usage(v1::StopReason::EndTurn, None);
+        let response = prompt_response_with_meta(v1::StopReason::EndTurn, None, None);
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["stopReason"], "end_turn");
         assert!(json.get("_meta").is_none());
+    }
+
+    #[test]
+    fn prompt_response_includes_safety_limit_meta_on_safety_stops() {
+        use spec_ai_core::agent::SafetyLimitHit;
+
+        let usage = TokenUsage {
+            prompt_tokens: 1_000,
+            completion_tokens: 200,
+            total_tokens: 1_200,
+            cached_tokens: 400,
+        };
+
+        let cases = [
+            (
+                "max_tool_output_bytes",
+                65_536_u64,
+                120_000_u64,
+                "max_turn_requests",
+            ),
+            ("max_repeated_tool_calls", 3_u64, 4_u64, "max_turn_requests"),
+            (
+                "max_tool_loop_iterations",
+                12_u64,
+                13_u64,
+                "max_turn_requests",
+            ),
+            (
+                "max_total_tokens_per_run",
+                1_000_u64,
+                1_200_u64,
+                "max_tokens",
+            ),
+        ];
+
+        for (limit, configured, observed, expected_stop_reason) in cases {
+            let hit = SafetyLimitHit {
+                limit: limit.to_string(),
+                configured,
+                observed,
+                message: format!(
+                    "Stopped because recursion/cost safety limit was reached: {limit} (configured {configured}, observed {observed})."
+                ),
+            };
+            let finish_reason = hit.finish_reason();
+            let stop_reason = map_stop_reason(Some(&finish_reason));
+            let safety_limit = extract_safety_limit_meta(Some(&finish_reason), Some(&hit));
+            let response = prompt_response_with_meta(stop_reason, Some(&usage), safety_limit);
+            let json = serde_json::to_value(&response).unwrap();
+
+            assert_eq!(json["stopReason"], expected_stop_reason);
+            assert_eq!(
+                json["_meta"]["safetyLimit"],
+                serde_json::json!({
+                    "limit": limit,
+                    "configured": configured,
+                    "observed": observed,
+                    "message": hit.message,
+                })
+            );
+            assert_eq!(json["_meta"]["usage"]["totalTokens"], 1_200);
+        }
+
+        // Safety limit without usage still populates _meta.safetyLimit.
+        let hit = SafetyLimitHit {
+            limit: "max_tool_output_bytes".to_string(),
+            configured: 8_192,
+            observed: 16_384,
+            message: "Stopped because recursion/cost safety limit was reached: max_tool_output_bytes (configured 8192, observed 16384).".to_string(),
+        };
+        let finish_reason = hit.finish_reason();
+        let response = prompt_response_with_meta(
+            map_stop_reason(Some(&finish_reason)),
+            None,
+            extract_safety_limit_meta(Some(&finish_reason), Some(&hit)),
+        );
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["stopReason"], "max_turn_requests");
+        assert!(json["_meta"].get("usage").is_none());
+        assert_eq!(
+            json["_meta"]["safetyLimit"]["limit"],
+            "max_tool_output_bytes"
+        );
+        assert_eq!(json["_meta"]["safetyLimit"]["configured"], 8_192);
+        assert_eq!(json["_meta"]["safetyLimit"]["observed"], 16_384);
     }
 
     #[test]

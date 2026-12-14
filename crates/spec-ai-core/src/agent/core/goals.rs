@@ -686,18 +686,24 @@ impl AgentCore {
                 None,
             ) {
                 let is_mutation = matches!(tool_name, "file_edit" | "file_write");
+                let relation = if is_mutation {
+                    "edits_file"
+                } else {
+                    "reads_file"
+                };
                 let _ = self.persistence.insert_graph_edge(
                     &self.session_id,
                     tool_node_id,
                     file_node_id,
                     EdgeType::RelatesTo,
-                    Some(if is_mutation {
-                        "edits_file"
-                    } else {
-                        "reads_file"
-                    }),
+                    Some(relation),
                     None,
                     if is_mutation { 1.0 } else { 0.6 },
+                );
+                spec_ai_otel::instrument::record_counter(
+                    "agent.kg.file_hub_upserted",
+                    1,
+                    &[spec_ai_otel::KeyValue::new("relation", relation)],
                 );
             }
             if self.graph_salience_enabled()
@@ -706,6 +712,11 @@ impl AgentCore {
                 && let Ok(mut head) = self.graph_salience.lock()
             {
                 head.train(&feats, true);
+                spec_ai_otel::instrument::record_counter(
+                    "cortex.graph_salience.train",
+                    1,
+                    &[spec_ai_otel::KeyValue::new("label", "pos")],
+                );
             }
         }
 

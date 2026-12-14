@@ -56,11 +56,13 @@ pub fn record(
         purpose,
     );
     let record = match usage {
-        Some(u) => record.with_tokens(
-            u.prompt_tokens.into(),
-            u.completion_tokens.into(),
-            u.total_tokens.into(),
-        ),
+        Some(u) => record
+            .with_tokens(
+                u.prompt_tokens.into(),
+                u.completion_tokens.into(),
+                u.total_tokens.into(),
+            )
+            .with_cached_tokens(u.cached_tokens.into()),
         None => record.estimated_from(prompt.len(), content.len()),
     };
     if let Err(error) = persistence.record_usage(&record) {
@@ -94,11 +96,13 @@ pub fn response(
         purpose,
     );
     let record = match &response.usage {
-        Some(u) => record.with_tokens(
-            u.prompt_tokens.into(),
-            u.completion_tokens.into(),
-            u.total_tokens.into(),
-        ),
+        Some(u) => record
+            .with_tokens(
+                u.prompt_tokens.into(),
+                u.completion_tokens.into(),
+                u.total_tokens.into(),
+            )
+            .with_cached_tokens(u.cached_tokens.into()),
         None => record.estimated_from(prompt.len(), completion_bytes),
     };
     if let Err(error) = persistence.record_usage(&record) {

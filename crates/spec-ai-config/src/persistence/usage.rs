@@ -52,6 +52,8 @@ pub struct UsageRecord {
     pub model: String,
     pub purpose: String,
     pub prompt_tokens: i64,
+    #[serde(default)]
+    pub cached_tokens: i64,
     pub completion_tokens: i64,
     pub total_tokens: i64,
     /// Token counts were estimated from text sizes, not reported by the provider.
@@ -74,6 +76,8 @@ pub struct UsageTotal {
     pub model: String,
     pub calls: i64,
     pub prompt_tokens: i64,
+    #[serde(default)]
+    pub cached_tokens: i64,
     pub completion_tokens: i64,
     pub total_tokens: i64,
     /// Calls whose counts are estimates.
@@ -83,8 +87,8 @@ pub struct UsageTotal {
 }
 
 const TOTALS_SQL: &str =
-    "SELECT provider, model, COUNT(*), SUM(prompt_tokens), SUM(completion_tokens),
-        SUM(total_tokens), SUM(CASE WHEN estimated THEN 1 ELSE 0 END),
+    "SELECT provider, model, COUNT(*), SUM(prompt_tokens), SUM(COALESCE(cached_tokens, 0)),
+        SUM(completion_tokens), SUM(total_tokens), SUM(CASE WHEN estimated THEN 1 ELSE 0 END),
         SUM(CASE WHEN estimated THEN total_tokens ELSE 0 END)
      FROM model_usage";
 
@@ -94,10 +98,11 @@ fn read_total(row: &duckdb::Row<'_>) -> duckdb::Result<UsageTotal> {
         model: row.get(1)?,
         calls: row.get(2)?,
         prompt_tokens: row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-        completion_tokens: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
-        total_tokens: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
-        estimated_calls: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
-        estimated_tokens: row.get::<_, Option<i64>>(7)?.unwrap_or(0),
+        cached_tokens: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
+        completion_tokens: row.get::<_, Option<i64>>(5)?.unwrap_or(0),
+        total_tokens: row.get::<_, Option<i64>>(6)?.unwrap_or(0),
+        estimated_calls: row.get::<_, Option<i64>>(7)?.unwrap_or(0),
+        estimated_tokens: row.get::<_, Option<i64>>(8)?.unwrap_or(0),
     })
 }
 
@@ -123,9 +128,9 @@ impl Persistence {
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO model_usage (session_id, run_id, provider, model, purpose,
-                    prompt_tokens, completion_tokens, total_tokens, estimated, goal_id,
-                    created_at_ms)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    prompt_tokens, cached_tokens, completion_tokens, total_tokens, estimated,
+                    goal_id, created_at_ms)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 duckdb::params![
                     record.session_id,
                     record.run_id,
@@ -133,6 +138,7 @@ impl Persistence {
                     record.model,
                     record.purpose,
                     record.prompt_tokens,
+                    record.cached_tokens,
                     record.completion_tokens,
                     record.total_tokens,
                     record.estimated,
@@ -158,7 +164,8 @@ impl Persistence {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT session_id, run_id, provider, model, purpose, prompt_tokens,
-                    completion_tokens, total_tokens, estimated, goal_id, created_at_ms
+                    COALESCE(cached_tokens, 0), completion_tokens, total_tokens, estimated,
+                    goal_id, created_at_ms
                  FROM model_usage WHERE session_id = ? ORDER BY id",
             )?;
             let rows = stmt.query_map([session_id], |row| {
@@ -169,11 +176,12 @@ impl Persistence {
                     model: row.get(3)?,
                     purpose: row.get(4)?,
                     prompt_tokens: row.get(5)?,
-                    completion_tokens: row.get(6)?,
-                    total_tokens: row.get(7)?,
-                    estimated: row.get(8)?,
-                    goal_id: row.get(9)?,
-                    created_at_ms: row.get(10)?,
+                    cached_tokens: row.get(6)?,
+                    completion_tokens: row.get(7)?,
+                    total_tokens: row.get(8)?,
+                    estimated: row.get(9)?,
+                    goal_id: row.get(10)?,
+                    created_at_ms: row.get(11)?,
                 })
             })?;
             rows.collect::<duckdb::Result<Vec<_>>>()
@@ -197,6 +205,7 @@ impl UsageRecord {
             model: model.into(),
             purpose: purpose.as_str().to_string(),
             prompt_tokens: 0,
+            cached_tokens: 0,
             completion_tokens: 0,
             total_tokens: 0,
             estimated: false,
@@ -215,6 +224,11 @@ impl UsageRecord {
         self.prompt_tokens = prompt;
         self.completion_tokens = completion;
         self.total_tokens = total;
+        self
+    }
+
+    pub fn with_cached_tokens(mut self, cached: i64) -> Self {
+        self.cached_tokens = cached;
         self
     }
 
@@ -249,6 +263,7 @@ pub fn merge_totals(totals: &mut Vec<UsageTotal>, other: Vec<UsageTotal>) {
             Some(t) => {
                 t.calls += row.calls;
                 t.prompt_tokens += row.prompt_tokens;
+                t.cached_tokens += row.cached_tokens;
                 t.completion_tokens += row.completion_tokens;
                 t.total_tokens += row.total_tokens;
                 t.estimated_calls += row.estimated_calls;
@@ -295,18 +310,24 @@ mod tests {
             let p = Persistence::new(&path).unwrap();
             p.record_usage(
                 &UsageRecord::new("s", Some("r".into()), "mock", "m", UsagePurpose::Streaming)
-                    .with_tokens(2, 3, 5),
+                    .with_tokens(20, 3, 23)
+                    .with_cached_tokens(12),
             )
             .unwrap();
             p.checkpoint().unwrap();
         }
         let reopened = Persistence::new(&path).unwrap();
-        assert_eq!(reopened.usage_totals(Some("s")).unwrap()[0].total_tokens, 5);
+        let total = &reopened.usage_totals(Some("s")).unwrap()[0];
+        assert_eq!(total.total_tokens, 23);
+        assert_eq!(total.cached_tokens, 12);
+        assert_eq!(reopened.list_usage("s").unwrap()[0].cached_tokens, 12);
         drop(reopened);
         let totals = usage_totals_in_file(&path).unwrap();
         assert_eq!(totals[0].calls, 1);
+        assert_eq!(totals[0].cached_tokens, 12);
         let mut merged = totals.clone();
         merge_totals(&mut merged, totals);
         assert_eq!(merged[0].calls, 2);
+        assert_eq!(merged[0].cached_tokens, 24);
     }
 }

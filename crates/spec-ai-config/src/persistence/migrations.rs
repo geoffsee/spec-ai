@@ -103,6 +103,11 @@ const MIGRATIONS: &[Migration] = &[
         filename: "0019_remove_graph_edges_foreign_keys.sql",
         sql: include_str!("migrations/0019_remove_graph_edges_foreign_keys.sql"),
     },
+    Migration {
+        version: 20,
+        filename: "0020_add_model_usage_cached_tokens.sql",
+        sql: include_str!("migrations/0020_add_model_usage_cached_tokens.sql"),
+    },
 ];
 
 pub fn run(conn: &Connection) -> Result<()> {

@@ -241,11 +241,13 @@ impl RunSafetyBudget {
     }
 
     /// Parse the failing error/test count from a compiler/clippy/cargo-test
-    /// shell output. Returns `None` if the output does not look like a check run.
+    /// shell output (supporting both JSON-wrapped `{stdout, stderr}` tool payloads
+    /// and plain text). Returns `None` if the output does not look like a check run.
     pub fn parse_check_error_count(output: &str) -> Option<usize> {
+        let text = Self::unwrap_shell_output(output);
         let mut saw_check_marker = false;
         let mut errors = 0usize;
-        for line in output.lines() {
+        for line in text.lines() {
             let trimmed = line.trim();
             if trimmed.starts_with("error: could not compile")
                 || trimmed.starts_with("error: aborting due to")
@@ -268,6 +270,25 @@ impl RunSafetyBudget {
             }
         }
         saw_check_marker.then_some(errors)
+    }
+
+    fn unwrap_shell_output(output: &str) -> std::borrow::Cow<'_, str> {
+        if !output.trim_start().starts_with('{') {
+            return std::borrow::Cow::Borrowed(output);
+        }
+        let Ok(val) = serde_json::from_str::<Value>(output) else {
+            return std::borrow::Cow::Borrowed(output);
+        };
+        let parts: Vec<&str> = ["stdout", "stderr", "output"]
+            .into_iter()
+            .filter_map(|k| val.get(k).and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() {
+            std::borrow::Cow::Borrowed(output)
+        } else {
+            std::borrow::Cow::Owned(parts.join("\n"))
+        }
     }
 
     /// Record a shell tool output if it looks like a compiler/clippy/test check,
@@ -1034,6 +1055,18 @@ mod tests {
         assert_eq!(
             RunSafetyBudget::parse_check_error_count("hello world"),
             None
+        );
+
+        // JSON-wrapped shell tool payload (the live format in ToolInvocation.output)
+        let json_shell = serde_json::json!({
+            "exit_code": 101,
+            "stdout": "",
+            "stderr": "error: unused variable `x`\nerror[E0308]: mismatched types\nerror: could not compile `policygate`"
+        })
+        .to_string();
+        assert_eq!(
+            RunSafetyBudget::parse_check_error_count(&json_shell),
+            Some(2)
         );
     }
 }

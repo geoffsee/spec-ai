@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use agent_client_protocol::Error;
 use agent_client_protocol::v1::schema as v1;
 use base64::Engine as _;
-use spec_ai_core::agent::ImageAttachment;
+use spec_ai_core::agent::{ImageAttachment, SafetyLimitHit};
 
 /// Normalized user prompt extracted from an ACP `session/prompt` request.
 #[derive(Debug, Clone)]
@@ -229,6 +229,34 @@ pub fn map_stop_reason(finish_reason: Option<&str>) -> v1::StopReason {
     }
 }
 
+/// Build the structured `_meta.safetyLimit` JSON payload for an ACP `session/prompt`
+/// response when a turn stopped due to a safety limit.
+///
+/// Prefers the structured [`SafetyLimitHit`] (including `configured`, `observed`,
+/// and `message`) and falls back to parsing `safety_limit:<name>` from `finish_reason`
+/// when `limit_hit` is absent. Returns `None` for normal or non-safety stops.
+pub fn extract_safety_limit_meta(
+    finish_reason: Option<&str>,
+    limit_hit: Option<&SafetyLimitHit>,
+) -> Option<serde_json::Value> {
+    if let Some(hit) = limit_hit {
+        return Some(serde_json::json!({
+            "limit": hit.limit,
+            "configured": hit.configured,
+            "observed": hit.observed,
+            "message": hit.message,
+        }));
+    }
+    let normalized = finish_reason?.trim().to_ascii_lowercase();
+    let limit = normalized.strip_prefix("safety_limit:")?.trim();
+    if limit.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "limit": limit,
+    }))
+}
+
 /// Format a millisecond Unix epoch timestamp as ISO 8601 / RFC 3339 UTC.
 pub fn format_timestamp_ms(timestamp_ms: i64) -> Option<String> {
     chrono::DateTime::<chrono::Utc>::from_timestamp_millis(timestamp_ms)
@@ -357,5 +385,72 @@ mod tests {
             extract_shell_exit_code("file_read", Some(nonzero), None),
             None
         );
+    }
+
+    #[test]
+    fn extracts_safety_limit_meta_from_structured_hit_and_fallback() {
+        let cases = [
+            (
+                "max_tool_output_bytes",
+                65_536_u64,
+                120_000_u64,
+                v1::StopReason::MaxTurnRequests,
+            ),
+            (
+                "max_repeated_tool_calls",
+                3_u64,
+                4_u64,
+                v1::StopReason::MaxTurnRequests,
+            ),
+            (
+                "max_tool_loop_iterations",
+                12_u64,
+                13_u64,
+                v1::StopReason::MaxTurnRequests,
+            ),
+            (
+                "max_total_tokens_per_run",
+                100_000_u64,
+                104_320_u64,
+                v1::StopReason::MaxTokens,
+            ),
+        ];
+
+        for (limit, configured, observed, expected_stop) in cases {
+            let hit = SafetyLimitHit {
+                limit: limit.to_string(),
+                configured,
+                observed,
+                message: format!(
+                    "Stopped because recursion/cost safety limit was reached: {limit} (configured {configured}, observed {observed})."
+                ),
+            };
+            let finish_reason = hit.finish_reason();
+            assert_eq!(map_stop_reason(Some(&finish_reason)), expected_stop);
+            assert_eq!(
+                extract_safety_limit_meta(Some(&finish_reason), Some(&hit)),
+                Some(serde_json::json!({
+                    "limit": limit,
+                    "configured": configured,
+                    "observed": observed,
+                    "message": hit.message,
+                }))
+            );
+        }
+
+        // Fallback when only finish_reason carries the safety_limit prefix.
+        assert_eq!(
+            extract_safety_limit_meta(Some("safety_limit:max_model_calls_per_run"), None),
+            Some(serde_json::json!({
+                "limit": "max_model_calls_per_run",
+            }))
+        );
+
+        // Omitted for normal and non-safety stop reasons.
+        assert_eq!(extract_safety_limit_meta(None, None), None);
+        assert_eq!(extract_safety_limit_meta(Some("stop"), None), None);
+        assert_eq!(extract_safety_limit_meta(Some("length"), None), None);
+        assert_eq!(extract_safety_limit_meta(Some("refusal"), None), None);
+        assert_eq!(extract_safety_limit_meta(Some("safety_limit:"), None), None);
     }
 }

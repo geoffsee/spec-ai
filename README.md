@@ -1,3 +1,5 @@
+![spec-ai](assets/spec-ai-light.svg)
+
 # Welcome to the spec-ai Project!
 
 spec-ai is a Rust CLI for running AI agents and structured task specifications.

@@ -393,7 +393,7 @@ impl AgentCore {
         };
 
         let updated = match tool_name {
-            "file_read" | "file_write" | "file_edit" => {
+            "file_read" | "file_write" => {
                 if obj.contains_key("path") {
                     rewrite_key("path", false, false)
                 } else if obj.contains_key("file_path") {
@@ -402,6 +402,7 @@ impl AgentCore {
                     None
                 }
             },
+            "file_edit" => rewrite_file_edit_args(cwd, obj),
             "file_extract" => {
                 if obj.contains_key("path") {
                     rewrite_key("path", false, true)
@@ -782,4 +783,33 @@ fn compute_rewritten_path_value(
         // Leave non-string values untouched so the tool argument parser rejects them.
         Some(_) => None,
     }
+}
+
+fn rewrite_path_or_file_path(
+    cwd: &std::path::Path,
+    map: &mut serde_json::Map<String, Value>,
+) -> bool {
+    for key in ["path", "file_path"] {
+        if let Some(new_val) = compute_rewritten_path_value(cwd, map.get(key), false, false) {
+            map.insert(key.to_string(), Value::String(new_val));
+            return true;
+        }
+    }
+    false
+}
+
+fn rewrite_file_edit_args(
+    cwd: &std::path::Path,
+    obj: &serde_json::Map<String, Value>,
+) -> Option<Value> {
+    let mut cloned = obj.clone();
+    let mut changed = rewrite_path_or_file_path(cwd, &mut cloned);
+    if let Some(Value::Array(edits)) = cloned.get_mut("edits") {
+        for item in edits.iter_mut().filter_map(Value::as_object_mut) {
+            if rewrite_path_or_file_path(cwd, item) {
+                changed = true;
+            }
+        }
+    }
+    changed.then_some(Value::Object(cloned))
 }

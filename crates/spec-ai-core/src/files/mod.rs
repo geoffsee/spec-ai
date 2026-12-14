@@ -352,6 +352,214 @@ impl FileService {
         })
     }
 
+    /// Validate and apply a batch of edits atomically per file (and across all
+    /// files in the batch: if any file or hunk fails validation, no file is written).
+    pub async fn edit_batch(
+        &self,
+        scope: &FileScope,
+        edits: &[EditRequest<'_>],
+    ) -> Result<Vec<EditOutcome>> {
+        if edits.is_empty() {
+            bail!("edits must not be empty");
+        }
+
+        let root = self.root_for(scope)?;
+
+        // Resolve and group hunks by canonical target path while preserving
+        // first-seen file order and each hunk's original index for diagnostics.
+        struct IndexedHunk<'a> {
+            index: usize,
+            req: &'a EditRequest<'a>,
+        }
+        let mut file_indices: HashMap<PathBuf, usize> = HashMap::new();
+        let mut grouped: Vec<(PathBuf, Vec<IndexedHunk<'_>>)> = Vec::new();
+
+        for (index, req) in edits.iter().enumerate() {
+            if req.old_string.is_empty() {
+                bail!("edits[{index}]: old_string must not be empty");
+            }
+            if req.expected_replacements == Some(0) {
+                bail!("edits[{index}]: expected_replacements must be at least 1");
+            }
+            let target =
+                resolve_write_target(req.path, &root).with_context(|| format!("edits[{index}]"))?;
+            if !target.is_file() {
+                bail!(
+                    "edits[{index}]: {} does not exist or is not a regular file; use file_write to create files",
+                    target.display()
+                );
+            }
+            if let Some(&group_idx) = file_indices.get(&target) {
+                grouped[group_idx].1.push(IndexedHunk { index, req });
+            } else {
+                let group_idx = grouped.len();
+                file_indices.insert(target.clone(), group_idx);
+                grouped.push((target, vec![IndexedHunk { index, req }]));
+            }
+        }
+
+        // Acquire per-path locks in sorted canonical order to avoid deadlocks.
+        let mut lock_paths: Vec<PathBuf> = grouped.iter().map(|(p, _)| p.clone()).collect();
+        lock_paths.sort();
+        let mut guards = Vec::with_capacity(lock_paths.len());
+        for path in &lock_paths {
+            guards.push(lock_path(path).await);
+        }
+
+        let session = scope.session();
+
+        struct PlannedSpan<'a> {
+            start: usize,
+            end: usize,
+            hunk_index: usize,
+            new_string: &'a str,
+        }
+
+        struct PreparedFile {
+            target: PathBuf,
+            before: Vec<u8>,
+            after: String,
+            replacements: usize,
+            no_op: bool,
+        }
+
+        // Phase 1: Validate every file and every hunk before touching disk.
+        let mut prepared = Vec::with_capacity(grouped.len());
+        for (target, hunks) in &grouped {
+            let current = read_verified(session, target, "edit")?;
+            let text = String::from_utf8(current.clone()).map_err(|_| {
+                anyhow!(
+                    "{} is not valid UTF-8 text; file_edit only edits text files",
+                    target.display()
+                )
+            })?;
+
+            let mut planned_spans: Vec<PlannedSpan<'_>> = Vec::new();
+            for hunk in hunks {
+                let matches: Vec<(usize, usize)> = text
+                    .match_indices(hunk.req.old_string)
+                    .map(|(start, matched)| (start, start + matched.len()))
+                    .collect();
+                if matches.is_empty() {
+                    bail!(
+                        "edits[{}] failed: {}",
+                        hunk.index,
+                        format_old_string_mismatch_hint(target, &text, hunk.req.old_string)
+                    );
+                }
+                if hunk.req.old_string == hunk.req.new_string {
+                    continue;
+                }
+                let count = matches.len();
+                let expected = if hunk.req.replace_all {
+                    hunk.req.expected_replacements.unwrap_or(count)
+                } else {
+                    hunk.req.expected_replacements.unwrap_or(1)
+                };
+                if count != expected {
+                    bail!(
+                        "edits[{}] failed: old_string matched {count} times in {}, but {expected} replacement(s) were expected. Include more surrounding context to make the match unique, set expected_replacements to {count}, or set replace_all=true.",
+                        hunk.index,
+                        target.display()
+                    );
+                }
+                for (start, end) in matches {
+                    planned_spans.push(PlannedSpan {
+                        start,
+                        end,
+                        hunk_index: hunk.index,
+                        new_string: hunk.req.new_string,
+                    });
+                }
+            }
+
+            if planned_spans.is_empty() {
+                prepared.push(PreparedFile {
+                    target: target.clone(),
+                    before: current,
+                    after: text,
+                    replacements: 0,
+                    no_op: true,
+                });
+                continue;
+            }
+
+            planned_spans.sort_by_key(|span| (span.start, span.end, span.hunk_index));
+            for pair in planned_spans.windows(2) {
+                let prev = &pair[0];
+                let curr = &pair[1];
+                if curr.start < prev.end {
+                    let prev_line = byte_offset_to_line(&text, prev.start);
+                    let curr_line = byte_offset_to_line(&text, curr.start);
+                    bail!(
+                        "Overlapping edits in {}: edits[{}] (line {}) and edits[{}] (line {}) match overlapping ranges. Merge them into a single edit or narrow old_string.",
+                        target.display(),
+                        prev.hunk_index,
+                        prev_line,
+                        curr.hunk_index,
+                        curr_line
+                    );
+                }
+            }
+
+            let mut updated = String::with_capacity(text.len());
+            let mut cursor = 0usize;
+            for span in &planned_spans {
+                updated.push_str(&text[cursor..span.start]);
+                updated.push_str(span.new_string);
+                cursor = span.end;
+            }
+            updated.push_str(&text[cursor..]);
+
+            if updated.len() > MAX_FILE_BYTES {
+                bail!(
+                    "Edited content for {} would exceed the maximum allowed size of {MAX_FILE_BYTES} bytes",
+                    target.display()
+                );
+            }
+
+            prepared.push(PreparedFile {
+                target: target.clone(),
+                before: current,
+                after: updated,
+                replacements: planned_spans.len(),
+                no_op: false,
+            });
+        }
+
+        // Phase 2: All files validated; write and checkpoint each modified file.
+        let mut outcomes = Vec::with_capacity(prepared.len());
+        for file in prepared {
+            if file.no_op {
+                outcomes.push(EditOutcome {
+                    path: file.target,
+                    replacements: 0,
+                    no_op: true,
+                    checkpoint_warning: None,
+                });
+                continue;
+            }
+            atomic_write(&file.target, file.after.as_bytes(), false)?;
+            set_tracked(session, &file.target, content_hash(file.after.as_bytes()));
+            let warning = self.checkpoint(
+                scope,
+                &file.target,
+                "file_edit",
+                Some(&file.before),
+                file.after.as_bytes(),
+            );
+            outcomes.push(EditOutcome {
+                path: file.target,
+                replacements: file.replacements,
+                no_op: false,
+                checkpoint_warning: warning,
+            });
+        }
+
+        drop(guards);
+        Ok(outcomes)
+    }
+
     /// Checkpoints of a session in creation order.
     pub fn checkpoints(&self, session_id: &str) -> Result<Vec<FileCheckpoint>> {
         self.storage()?.list_file_checkpoints(session_id)
@@ -737,6 +945,16 @@ fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
+}
+
+/// 1-based line number for a byte offset within `text`.
+fn byte_offset_to_line(text: &str, offset: usize) -> usize {
+    let clamped = offset.min(text.len());
+    text.as_bytes()[..clamped]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1
 }
 
 /// Maximum characters shown per line in `file_edit` mismatch snippets.

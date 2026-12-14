@@ -541,6 +541,8 @@ impl AgentCore {
         let mut safety_stop = None;
         #[cfg(feature = "openai")]
         let mut tool_validation_retries = 0;
+        let mut pending_check_failure = false;
+        let mut readonly_calls_since_check_fail = 0usize;
         loop {
             if let Err(hit) = safety.record_loop_iteration() {
                 final_response = RunSafetyBudget::safety_response(&hit);
@@ -708,7 +710,7 @@ impl AgentCore {
                         );
                         // Never parse or execute the provider's failed_generation.
                         // A fresh call uses the same approval and safety checks.
-                        transcript.push_notice(Self::TOOL_USE_FAILED_NUDGE);
+                        transcript.push_notice(self.format_tool_use_failed_nudge());
                         continue;
                     }
                     let mut cortex_outcome = state.cortex_outcome;
@@ -795,6 +797,7 @@ impl AgentCore {
                     sdk_tool_calls.len() as u64,
                     &[spec_ai_otel::KeyValue::new("outcome", "requested")],
                 );
+                let invocations_before = state.tool_invocations.len();
                 if let Some(hit) = self
                     .process_sdk_tool_calls(
                         run_id,
@@ -811,6 +814,16 @@ impl AgentCore {
                     safety_stop = Some(hit);
                     break;
                 }
+
+                // Track post-failure read/search thrashing: if a cargo/test/clippy
+                // shell check failed and the model runs 4 consecutive read-only
+                // calls without editing any file, inject a concise edit-progress hint.
+                Self::update_read_thrash_hint(
+                    &state.tool_invocations[invocations_before..],
+                    &mut pending_check_failure,
+                    &mut readonly_calls_since_check_fail,
+                    &mut transcript,
+                );
 
                 let goal_completed = state.goal_context.as_ref().is_some_and(|goal| {
                     goal.requires_tool
@@ -1333,7 +1346,7 @@ impl AgentCore {
     }
 
     #[cfg(feature = "openai")]
-    const MAX_TOOL_USE_RETRIES: usize = 2;
+    const MAX_TOOL_USE_RETRIES: usize = 4;
 
     #[cfg(feature = "openai")]
     const TOOL_USE_FAILED_NUDGE: &'static str = "\n\nTOOL_VALIDATION_ERROR: The provider rejected \
@@ -1342,6 +1355,79 @@ impl AgentCore {
         valid, properly escaped JSON (for large edits, prefer file_write instead of a large \
         file_edit payload). Do not invent tools, namespaces, or dotted method names. Correct the \
         call and continue the user's task.";
+
+    #[cfg(feature = "openai")]
+    fn format_tool_use_failed_nudge(&self) -> String {
+        let mut names = self.tool_registry.list();
+        names.sort();
+        if names.is_empty() {
+            Self::TOOL_USE_FAILED_NUDGE.to_string()
+        } else {
+            format!(
+                "{} Available tool names: {}.",
+                Self::TOOL_USE_FAILED_NUDGE,
+                names.join(", ")
+            )
+        }
+    }
+
+    fn update_read_thrash_hint(
+        new_invocations: &[ToolInvocation],
+        pending_check_failure: &mut bool,
+        readonly_calls_since_check_fail: &mut usize,
+        transcript: &mut pruning::ToolLoopTranscript,
+    ) {
+        if new_invocations.is_empty() {
+            return;
+        }
+        let edited = new_invocations
+            .iter()
+            .any(|inv| inv.success && matches!(inv.name.as_str(), "file_edit" | "file_write"));
+        if edited {
+            *pending_check_failure = false;
+            *readonly_calls_since_check_fail = 0;
+            return;
+        }
+        let check_failed = new_invocations.iter().any(Self::is_failed_shell_check);
+        if check_failed {
+            *pending_check_failure = true;
+            *readonly_calls_since_check_fail = 0;
+            return;
+        }
+        let all_readonly = new_invocations.iter().all(|inv| {
+            matches!(
+                inv.name.as_str(),
+                "file_read" | "rg" | "list_files" | "glob" | "find_files"
+            )
+        });
+        if !*pending_check_failure || !all_readonly {
+            return;
+        }
+        *readonly_calls_since_check_fail += new_invocations.len();
+        if *readonly_calls_since_check_fail >= 4 {
+            spec_ai_otel::instrument::record_counter("agent.loop.edit_progress_hint", 1, &[]);
+            transcript.push_notice(
+                "\n\nEDIT_PROGRESS_HINT: You have run multiple consecutive read/search calls since the last failing check without editing any file. Apply a targeted file_edit (or file_write) to fix the reported error/warning, then re-run the check.",
+            );
+            *readonly_calls_since_check_fail = 0;
+        }
+    }
+
+    fn is_failed_shell_check(inv: &ToolInvocation) -> bool {
+        if inv.name != "shell" {
+            return false;
+        }
+        if !inv.success {
+            return true;
+        }
+        inv.output.as_deref().is_some_and(|out| {
+            out.contains("error[")
+                || out.contains("error:")
+                || out.contains("test result: FAILED")
+                || out.contains("could not compile")
+                || out.contains("exited with status")
+        })
+    }
 
     #[cfg(feature = "openai")]
     fn is_tool_validation_error(error: &anyhow::Error) -> bool {
@@ -1543,7 +1629,7 @@ impl AgentCore {
                             error = %error,
                             "Provider returned tool_use_failed starting stream; retrying with format-repair nudge"
                         );
-                        prompt.push_str(Self::TOOL_USE_FAILED_NUDGE);
+                        prompt.push_str(&self.format_tool_use_failed_nudge());
                         continue;
                     }
                     self.finish_cortex_turn(
@@ -1897,5 +1983,94 @@ mod retry_guard_tests {
             third.contains("RETRY_LOOP_STOPPED"),
             "expected RETRY_LOOP_STOPPED on 3rd attempt, got: {third}"
         );
+    }
+
+    #[test]
+    fn amnesia_loop_replay_triggers_edit_progress_hint_after_four_readonly_calls() {
+        let mut transcript = pruning::ToolLoopTranscript::new("base".to_string());
+        let mut pending_check_failure = false;
+        let mut readonly_calls = 0usize;
+
+        let failing_shell = ToolInvocation {
+            name: "shell".to_string(),
+            arguments: json!({"cmd": "cargo clippy --all-targets -- -D warnings"}),
+            success: true,
+            output: Some("error: unused variable `x`\nexited with status 101".to_string()),
+            error: None,
+        };
+        AgentCore::update_read_thrash_hint(
+            &[failing_shell],
+            &mut pending_check_failure,
+            &mut readonly_calls,
+            &mut transcript,
+        );
+        assert!(pending_check_failure);
+        assert_eq!(readonly_calls, 0);
+
+        for tool in ["file_read", "rg", "file_read", "list_files"] {
+            let inv = ToolInvocation {
+                name: tool.to_string(),
+                arguments: json!({}),
+                success: true,
+                output: Some("ok".to_string()),
+                error: None,
+            };
+            AgentCore::update_read_thrash_hint(
+                &[inv],
+                &mut pending_check_failure,
+                &mut readonly_calls,
+                &mut transcript,
+            );
+        }
+
+        let rendered = transcript.render(pruning::PruneConfig {
+            recent_tool_results_to_keep: 6,
+            stale_tool_result_max_chars: 1200,
+            checkpoint_interval: 6,
+            checkpoint_max_unpruned_chars: 12000,
+        });
+        assert!(
+            rendered.prompt.contains("EDIT_PROGRESS_HINT"),
+            "expected EDIT_PROGRESS_HINT after 4 read-only calls following failed shell check"
+        );
+        assert_eq!(readonly_calls, 0);
+
+        // Successful file_edit clears pending_check_failure.
+        let edit_inv = ToolInvocation {
+            name: "file_edit".to_string(),
+            arguments: json!({"path": "src/lib.rs"}),
+            success: true,
+            output: Some("edited".to_string()),
+            error: None,
+        };
+        AgentCore::update_read_thrash_hint(
+            &[edit_inv],
+            &mut pending_check_failure,
+            &mut readonly_calls,
+            &mut transcript,
+        );
+        assert!(!pending_check_failure);
+    }
+
+    #[cfg(feature = "openai")]
+    #[test]
+    fn tool_use_failed_nudge_retries_up_to_four_and_detects_unknown_tool_error() {
+        use async_openai::error::{ApiError, OpenAIError, WrappedError};
+        assert_eq!(AgentCore::MAX_TOOL_USE_RETRIES, 4);
+        assert!(AgentCore::TOOL_USE_FAILED_NUDGE.contains("Do not invent tools"));
+
+        let api_err = OpenAIError::ApiError(WrappedError {
+            status_code: reqwest::StatusCode::BAD_REQUEST,
+            api_error: ApiError {
+                message: "attempted to call tool 'print_tree' which was not in request.tools"
+                    .to_string(),
+                r#type: Some("invalid_request_error".to_string()),
+                param: None,
+                code: Some("tool_use_failed".to_string()),
+            },
+        });
+        assert!(AgentCore::is_tool_validation_error(&anyhow::Error::new(
+            api_err
+        )));
     }
 }

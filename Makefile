@@ -9,8 +9,15 @@ ifeq ($(shell uname -s),Linux)
 endif
 BINS := -p spec-ai -p spec-ai-otel-relay -p spec-ai-monitor
 SKILL_FLAGS := $(if $(FORCE),--force,)
+COV_CRATES ?= spec-ai-core spec-ai-cli spec-ai-monitor
+COV_PKG_FLAGS := $(foreach c,$(or $(CRATES),$(COV_CRATES)),-p $(c))
+COV_FLAGS := --locked --ignore-filename-regex 'tests?\.rs$$' \
+	$(if $(MIN),--fail-under-lines $(MIN),) \
+	$(if $(MISSING),--show-missing-lines,) \
+	$(if $(HTML),--html --open,) \
+	$(ARGS)
 
-.PHONY: help build build-bundled install install-bundled install-skills monitor fmt fmt-check lint test test-ci clean
+.PHONY: help build build-bundled install install-bundled install-skills monitor fmt fmt-check lint test test-ci cov cov-html cov-setup clean
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -52,6 +59,16 @@ test: ## Run fast unit tests for core, cli, and monitor
 
 test-ci: ## Run full workspace CI test suite via nextest
 	cargo test-ci
+
+cov: ## Run scoped local coverage via cargo-llvm-cov + nextest (CRATES="...", MIN=80, MISSING=1, HTML=1, ARGS="...")
+	cargo llvm-cov nextest $(COV_PKG_FLAGS) $(COV_FLAGS)
+
+cov-html: ## Generate and open HTML coverage report for scoped crates (CRATES="...")
+	$(MAKE) cov HTML=1
+
+cov-setup: ## Install llvm-tools-preview, cargo-llvm-cov, and cargo-nextest
+	rustup component add llvm-tools-preview
+	cargo install cargo-llvm-cov cargo-nextest --locked
 
 clean: ## Clean Cargo build artifacts
 	cargo clean

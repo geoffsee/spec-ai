@@ -22,7 +22,8 @@ members = [
     "crates/spec-ai-otel",
     "crates/spec-ai-otel-relay",
     "crates/spec-ai-monitor",
-    "crates/spec-ai-sdk"
+    "crates/spec-ai-sdk",
+    "crates/spec-ai-lldb-mcp"
 ]
 default-members = ["crates/dev-bootstrap", "crates/spec-ai", "crates/spec-ai-otel-relay"]
 resolver = "2"

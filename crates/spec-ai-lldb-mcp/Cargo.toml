@@ -1,0 +1,17 @@
+[package]
+name = "spec-ai-lldb-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal MCP-to-lldb-dap bridge for debugging Rust binaries"
+
+[[bin]]
+name = "spec-ai-lldb-mcp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

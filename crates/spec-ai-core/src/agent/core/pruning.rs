@@ -78,10 +78,10 @@ pub(super) struct RenderedToolLoopPrompt {
 /// byte-stable across all iterations.
 ///
 /// Pruning advances in batched checkpoints rather than sliding on every step:
-/// `prune_watermark`, `superseded_file_reads`, and `superseded_file_writes`
-/// stay frozen between checkpoints so consecutive rendered prompts share a
-/// 100% byte-identical prefix up to the previous step's end for provider-side
-/// KV prompt caching.
+/// `prune_watermark`, `superseded_file_reads`, `superseded_file_writes`, and
+/// `pinned_failing_shell` stay frozen between checkpoints so consecutive
+/// rendered prompts share a 100% byte-identical prefix up to the previous
+/// step's end for provider-side KV prompt caching.
 #[derive(Debug, Clone)]
 pub(super) struct ToolLoopTranscript {
     base_prompt: String,
@@ -89,6 +89,7 @@ pub(super) struct ToolLoopTranscript {
     prune_watermark: usize,
     superseded_file_reads: HashMap<usize, String>,
     superseded_file_writes: HashSet<usize>,
+    pinned_failing_shell: Option<usize>,
     checkpoint_epoch: usize,
 }
 
@@ -100,6 +101,7 @@ impl ToolLoopTranscript {
             prune_watermark: 0,
             superseded_file_reads: HashMap::new(),
             superseded_file_writes: HashSet::new(),
+            pinned_failing_shell: None,
             checkpoint_epoch: 0,
         }
     }
@@ -280,6 +282,8 @@ impl ToolLoopTranscript {
             }
         }
 
+        let latest_failing_shell = latest_failing_shell_index(&self.segments);
+
         let candidate_watermark = if config.recent_tool_results_to_keep == 0 {
             self.segments.len()
         } else if success_indices.len() <= config.recent_tool_results_to_keep {
@@ -303,6 +307,7 @@ impl ToolLoopTranscript {
                     config.stale_tool_result_max_chars,
                     &latest_file_op,
                     &latest_file_write,
+                    latest_failing_shell,
                 );
                 pending_prunable_chars >= config.checkpoint_max_unpruned_chars
             } else {
@@ -313,6 +318,7 @@ impl ToolLoopTranscript {
                 self.prune_watermark = candidate_watermark;
                 self.checkpoint_epoch += 1;
                 checkpoint_advanced = true;
+                self.pinned_failing_shell = latest_failing_shell;
                 record_superseded_file_reads(
                     &self.segments,
                     self.prune_watermark,
@@ -362,6 +368,7 @@ impl ToolLoopTranscript {
                                 self.prune_watermark,
                                 config.stale_tool_result_max_chars,
                                 &self.superseded_file_reads,
+                                self.pinned_failing_shell,
                                 &mut pruned_count,
                                 &mut superseded_count,
                                 &mut chars_saved,
@@ -394,6 +401,7 @@ impl ToolLoopTranscript {
         stale_tool_result_max_chars: usize,
         latest_file_op: &HashMap<&str, (usize, &str)>,
         latest_file_write: &HashMap<&str, usize>,
+        latest_failing_shell: Option<usize>,
     ) -> usize {
         let mut total = 0usize;
         for (idx, segment) in self.segments.iter().enumerate().take(candidate_watermark) {
@@ -420,13 +428,21 @@ impl ToolLoopTranscript {
                 });
 
             if idx < self.prune_watermark {
-                // Only count newly superseded small `file_read` outputs or
-                // `file_write`/`file_edit` arguments that were previously kept
-                // verbatim before the watermark.
+                // Only count newly superseded small `file_read` outputs,
+                // `file_write`/`file_edit` arguments, or a previously pinned
+                // failing shell output that has now been superseded by a newer
+                // shell check.
                 if let Some(original_chars) = output_chars
                     && original_chars <= stale_tool_result_max_chars
                     && !self.superseded_file_reads.contains_key(&idx)
                     && is_superseded_read
+                {
+                    total = total.saturating_add(original_chars);
+                }
+                if let Some(original_chars) = output_chars
+                    && original_chars > stale_tool_result_max_chars
+                    && self.pinned_failing_shell == Some(idx)
+                    && latest_failing_shell != Some(idx)
                 {
                     total = total.saturating_add(original_chars);
                 }
@@ -440,6 +456,7 @@ impl ToolLoopTranscript {
             }
 
             if let Some(original_chars) = output_chars
+                && latest_failing_shell != Some(idx)
                 && (is_superseded_read || original_chars > stale_tool_result_max_chars)
             {
                 total = total.saturating_add(original_chars);
@@ -520,6 +537,65 @@ fn is_file_touching_tool(tool_name: &str) -> bool {
     matches!(tool_name, "file_read" | "file_write" | "file_edit")
 }
 
+fn is_shell_tool(tool_name: &str) -> bool {
+    matches!(tool_name, "shell" | "bash")
+}
+
+/// Extract the process exit code from a `shell` / `bash` tool output string.
+///
+/// Live `ShellTool` and `BashTool` outputs serialize a JSON object containing
+/// an integer `exit_code` field. Falls back to plain-text `exit_code: <n>` or
+/// `exit_code=<n>` lines when the output is not JSON.
+fn extract_shell_exit_code(output: &str) -> Option<i64> {
+    if let Ok(parsed) = serde_json::from_str::<Value>(output) {
+        return parsed.get("exit_code").and_then(Value::as_i64);
+    }
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("exit_code") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest
+            .strip_prefix(':')
+            .or_else(|| rest.strip_prefix('='))
+            .map(str::trim_start)
+        else {
+            continue;
+        };
+        let Some(token) = rest.split_whitespace().next() else {
+            continue;
+        };
+        let token = token.trim_end_matches([',', ';', ')', ']', '}']);
+        if let Ok(code) = token.parse::<i64>() {
+            return Some(code);
+        }
+    }
+    None
+}
+
+/// Return the segment index of the most recent shell exchange if and only if
+/// that exchange completed with a non-zero exit code.
+fn latest_failing_shell_index(segments: &[ToolLoopSegment]) -> Option<usize> {
+    for (idx, segment) in segments.iter().enumerate().rev() {
+        let ToolLoopSegment::ToolExchange(ex) = segment else {
+            continue;
+        };
+        if ex.deduplicated || !is_shell_tool(&ex.tool_name) {
+            continue;
+        }
+        return match &ex.outcome {
+            ToolExchangeOutcome::Success { output, .. }
+                if extract_shell_exit_code(output).is_some_and(|code| code != 0) =>
+            {
+                Some(idx)
+            },
+            _ => None,
+        };
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_tool_arguments<'a>(
     idx: usize,
@@ -587,6 +663,7 @@ fn render_tool_output<'a>(
     prune_watermark: usize,
     stale_tool_result_max_chars: usize,
     superseded_file_reads: &HashMap<usize, String>,
+    pinned_failing_shell: Option<usize>,
     pruned_count: &mut usize,
     superseded_count: &mut usize,
     chars_saved: &mut usize,
@@ -615,6 +692,18 @@ fn render_tool_output<'a>(
     }
 
     if original_chars > stale_tool_result_max_chars {
+        if pinned_failing_shell == Some(idx) {
+            tracing::info!(
+                event = "pruning_pinned_failing_shell",
+                exchange_index = idx,
+                prune_watermark = prune_watermark,
+                tool_name = %ex.tool_name,
+                call_id = %ex.call_id,
+                output_chars = original_chars,
+                "Pinned latest failing shell output across pruning checkpoint"
+            );
+            return std::borrow::Cow::Borrowed(output);
+        }
         let stub = format!(
             "[pruned tool result: {} ({} chars); re-read if needed]",
             ex.tool_name, original_chars
@@ -2063,5 +2152,319 @@ mod tests {
 
         assert!(!transcript.is_exchange_unpruned(idx, 2, 600));
         assert_eq!(ledger.lookup_unchanged(&args, &transcript, 2, 600), None);
+    }
+
+    fn make_shell_json_output(command: &str, exit_code: i32, stderr_body: &str) -> String {
+        json!({
+            "command": command,
+            "shell": "/bin/sh",
+            "stdout": "",
+            "stderr": stderr_body,
+            "exit_code": exit_code,
+            "duration_ms": 250
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn failing_shell_output_is_pinned_across_pruning_checkpoints() {
+        let mut transcript = ToolLoopTranscript::new("base".into());
+        let config = PruneConfig {
+            recent_tool_results_to_keep: 6,
+            stale_tool_result_max_chars: 1_200,
+            checkpoint_interval: 1,
+            checkpoint_max_unpruned_chars: 0,
+        };
+
+        let failing_diag = format!("error[E0308]: mismatched types\n{}", "D".repeat(1_500));
+        let failing_shell_output = make_shell_json_output("cargo test", 101, &failing_diag);
+        assert!(failing_shell_output.chars().count() > 1_200);
+
+        // Exchange 0: failing shell check.
+        transcript.push_tool_success(
+            "call-shell-fail",
+            "shell",
+            &json!({"command": "cargo test"}),
+            failing_shell_output.clone(),
+            "\n\nBased on this result, please continue.".into(),
+        );
+
+        // Follow with 8 file_read / file_edit calls so exchange 0 and exchange 1
+        // both fall behind `prune_watermark` (recent_tool_results_to_keep = 6).
+        let large_read = "L".repeat(1_500);
+        transcript.push_tool_success(
+            "call-read-1",
+            "file_read",
+            &json!({"path": "src/a.rs"}),
+            large_read.clone(),
+            "\n\nBased on this result, please continue.".into(),
+        );
+        for step in 2..=8usize {
+            let (tool, args, output) = if step % 2 == 0 {
+                (
+                    "file_edit",
+                    json!({"path": format!("src/f{step}.rs"), "old_string": "a", "new_string": "b"}),
+                    format!("Edited src/f{step}.rs"),
+                )
+            } else {
+                (
+                    "file_read",
+                    json!({"path": format!("src/f{step}.rs")}),
+                    format!("content-{step}"),
+                )
+            };
+            transcript.push_tool_success(
+                format!("call-step-{step}"),
+                tool,
+                &args,
+                output,
+                "\n\nBased on this result, please continue.".into(),
+            );
+        }
+
+        let rendered = transcript.render(config);
+        assert!(rendered.checkpoint_advanced);
+        assert!(
+            rendered.prune_watermark >= 3,
+            "expected watermark >= 3, got {}",
+            rendered.prune_watermark
+        );
+        // Exchange 0 (failing shell) survives untouched despite being behind prune_watermark.
+        assert!(rendered.prompt.contains(&failing_shell_output));
+        assert!(rendered.prompt.contains("error[E0308]: mismatched types"));
+        // Exchange 1 (large file_read behind prune_watermark) is still pruned normally.
+        assert!(!rendered.prompt.contains(&large_read));
+        assert!(
+            rendered
+                .prompt
+                .contains("[pruned tool result: file_read (1500 chars); re-read if needed]")
+        );
+        assert_eq!(rendered.pruned_count, 1);
+    }
+
+    #[test]
+    fn newer_passing_or_failing_shell_unpins_previous_failing_shell() {
+        let config = PruneConfig {
+            recent_tool_results_to_keep: 2,
+            stale_tool_result_max_chars: 1_200,
+            checkpoint_interval: 1,
+            checkpoint_max_unpruned_chars: 0,
+        };
+
+        // Case A: newer passing shell (exit_code = 0) unpins the earlier failing shell.
+        let mut transcript_pass = ToolLoopTranscript::new("base".into());
+        let fail_1 = make_shell_json_output(
+            "cargo clippy",
+            101,
+            &format!("warning: unused_var\n{}", "W".repeat(1_500)),
+        );
+        transcript_pass.push_tool_success(
+            "call-shell-1",
+            "shell",
+            &json!({"command": "cargo clippy"}),
+            fail_1.clone(),
+            "\n\ncontinue".into(),
+        );
+        for step in 1..=3usize {
+            transcript_pass.push_tool_success(
+                format!("call-edit-{step}"),
+                "file_edit",
+                &json!({"path": format!("src/m{step}.rs")}),
+                "edited".into(),
+                "\n\ncontinue".into(),
+            );
+        }
+        let r_pinned = transcript_pass.render(config);
+        assert!(r_pinned.prune_watermark >= 1);
+        assert!(r_pinned.prompt.contains(&fail_1));
+
+        // Now a passing shell runs -> next checkpoint prunes the old failing shell.
+        let pass_output = make_shell_json_output("cargo clippy", 0, "");
+        transcript_pass.push_tool_success(
+            "call-shell-pass",
+            "shell",
+            &json!({"command": "cargo clippy"}),
+            pass_output.clone(),
+            "\n\ncontinue".into(),
+        );
+        let r_after_pass = transcript_pass.render(config);
+        assert!(!r_after_pass.prompt.contains(&fail_1));
+        assert!(r_after_pass.prompt.contains(&format!(
+            "[pruned tool result: shell ({} chars); re-read if needed]",
+            fail_1.chars().count()
+        )));
+        assert!(r_after_pass.prompt.contains(&pass_output));
+
+        // Case B: newer failing shell supersedes older failing shell so ONLY the newest is pinned.
+        let mut transcript_fail2 = ToolLoopTranscript::new("base".into());
+        let fail_old = make_shell_json_output(
+            "cargo test",
+            101,
+            &format!("OLD_FAIL_MARKER\n{}", "O".repeat(1_500)),
+        );
+        let fail_new = make_shell_json_output(
+            "cargo test",
+            101,
+            &format!("NEW_FAIL_MARKER\n{}", "N".repeat(1_500)),
+        );
+        transcript_fail2.push_tool_success(
+            "call-shell-old",
+            "shell",
+            &json!({"command": "cargo test"}),
+            fail_old.clone(),
+            "\n\ncontinue".into(),
+        );
+        transcript_fail2.push_tool_success(
+            "call-shell-new",
+            "shell",
+            &json!({"command": "cargo test"}),
+            fail_new.clone(),
+            "\n\ncontinue".into(),
+        );
+        for step in 1..=3usize {
+            transcript_fail2.push_tool_success(
+                format!("call-read-{step}"),
+                "file_read",
+                &json!({"path": format!("src/r{step}.rs")}),
+                "small".into(),
+                "\n\ncontinue".into(),
+            );
+        }
+        let r_both_old = transcript_fail2.render(config);
+        assert!(r_both_old.prune_watermark >= 2);
+        assert!(!r_both_old.prompt.contains("OLD_FAIL_MARKER"));
+        assert!(r_both_old.prompt.contains(&fail_new));
+    }
+
+    #[test]
+    fn pinned_failing_shell_preserves_prefix_byte_stability_between_checkpoints() {
+        let mut transcript = ToolLoopTranscript::new("base".into());
+        let config = PruneConfig {
+            recent_tool_results_to_keep: 2,
+            stale_tool_result_max_chars: 1_200,
+            checkpoint_interval: 3,
+            checkpoint_max_unpruned_chars: 0,
+        };
+
+        let failing_shell = make_shell_json_output(
+            "cargo test",
+            101,
+            &format!("FAIL_DIAG_STABLE\n{}", "E".repeat(1_400)),
+        );
+
+        // Step 1 (idx 0): failing shell check.
+        transcript.push_tool_success(
+            "call-1",
+            "shell",
+            &json!({"command": "cargo test"}),
+            failing_shell.clone(),
+            "\n\ncontinue".into(),
+        );
+        let r1 = transcript.render(config);
+        assert!(!r1.checkpoint_advanced);
+
+        // Steps 2..4 (idx 1..3): non-shell calls; no checkpoint yet -> byte-identical prefixes.
+        let mut prev = r1;
+        for step in 2..=4usize {
+            transcript.push_tool_success(
+                format!("call-{step}"),
+                "file_read",
+                &json!({"path": format!("src/f{step}.rs")}),
+                "R".repeat(1_400),
+                "\n\ncontinue".into(),
+            );
+            let cur = transcript.render(config);
+            assert!(!cur.checkpoint_advanced);
+            assert!(
+                cur.prompt.starts_with(&prev.prompt),
+                "step {step} broke prefix stability"
+            );
+            prev = cur;
+        }
+
+        // Step 5 (idx 4): 3 pending exchanges -> checkpoint 1 advances watermark to 3.
+        // idx 0 (failing shell) is pinned and stays verbatim; idx 1 & 2 (file_read) are pruned.
+        transcript.push_tool_success(
+            "call-5",
+            "file_edit",
+            &json!({"path": "src/fix.rs"}),
+            "edited".into(),
+            "\n\ncontinue".into(),
+        );
+        let r5 = transcript.render(config);
+        assert!(r5.checkpoint_advanced);
+        assert_eq!(r5.prune_watermark, 3);
+        assert!(r5.prompt.contains(&failing_shell));
+        assert_eq!(r5.pruned_count, 2);
+
+        // Step 6 (idx 5): newer passing shell runs BETWEEN checkpoints (pending = 1 < 3).
+        // Pinning must remain frozen until the next checkpoint so prefix stays byte-identical.
+        let passing_shell = make_shell_json_output("cargo test", 0, "");
+        transcript.push_tool_success(
+            "call-6",
+            "shell",
+            &json!({"command": "cargo test"}),
+            passing_shell.clone(),
+            "\n\ncontinue".into(),
+        );
+        let r6 = transcript.render(config);
+        assert!(!r6.checkpoint_advanced);
+        assert_eq!(r6.prune_watermark, 3);
+        assert!(
+            r6.prompt.starts_with(&r5.prompt),
+            "step 6 broke prefix stability between checkpoints"
+        );
+        assert!(r6.prompt.contains(&failing_shell));
+
+        // Step 7 (idx 6): still between checkpoints (pending = 2 < 3) -> byte-identical prefix.
+        transcript.push_tool_success(
+            "call-7",
+            "file_read",
+            &json!({"path": "src/other.rs"}),
+            "ok".into(),
+            "\n\ncontinue".into(),
+        );
+        let r7 = transcript.render(config);
+        assert!(!r7.checkpoint_advanced);
+        assert!(
+            r7.prompt.starts_with(&r6.prompt),
+            "step 7 broke prefix stability between checkpoints"
+        );
+
+        // Step 8 (idx 7): pending = 3 == interval -> checkpoint 2 advances watermark to 6.
+        // The earlier failing shell is now unpinned and truncated cleanly.
+        transcript.push_tool_success(
+            "call-8",
+            "file_read",
+            &json!({"path": "src/final.rs"}),
+            "done".into(),
+            "\n\ncontinue".into(),
+        );
+        let r8 = transcript.render(config);
+        assert!(r8.checkpoint_advanced);
+        assert_eq!(r8.prune_watermark, 6);
+        assert!(!r8.prompt.contains("FAIL_DIAG_STABLE"));
+        assert!(r8.prompt.contains(&format!(
+            "[pruned tool result: shell ({} chars); re-read if needed]",
+            failing_shell.chars().count()
+        )));
+    }
+
+    #[test]
+    fn extract_shell_exit_code_handles_json_and_plain_text() {
+        assert_eq!(
+            extract_shell_exit_code(&make_shell_json_output("cargo test", 101, "boom")),
+            Some(101)
+        );
+        assert_eq!(
+            extract_shell_exit_code(&make_shell_json_output("cargo test", 0, "")),
+            Some(0)
+        );
+        assert_eq!(
+            extract_shell_exit_code("exit_code: 2\nstderr: failed"),
+            Some(2)
+        );
+        assert_eq!(extract_shell_exit_code("stdout ok\nexit_code=1\n"), Some(1));
+        assert_eq!(extract_shell_exit_code("PAYLOAD_1_PAYLOAD_1_"), None);
     }
 }

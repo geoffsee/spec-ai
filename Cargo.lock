@@ -7716,6 +7716,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "spec-ai-lldb-mcp"
+version = "1.5.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+]
+
+[[package]]
 name = "spec-ai-monitor"
 version = "1.5.0"
 dependencies = [

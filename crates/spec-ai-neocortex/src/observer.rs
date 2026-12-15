@@ -133,7 +133,7 @@ pub struct ObserverConfig {
     /// Number of L4 excitatory projection units (at least one).
     pub l4_excitatory: usize,
     /// Online routing head selection and hyperparameters.
-    /// Defaults to `SnnLinear` for backwards compatibility.
+    /// Defaults to [`RouteHeadKind::TinymindPrototype`].
     #[serde(default)]
     pub route_head: RouteHeadConfig,
 }

@@ -88,21 +88,21 @@ pub struct RouteHeadSnapshot {
 /// Allocation-free `tinymind::head` routing classifier.
 pub struct TinymindRouteHead {
     config: RouteHeadConfig,
-    dense: Box<DenseHead<f32, ROUTE_DIM, ROUTE_CLASSES>>,
-    prototype: Box<PrototypeHead<f32, ROUTE_DIM, ROUTE_CLASSES>>,
+    dense: DenseHead<f32, ROUTE_DIM, ROUTE_CLASSES>,
+    prototype: PrototypeHead<f32, ROUTE_DIM, ROUTE_CLASSES>,
     overflow_projection: SparseProjection,
 }
 
 impl TinymindRouteHead {
     /// Create a fresh routing head seeded for deterministic overflow projection.
     pub fn new(config: RouteHeadConfig, seed: u64) -> Self {
-        let mut prototype = Box::new(PrototypeHead::<f32, ROUTE_DIM, ROUTE_CLASSES>::new());
+        let mut prototype = PrototypeHead::<f32, ROUTE_DIM, ROUTE_CLASSES>::new();
         if config.prototype_ema_cap > 0 {
             prototype.set_maximum_count(config.prototype_ema_cap);
         }
         Self {
             config,
-            dense: Box::new(DenseHead::<f32, ROUTE_DIM, ROUTE_CLASSES>::new()),
+            dense: DenseHead::<f32, ROUTE_DIM, ROUTE_CLASSES>::new(),
             prototype,
             overflow_projection: SparseProjection::new(ROUTE_EMBED_DIM, seed ^ 0x71A1_0001),
         }

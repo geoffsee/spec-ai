@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.7.0](https://github.com/geoffsee/spec-ai/compare/v1.6.0...v1.7.0) (2026-12-18)
+
+
+### Features
+
+* **agent,cli:** add ATIF-v1.6 export, OpenAI base_url/effort config, fix auto_tool, and compact tool surface ([5b5497c](https://github.com/geoffsee/spec-ai/commit/5b5497c730d4583c9fb27ba673f1505b3ad27a54)), closes [#85](https://github.com/geoffsee/spec-ai/issues/85) [#86](https://github.com/geoffsee/spec-ai/issues/86)
+
+
+### Bug Fixes
+
+* **linux:** gate vtt-rs behind vttrs feature and switch TLS crates to rustls-tls ([e838b7a](https://github.com/geoffsee/spec-ai/commit/e838b7aec10193b15630921f7e6c06e6e50622ca)), closes [#84](https://github.com/geoffsee/spec-ai/issues/84)
+
 ## [1.6.0](https://github.com/geoffsee/spec-ai/compare/v1.5.0...v1.6.0) (2026-12-14)
 
 

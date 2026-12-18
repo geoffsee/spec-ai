@@ -74,6 +74,8 @@ pub enum Commands {
         #[command(subcommand)]
         command: Option<AcpCommands>,
     },
+    /// Interactively configure provider, model, and API key in ~/.spec-ai/spec-ai.config.toml
+    Login,
     /// Run one or more spec files
     Run {
         /// Spec files or directories to run. If not provided, uses examples/spec/smoke.spec
@@ -144,6 +146,8 @@ pub enum A2aCommands {
 pub enum AcpCommands {
     /// Serve the configured local agent over stdio (default when omitted)
     Serve,
+    /// Interactively configure provider, model, and API key for ACP sessions
+    Login,
 }
 
 #[derive(Debug, Subcommand)]

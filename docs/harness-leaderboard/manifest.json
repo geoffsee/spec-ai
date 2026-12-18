@@ -10,13 +10,12 @@
   "install": {
     "release": {
       "url": "https://github.com/geoffsee/spec-ai/releases/download/v<version>/spec-ai-v<version>-x86_64-unknown-linux-gnu.tar.gz",
-      "sha256": "REPLACE_WITH_V1_7_0_LINUX_X86_64_TARBALL_SHA256",
+      "sha256": "6b38e2c06b7781bc3660a7269a2a91a0ee93962f62ddedd1de7aea35e9cb394d",
       "unpack": [
         "spec-ai"
       ]
     },
     "system_packages": [
-      "ca-certificates",
       "curl",
       "coreutils",
       "tar"
@@ -84,8 +83,7 @@
   "notes": [
     "Single-binary Rust CLI (bundled DuckDB) speaking OpenAI Chat Completions (streaming) against <base_url> and writing ATIF-v1.6 directly to <logs>/trajectory.json via --atif-path / SPEC_AI_ATIF_PATH.",
     "Safety limits are disabled ([safety] enabled = false) so nothing caps steps, tokens, or cost per task.",
-    "Telemetry, otel-relay sidecar, MCP servers, and skills discovery are disabled in /tmp/hlb-spec-ai.toml for clean headless benchmark runs.",
-    "Update version and install.release.sha256 from the v1.7.0 GitHub Release SHA256SUMS.txt before opening the PR on huggingface.co/spaces/harness-hub/harness-leaderboard."
+    "Telemetry, otel-relay sidecar, MCP servers, and skills discovery are disabled in /tmp/hlb-spec-ai.toml for clean headless benchmark runs."
   ],
   "board": {
     "command": "spec-ai --config /tmp/hlb-spec-ai.toml --dangerously-allow-all --output-format json --atif-path <logs>/trajectory.json <task>",
@@ -103,6 +101,7 @@
       "path": [
         "files",
         "/tmp/hlb-spec-ai.toml",
+        "content",
         "model",
         "max_output_tokens"
       ],
@@ -123,6 +122,7 @@
       "path": [
         "files",
         "/tmp/hlb-spec-ai.toml",
+        "content",
         "model",
         "default_effort"
       ],
@@ -139,6 +139,7 @@
         "path": [
           "files",
           "/tmp/hlb-spec-ai.toml",
+          "content",
           "safety",
           "enabled"
         ],
@@ -150,6 +151,7 @@
         "path": [
           "files",
           "/tmp/hlb-spec-ai.toml",
+          "content",
           "telemetry",
           "enabled"
         ],
@@ -161,6 +163,7 @@
         "path": [
           "files",
           "/tmp/hlb-spec-ai.toml",
+          "content",
           "mcp",
           "enabled"
         ],
@@ -172,6 +175,7 @@
         "path": [
           "files",
           "/tmp/hlb-spec-ai.toml",
+          "content",
           "skills",
           "enabled"
         ],

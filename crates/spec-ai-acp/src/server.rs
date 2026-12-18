@@ -552,6 +552,40 @@ impl ServerState {
             )
     }
 
+    fn client_supports_terminal_auth(caps: &v1::ClientCapabilities) -> bool {
+        if caps.auth.terminal {
+            return true;
+        }
+        caps.meta
+            .as_ref()
+            .and_then(|meta| meta.get("terminal-auth"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    fn auth_methods(client_capabilities: &v1::ClientCapabilities) -> Vec<v1::AuthMethod> {
+        if !Self::client_supports_terminal_auth(client_capabilities) {
+            return Vec::new();
+        }
+        let mut meta = v1::Meta::new();
+        meta.insert(
+            "terminal-auth".to_string(),
+            serde_json::json!({
+                "command": "spec-ai",
+                "args": ["login"],
+                "label": "Configure SpecAI in terminal",
+            }),
+        );
+        vec![v1::AuthMethod::Terminal(
+            v1::AuthMethodTerminal::new("spec-ai-terminal-login", "Configure SpecAI in terminal")
+                .description(
+                    "Configure LLM provider, model, and API key for SpecAI in an interactive terminal session.",
+                )
+                .args(vec!["login".to_string()])
+                .meta(meta),
+        )]
+    }
+
     async fn handle_new_session(
         &self,
         request: v1::NewSessionRequest,
@@ -2057,7 +2091,7 @@ impl AcpServer {
             .v1()
             .name("spec-ai")
             .on_receive_request(
-                async move |_initialize: v1::InitializeRequest, responder, _cx| {
+                async move |initialize: v1::InitializeRequest, responder, _cx| {
                     let _ = &init_state;
                     let response = v1::InitializeResponse::new(
                         agent_client_protocol::schema::ProtocolVersion::V1,
@@ -2066,7 +2100,8 @@ impl AcpServer {
                         v1::Implementation::new("spec-ai", env!("CARGO_PKG_VERSION"))
                             .title("SpecAI"),
                     )
-                    .agent_capabilities(ServerState::capabilities());
+                    .agent_capabilities(ServerState::capabilities())
+                    .auth_methods(ServerState::auth_methods(&initialize.client_capabilities));
                     responder.respond(response)
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -2349,5 +2384,31 @@ mod tests {
         let err = prompt_error_with_usage(&anyhow::anyhow!("connection refused"), None);
         assert_eq!(err.code, agent_client_protocol::ErrorCode::INTERNAL_ERROR);
         assert_eq!(err.data, Some(serde_json::json!("connection refused")));
+    }
+
+    #[test]
+    fn initialize_auth_methods_advertises_terminal_auth_when_supported() {
+        let mut caps_v1 = v1::ClientCapabilities::new();
+        caps_v1.auth.terminal = true;
+        let methods = ServerState::auth_methods(&caps_v1);
+        assert_eq!(methods.len(), 1);
+        let serialized = serde_json::to_value(&methods[0]).unwrap();
+        assert_eq!(serialized["type"], "terminal");
+        assert_eq!(serialized["id"], "spec-ai-terminal-login");
+        assert_eq!(serialized["args"], serde_json::json!(["login"]));
+        assert_eq!(serialized["_meta"]["terminal-auth"]["command"], "spec-ai");
+
+        let mut meta = v1::Meta::new();
+        meta.insert("terminal-auth".to_string(), serde_json::json!(true));
+        let caps_meta = v1::ClientCapabilities::new().meta(meta);
+        let methods_meta = ServerState::auth_methods(&caps_meta);
+        assert_eq!(methods_meta.len(), 1);
+        assert_eq!(methods_meta[0].id().0.as_ref(), "spec-ai-terminal-login");
+    }
+
+    #[test]
+    fn initialize_auth_methods_omits_terminal_auth_when_unsupported() {
+        let caps = v1::ClientCapabilities::new();
+        assert!(ServerState::auth_methods(&caps).is_empty());
     }
 }

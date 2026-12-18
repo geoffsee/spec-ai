@@ -52,6 +52,11 @@ pub async fn run() -> Result<()> {
     } else {
         match &cli.command {
             Some(Commands::A2a { .. }) => ("a2a_server", "a2a_serve"),
+            Some(Commands::Acp {
+                command: Some(args::AcpCommands::Login),
+                ..
+            })
+            | Some(Commands::Login) => ("cli", "login"),
             Some(Commands::Acp { .. }) => ("acp_server", "acp_serve"),
             Some(Commands::Run { .. }) => ("cli", "run"),
             Some(Commands::Server { .. }) => ("api_server", "api_serve"),
@@ -109,6 +114,11 @@ pub async fn run() -> Result<()> {
 
     match cli.command {
         Some(Commands::A2a { .. }) => a2a::serve(cli.config).await,
+        Some(Commands::Acp {
+            command: Some(args::AcpCommands::Login),
+            ..
+        })
+        | Some(Commands::Login) => acp::login(cli.config),
         Some(Commands::Acp { agent, .. }) => {
             acp::serve(cli.config, agent, engine, approval_override).await
         },

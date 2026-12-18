@@ -299,13 +299,10 @@ impl JobRuntime {
             .insert(services.session_id.clone(), Arc::downgrade(&services.tools));
         self.backend.load_session(&services.session_id)?;
         self.mark_existing_failures_reported(&services.session_id);
-        for name in super::JOB_TOOLS {
-            services.tools.register(Arc::new(super::JobTool::bound(
-                name,
-                self.clone(),
-                services.clone(),
-            )));
-        }
+        services.tools.register(Arc::new(super::JobsTool::bound(
+            self.clone(),
+            services.clone(),
+        )));
         Ok(())
     }
 

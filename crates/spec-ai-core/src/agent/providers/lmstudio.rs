@@ -124,6 +124,9 @@ impl LMStudioProvider {
 
 #[async_trait]
 impl ModelProvider for LMStudioProvider {
+    fn has_native_tools(&self) -> bool {
+        self.tools.as_ref().is_some_and(|t| !t.is_empty())
+    }
     fn model_name(&self) -> Option<String> {
         Some(self.model.clone())
     }

@@ -50,7 +50,7 @@ impl Scripted {
             verify,
             steps,
             tokens: 50,
-            tool: "echo",
+            tool: "shell",
             hold: None,
             calls: AtomicUsize::new(0),
             work_calls: AtomicUsize::new(0),
@@ -142,7 +142,10 @@ impl ModelProvider for Scripted {
                     let _permit = hold.acquire().await?;
                 }
                 *self.pending.lock().unwrap() = Some(Kind::Work);
-                Ok(self.response(String::new(), Some((self.tool, json!({"message": "work"})))))
+                Ok(self.response(
+                    String::new(),
+                    Some((self.tool, json!({"command": "echo work"}))),
+                ))
             },
             Kind::Verify => {
                 self.verify_turns.fetch_add(1, Ordering::SeqCst);
@@ -152,7 +155,7 @@ impl ModelProvider for Scripted {
                 *self.pending.lock().unwrap() = Some(Kind::Verify);
                 Ok(self.response(
                     String::new(),
-                    Some((self.tool, json!({"message": "check passed"}))),
+                    Some((self.tool, json!({"command": "echo check passed"}))),
                 ))
             },
         }
@@ -287,7 +290,7 @@ async fn goal_completes_only_after_tool_evidence() -> Result<()> {
     let evidence = fx.persistence.goal_evidence(&goal.goal_id)?;
     assert!(
         evidence.iter().any(|e| e.outcome == "success"
-            && e.command.as_deref().is_some_and(|c| c.starts_with("echo")))
+            && e.command.as_deref().is_some_and(|c| c.starts_with("shell")))
     );
     assert!(goal.consumed_tokens > 0);
     assert_eq!(goal.estimated_tokens, 0, "the provider reported every call");
@@ -519,7 +522,7 @@ async fn controls_answer_while_an_approval_is_pending() -> Result<()> {
     let request = tokio::time::timeout(Duration::from_secs(10), rx.recv())
         .await?
         .expect("approval request");
-    assert_eq!(request.tool_name, "echo");
+    assert_eq!(request.tool_name, "shell");
 
     let quick = Duration::from_millis(500);
     let cleared =

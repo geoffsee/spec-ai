@@ -1,5 +1,6 @@
 pub mod a2a;
 pub mod agent;
+pub mod atif;
 pub mod bootstrap_self;
 pub mod cli;
 pub mod clipboard;

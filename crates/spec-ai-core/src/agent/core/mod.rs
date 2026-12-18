@@ -158,6 +158,8 @@ pub struct AgentCore {
     /// for self-supervised feedback when tools touch those files/symbols.
     recalled_graph_hubs:
         Arc<std::sync::Mutex<HashMap<String, [f32; crate::neocortex::SALIENCE_DIM]>>>,
+    /// Whether heuristic auto-tool short-circuiting is allowed (disabled for headless/one-shot runs).
+    auto_tool_enabled: bool,
 }
 
 impl AgentCore {
@@ -255,7 +257,20 @@ impl AgentCore {
             last_turn_usage: None,
             graph_salience: Arc::new(std::sync::Mutex::new(graph_salience_head)),
             recalled_graph_hubs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            auto_tool_enabled: true,
         }
+    }
+
+    /// Enable or disable heuristic auto-tool short-circuiting.
+    /// Headless, one-shot, and non-interactive callers should disable this so
+    /// prompts always reach the LLM.
+    pub fn set_auto_tool_enabled(&mut self, enabled: bool) {
+        self.auto_tool_enabled = enabled;
+    }
+
+    /// Whether heuristic auto-tool short-circuiting is enabled for this agent.
+    pub fn auto_tool_enabled(&self) -> bool {
+        self.auto_tool_enabled
     }
 
     /// Accumulated token usage from the most recent turn, including partial

@@ -56,8 +56,15 @@ pub fn create_provider(config: &ModelConfig) -> Result<Arc<dyn ModelProvider>> {
                 load_api_key_from_env("OPENAI_API_KEY")?
             };
 
+            let api_base = config
+                .base_url
+                .clone()
+                .or_else(|| std::env::var("OPENAI_API_BASE").ok())
+                .or_else(|| std::env::var("OPENAI_BASE_URL").ok());
+
             // Create OpenAI provider
-            let mut provider = OpenAIProvider::with_api_key(api_key);
+            let mut provider = OpenAIProvider::with_api_key_and_base(api_key, api_base)
+                .with_force_reasoning_effort(config.send_reasoning_effort);
 
             // Set model if specified in config
             if let Some(model_name) = &config.model_name {
@@ -204,12 +211,8 @@ mod tests {
         let config = ModelConfig {
             provider: "mock".to_string(),
             model_name: Some("test-model".to_string()),
-            code_model: None,
-            embeddings_model: None,
-            api_key_source: None,
             temperature: 0.8,
-            default_effort: None,
-            effort_routes: Default::default(),
+            ..ModelConfig::default()
         };
 
         let provider = create_provider(&config).unwrap();
@@ -220,13 +223,7 @@ mod tests {
     fn test_create_unknown_provider() {
         let config = ModelConfig {
             provider: "unknown-provider".to_string(),
-            model_name: None,
-            code_model: None,
-            embeddings_model: None,
-            api_key_source: None,
-            temperature: 0.7,
-            default_effort: None,
-            effort_routes: Default::default(),
+            ..ModelConfig::default()
         };
 
         let result = create_provider(&config);

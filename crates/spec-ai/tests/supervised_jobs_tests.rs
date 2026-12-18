@@ -501,8 +501,8 @@ async fn test_job_failures_reach_the_parent_once() {
         .services
         .tools
         .execute_with_context(
-            "start_process",
-            json!({"program": "definitely-not-a-program", "env": {"PATH": "$HOME/.bun/bin:$PATH"}}),
+            "jobs",
+            json!({"action": "start_process", "program": "definitely-not-a-program", "env": {"PATH": "$HOME/.bun/bin:$PATH"}}),
             context(&budget, "launch"),
         )
         .await
@@ -540,8 +540,8 @@ async fn test_job_failures_reach_the_parent_once() {
         .services
         .tools
         .execute_with_context(
-            "start_process",
-            json!({"program": "/bin/sh", "args": ["-c", "sleep 0.5; i=0; while [ $i -lt 600 ]; do echo noise >&2; i=$((i+1)); done; echo boom >&2; exit 3"]}),
+            "jobs",
+            json!({"action": "start_process", "program": "/bin/sh", "args": ["-c", "sleep 0.5; i=0; while [ $i -lt 600 ]; do echo noise >&2; i=$((i+1)); done; echo boom >&2; exit 3"]}),
             context(&budget, "late"),
         )
         .await

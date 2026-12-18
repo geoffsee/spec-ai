@@ -43,6 +43,10 @@ pub struct Cli {
     )]
     pub output_format: OneShotOutputFormat,
 
+    /// Write an ATIF-v1.6 trajectory JSON file during one-shot execution (or set SPEC_AI_ATIF_PATH)
+    #[arg(long = "atif-path", value_name = "PATH", global = true)]
+    pub atif_path: Option<PathBuf>,
+
     /// Let the configured model decide approval for each eligible tool call
     #[arg(long = "auto", conflicts_with = "dangerously_allow_all", global = true)]
     pub auto: bool,

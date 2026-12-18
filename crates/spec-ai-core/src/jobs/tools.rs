@@ -276,3 +276,212 @@ impl Tool for JobTool {
         }
     }
 }
+
+/// Supported actions for the categorical [`JobsTool`].
+pub const JOBS_ACTIONS: [&str; 9] = [
+    "list",
+    "get",
+    "output",
+    "wait",
+    "cancel",
+    "start_process",
+    "spawn_agent",
+    "submit_graph",
+    "apply_artifact",
+];
+
+/// Categorical tool grouping all supervised job operations behind an `action` discriminator.
+pub struct JobsTool {
+    runtime: Weak<JobRuntime>,
+    services: Weak<ParentServices>,
+}
+
+impl JobsTool {
+    pub fn unbound() -> Self {
+        Self {
+            runtime: Weak::new(),
+            services: Weak::new(),
+        }
+    }
+
+    pub fn bound(runtime: Arc<JobRuntime>, services: Arc<ParentServices>) -> Self {
+        Self {
+            runtime: Arc::downgrade(&runtime),
+            services: Arc::downgrade(&services),
+        }
+    }
+
+    /// Map a categorical `action` value (or legacy job tool name) to its underlying `JobTool` name.
+    pub fn resolve_action(action: &str) -> Option<&'static str> {
+        match action {
+            "list" | "list_jobs" => Some("list_jobs"),
+            "get" | "status" | "get_job" => Some("get_job"),
+            "output" | "read_output" | "read_job_output" => Some("read_job_output"),
+            "wait" | "wait_job" => Some("wait_job"),
+            "cancel" | "cancel_job" => Some("cancel_job"),
+            "start_process" => Some("start_process"),
+            "spawn_agent" => Some("spawn_agent"),
+            "submit_graph" | "submit_job_graph" => Some("submit_job_graph"),
+            "apply_artifact" | "apply_job_artifact" => Some("apply_job_artifact"),
+            _ => None,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for JobsTool {
+    fn name(&self) -> &str {
+        "jobs"
+    }
+
+    fn description(&self) -> &str {
+        "Manage supervised background processes and worker agents. Pass action: list, get, output, wait, cancel, start_process, spawn_agent, submit_graph, or apply_artifact."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": JOBS_ACTIONS,
+                    "description": "Job operation to execute"
+                },
+                "job_id": { "type": "string" },
+                "job_ids": { "type": "array", "items": { "type": "string" } },
+                "timeout_ms": { "type": "integer", "minimum": 0 },
+                "label": { "type": "string" },
+                "required": { "type": "boolean" },
+                "limits": { "type": "object" },
+                "depends_on": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "job_id": { "type": "string" },
+                            "condition": { "type": "string", "enum": ["succeeded", "completed"] }
+                        },
+                        "required": ["job_id"]
+                    }
+                },
+                "cursor": { "type": "string" },
+                "max_bytes": { "type": "integer" },
+                "force": { "type": "boolean" },
+                "path": { "type": "string" },
+                "profile": { "type": "string" },
+                "task": { "type": "string" },
+                "context": { "type": "array", "items": { "type": "string" } },
+                "inputs": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "sensitive": { "type": "boolean" }
+                        },
+                        "required": ["path"]
+                    }
+                },
+                "tools": { "type": "array", "items": { "type": "string" } },
+                "allow_shell": { "type": "boolean" },
+                "program": { "type": "string" },
+                "args": { "type": "array", "items": { "type": "string" } },
+                "shell": { "type": "boolean" },
+                "cwd": { "type": "string" },
+                "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                "nodes": { "type": "array", "items": { "type": "object" } }
+            },
+            "required": ["action"]
+        })
+    }
+
+    async fn execute(&self, args: Value) -> Result<ToolResult> {
+        self.execute_with_context(args, Default::default()).await
+    }
+
+    async fn execute_with_context(
+        &self,
+        args: Value,
+        context: ToolExecutionContext,
+    ) -> Result<ToolResult> {
+        let Some(action) = args.get("action").and_then(Value::as_str) else {
+            return Ok(ToolResult::failure(format!(
+                "jobs requires an 'action' string parameter (one of: {})",
+                JOBS_ACTIONS.join(", ")
+            )));
+        };
+        let Some(canonical) = Self::resolve_action(action) else {
+            return Ok(ToolResult::failure(format!(
+                "Unknown jobs action '{action}'. Expected one of: {}",
+                JOBS_ACTIONS.join(", ")
+            )));
+        };
+        let delegate = JobTool {
+            name: canonical,
+            runtime: self.runtime.clone(),
+            services: self.services.clone(),
+        };
+        delegate.execute_with_context(args, context).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_action_maps_short_and_legacy_names() {
+        assert_eq!(JobsTool::resolve_action("list"), Some("list_jobs"));
+        assert_eq!(JobsTool::resolve_action("list_jobs"), Some("list_jobs"));
+        assert_eq!(JobsTool::resolve_action("get"), Some("get_job"));
+        assert_eq!(JobsTool::resolve_action("status"), Some("get_job"));
+        assert_eq!(JobsTool::resolve_action("output"), Some("read_job_output"));
+        assert_eq!(JobsTool::resolve_action("wait"), Some("wait_job"));
+        assert_eq!(JobsTool::resolve_action("cancel"), Some("cancel_job"));
+        assert_eq!(
+            JobsTool::resolve_action("start_process"),
+            Some("start_process")
+        );
+        assert_eq!(JobsTool::resolve_action("spawn_agent"), Some("spawn_agent"));
+        assert_eq!(
+            JobsTool::resolve_action("submit_graph"),
+            Some("submit_job_graph")
+        );
+        assert_eq!(
+            JobsTool::resolve_action("apply_artifact"),
+            Some("apply_job_artifact")
+        );
+        assert_eq!(JobsTool::resolve_action("bogus"), None);
+    }
+
+    #[tokio::test]
+    async fn jobs_tool_rejects_missing_and_invalid_actions() {
+        let tool = JobsTool::unbound();
+
+        let missing = tool.execute(json!({})).await.unwrap();
+        assert!(!missing.success);
+        assert!(missing.error.unwrap().contains("requires an 'action'"));
+
+        let invalid = tool.execute(json!({"action": "reboot"})).await.unwrap();
+        assert!(!invalid.success);
+        assert!(
+            invalid
+                .error
+                .unwrap()
+                .contains("Unknown jobs action 'reboot'")
+        );
+    }
+
+    #[tokio::test]
+    async fn jobs_tool_dispatches_valid_action_to_underlying_job_tool() {
+        let tool = JobsTool::unbound();
+        let res = tool.execute(json!({"action": "list"})).await.unwrap();
+        assert!(!res.success);
+        assert!(
+            res.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("job supervision is not configured")
+        );
+    }
+}

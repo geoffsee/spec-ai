@@ -3218,6 +3218,7 @@ mod tests {
                 temperature: 0.7,
                 default_effort: None,
                 effort_routes: Default::default(),
+                ..ModelConfig::default()
             },
             embeddings: None,
             ui: UiConfig {
@@ -3447,6 +3448,7 @@ mod tests {
                 temperature: 0.7,
                 default_effort: None,
                 effort_routes: Default::default(),
+                ..ModelConfig::default()
             },
             embeddings: None,
             ui: UiConfig {
@@ -3523,6 +3525,7 @@ mod tests {
                 temperature: 0.7,
                 default_effort: None,
                 effort_routes: Default::default(),
+                ..ModelConfig::default()
             },
             embeddings: None,
             ui: UiConfig {
@@ -3587,6 +3590,7 @@ mod tests {
                 temperature: 0.8,
                 default_effort: None,
                 effort_routes: Default::default(),
+                ..ModelConfig::default()
             },
             embeddings: None,
             ui: UiConfig {
@@ -3647,6 +3651,7 @@ mod tests {
                 temperature: 0.7,
                 default_effort: None,
                 effort_routes: Default::default(),
+                ..ModelConfig::default()
             },
             embeddings: None,
             ui: UiConfig {

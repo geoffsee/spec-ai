@@ -70,6 +70,8 @@ pub struct OpenAIProvider {
     system_message: Option<String>,
     /// Optional tools available for function calling
     tools: Option<Vec<ChatCompletionTool>>,
+    /// Send `reasoning_effort` regardless of model name (for OpenAI-compatible endpoints)
+    force_reasoning_effort: bool,
 }
 
 impl OpenAIProvider {
@@ -83,13 +85,22 @@ impl OpenAIProvider {
             model: "gpt-5-mini".to_string(),
             system_message: None,
             tools: None,
+            force_reasoning_effort: false,
         }
     }
 
     /// Create a new OpenAI provider with a custom API key
     pub fn with_api_key(api_key: impl Into<String>) -> Self {
+        let api_base = std::env::var("OPENAI_API_BASE")
+            .ok()
+            .or_else(|| std::env::var("OPENAI_BASE_URL").ok());
+        Self::with_api_key_and_base(api_key, api_base)
+    }
+
+    /// Create a new OpenAI provider with a custom API key and optional base URL
+    pub fn with_api_key_and_base(api_key: impl Into<String>, api_base: Option<String>) -> Self {
         let mut config = OpenAIConfig::new().with_api_key(api_key);
-        if let Ok(api_base) = std::env::var("OPENAI_API_BASE") {
+        if let Some(api_base) = api_base.filter(|s| !s.trim().is_empty()) {
             config = config.with_api_base(api_base);
         }
         Self {
@@ -97,6 +108,7 @@ impl OpenAIProvider {
             model: "gpt-5-mini".to_string(),
             system_message: None,
             tools: None,
+            force_reasoning_effort: false,
         }
     }
 
@@ -107,7 +119,14 @@ impl OpenAIProvider {
             model: "gpt-5-mini".to_string(),
             system_message: None,
             tools: None,
+            force_reasoning_effort: false,
         }
+    }
+
+    /// Enable sending `reasoning_effort` for any model name (e.g. OpenAI-compatible proxies)
+    pub fn with_force_reasoning_effort(mut self, force: bool) -> Self {
+        self.force_reasoning_effort = force;
+        self
     }
 
     /// Set the model to use
@@ -145,6 +164,15 @@ impl OpenAIProvider {
         request_builder: &mut CreateChatCompletionRequestArgs,
         config: &GenerationConfig,
     ) {
+        Self::apply_generation_config_for_model_with_effort(model, false, request_builder, config);
+    }
+
+    fn apply_generation_config_for_model_with_effort(
+        model: &str,
+        force_reasoning_effort: bool,
+        request_builder: &mut CreateChatCompletionRequestArgs,
+        config: &GenerationConfig,
+    ) {
         if !Self::model_requires_default_sampling(model) {
             if let Some(temp) = config.temperature {
                 request_builder.temperature(temp);
@@ -154,9 +182,13 @@ impl OpenAIProvider {
             }
         }
 
-        if let Some(effort) = config.effort.filter(|_| Self::supports_effort(model)) {
+        if let Some(effort) = config
+            .effort
+            .filter(|_| force_reasoning_effort || Self::supports_effort(model))
+        {
             use async_openai::types::chat::ReasoningEffort;
             let native = match effort {
+                crate::config::Effort::None => ReasoningEffort::None,
                 crate::config::Effort::Low => ReasoningEffort::Low,
                 crate::config::Effort::Medium => ReasoningEffort::Medium,
                 crate::config::Effort::High => ReasoningEffort::High,
@@ -183,7 +215,12 @@ impl OpenAIProvider {
         request_builder: &mut CreateChatCompletionRequestArgs,
         config: &GenerationConfig,
     ) {
-        Self::apply_generation_config_for_model(&self.model, request_builder, config);
+        Self::apply_generation_config_for_model_with_effort(
+            &self.model,
+            self.force_reasoning_effort,
+            request_builder,
+            config,
+        );
     }
 
     fn append_tool_instructions(
@@ -297,11 +334,15 @@ impl ModelProvider for OpenAIProvider {
     fn supports_images(&self) -> bool {
         true
     }
+    fn has_native_tools(&self) -> bool {
+        self.tools.as_ref().is_some_and(|t| !t.is_empty())
+    }
     fn model_name(&self) -> Option<String> {
         Some(self.model.clone())
     }
     fn effort_control(&self) -> Option<String> {
-        Self::supports_effort(&self.model).then(|| "reasoning_effort".into())
+        (self.force_reasoning_effort || Self::supports_effort(&self.model))
+            .then(|| "reasoning_effort".into())
     }
 
     #[tracing::instrument(name = "gen_ai.openai.chat", skip_all, fields(gen_ai.system = "openai", gen_ai.operation.name = "stream"))]
@@ -1207,6 +1248,30 @@ mod tests {
                 .effort_control()
                 .is_none()
         );
+        assert_eq!(
+            OpenAIProvider::new()
+                .with_model("deepseek-ai/DeepSeek-V4.1-Flash:prov")
+                .with_force_reasoning_effort(true)
+                .effort_control()
+                .as_deref(),
+            Some("reasoning_effort")
+        );
+        let forced_cfg = GenerationConfig {
+            effort: Some(crate::config::Effort::High),
+            ..Default::default()
+        };
+        let mut builder = CreateChatCompletionRequestArgs::default();
+        builder
+            .model("deepseek-ai/DeepSeek-V4.1-Flash:prov")
+            .messages(vec![test_message()]);
+        OpenAIProvider::apply_generation_config_for_model_with_effort(
+            "deepseek-ai/DeepSeek-V4.1-Flash:prov",
+            true,
+            &mut builder,
+            &forced_cfg,
+        );
+        let value = serde_json::to_value(builder.build().unwrap()).unwrap();
+        assert_eq!(value["reasoning_effort"], "high");
     }
 
     #[test]

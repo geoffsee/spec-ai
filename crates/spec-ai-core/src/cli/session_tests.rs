@@ -148,12 +148,7 @@ pub(super) fn mock_config(catalog: &Path) -> AppConfig {
         model: ModelConfig {
             provider: "mock".into(),
             model_name: Some("mock-default".into()),
-            code_model: None,
-            embeddings_model: None,
-            api_key_source: None,
-            temperature: 0.7,
-            default_effort: None,
-            effort_routes: Default::default(),
+            ..ModelConfig::default()
         },
         embeddings: None,
         ui: UiConfig {

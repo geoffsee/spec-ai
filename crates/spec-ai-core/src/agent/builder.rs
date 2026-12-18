@@ -201,6 +201,9 @@ impl AgentBuilder {
         }
 
         if let Some(config) = &self.config {
+            if let Some(max_output_tokens) = config.model.max_output_tokens {
+                profile.max_context_tokens = Some(max_output_tokens as usize);
+            }
             let cortex = profile.cortex.get_or_insert_with(Default::default);
             if cortex.snapshot_dir.is_none() {
                 cortex.snapshot_dir = persistence
@@ -257,11 +260,16 @@ impl AgentBuilder {
             } else {
                 Vec::new()
             };
-            let mut registry = ToolRegistry::with_builtin_tools(
+            let interactive = self
+                .config
+                .as_ref()
+                .is_none_or(|c| c.approval.mode != crate::config::ApprovalMode::AllowAll);
+            let mut registry = ToolRegistry::with_builtin_tools_options(
                 Some(persistence_arc),
                 embeddings_client.clone(),
                 code_model_provider.clone(),
                 skills_dirs,
+                crate::tools::BuiltinToolsOptions { interactive },
             );
             info!(
                 "Created tool registry with {} builtin tools",
@@ -328,12 +336,8 @@ impl AgentBuilder {
                     let fast_config = ModelConfig {
                         provider: provider_name.clone(),
                         model_name: Some(model_name.clone()),
-                        code_model: None,
-                        embeddings_model: None,
-                        api_key_source: None,
                         temperature: profile.fast_model_temperature,
-                        default_effort: None,
-                        effort_routes: Default::default(),
+                        ..ModelConfig::default()
                     };
                     match create_provider(&fast_config) {
                         Ok(provider) => Some(provider),
@@ -490,7 +494,14 @@ fn create_provider_with_tools(
                         .context("OPENAI_API_KEY environment variable not set")?
                 };
 
-                let mut openai_provider = OpenAIProvider::with_api_key(api_key);
+                let api_base = config
+                    .model
+                    .base_url
+                    .clone()
+                    .or_else(|| std::env::var("OPENAI_API_BASE").ok())
+                    .or_else(|| std::env::var("OPENAI_BASE_URL").ok());
+                let mut openai_provider = OpenAIProvider::with_api_key_and_base(api_key, api_base)
+                    .with_force_reasoning_effort(config.model.send_reasoning_effort);
 
                 // Set model if specified in config
                 if let Some(model_name) = &config.model.model_name {
@@ -620,12 +631,7 @@ mod tests {
             model: ModelConfig {
                 provider: "mock".to_string(),
                 model_name: Some("test-model".to_string()),
-                code_model: None,
-                embeddings_model: None,
-                api_key_source: None,
-                temperature: 0.7,
-                default_effort: None,
-                effort_routes: Default::default(),
+                ..ModelConfig::default()
             },
             embeddings: None,
             ui: UiConfig {

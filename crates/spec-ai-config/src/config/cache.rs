@@ -167,13 +167,8 @@ mod tests {
             },
             model: ModelConfig {
                 provider: "test".to_string(),
-                model_name: None,
-                code_model: None,
-                embeddings_model: None,
-                api_key_source: None,
                 temperature: 0.5,
-                default_effort: None,
-                effort_routes: Default::default(),
+                ..ModelConfig::default()
             },
             embeddings: None,
             ui: UiConfig {

@@ -47,6 +47,9 @@ pub trait AgentEngine: Send + Sync {
         false
     }
 
+    /// Enable or disable heuristic auto-tool short-circuiting (disabled in headless/one-shot runs).
+    fn set_auto_tool_enabled(&mut self, _enabled: bool) {}
+
     fn set_effort(&mut self, _effort: Option<crate::config::Effort>) {}
     fn effort(&self) -> Option<crate::config::Effort> {
         None
@@ -341,6 +344,9 @@ impl AgentEngine for AgentCoreEngine {
     }
     fn plan_mode(&self) -> bool {
         self.inner.plan_mode()
+    }
+    fn set_auto_tool_enabled(&mut self, enabled: bool) {
+        self.inner.set_auto_tool_enabled(enabled);
     }
     fn configure_jobs(
         &mut self,

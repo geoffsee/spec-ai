@@ -422,31 +422,119 @@ impl AgentCore {
         }
     }
 
+    /// Maximum prompt length (in characters) eligible for heuristic auto-tool short-circuiting.
+    const MAX_AUTO_TOOL_CHARS: usize = 80;
+    /// Maximum word count eligible for heuristic auto-tool short-circuiting.
+    const MAX_AUTO_TOOL_WORDS: usize = 12;
+
+    /// Tokenize a simple single-line prompt eligible for heuristic auto-tool short-circuiting.
+    /// Returns `None` for any multi-line, multi-sentence, long, list-formatted, path-bearing,
+    /// or multi-step/compound prompt so complex tasks always reach the LLM.
+    fn simple_auto_tool_words(goal_text: &str) -> Option<Vec<String>> {
+        let trimmed = goal_text.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > Self::MAX_AUTO_TOOL_CHARS {
+            return None;
+        }
+        if trimmed.contains(['\n', '\r']) {
+            return None;
+        }
+        if trimmed.starts_with("- ")
+            || trimmed.starts_with("* ")
+            || trimmed.starts_with('•')
+            || trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        // Reject code, shell operators, paths, structured notation, or step labels.
+        if trimmed.contains([
+            ';', '`', '|', '>', '<', '/', '\\', ':', '{', '}', '[', ']', '(', ')',
+        ]) {
+            return None;
+        }
+        // Allow at most one sentence-ending punctuation mark at the very end.
+        let without_terminal = trimmed.strip_suffix(['.', '?', '!']).unwrap_or(trimmed);
+        if without_terminal.contains(['.', '?', '!']) {
+            return None;
+        }
+
+        let words: Vec<String> = without_terminal
+            .split_whitespace()
+            .map(|w| {
+                w.trim_matches(|c: char| matches!(c, ',' | '\'' | '"'))
+                    .to_lowercase()
+            })
+            .filter(|w| !w.is_empty())
+            .collect();
+
+        if words.is_empty() || words.len() > Self::MAX_AUTO_TOOL_WORDS {
+            return None;
+        }
+
+        const DISALLOWED_WORDS: [&str; 28] = [
+            "and",
+            "then",
+            "also",
+            "after",
+            "before",
+            "next",
+            "finally",
+            "first",
+            "second",
+            "configure",
+            "install",
+            "create",
+            "edit",
+            "modify",
+            "update",
+            "write",
+            "fix",
+            "debug",
+            "test",
+            "verify",
+            "restart",
+            "reload",
+            "run",
+            "execute",
+            "delete",
+            "remove",
+            "build",
+            "compile",
+        ];
+        if words.iter().any(|w| DISALLOWED_WORDS.contains(&w.as_str())) {
+            return None;
+        }
+
+        Some(words)
+    }
+
     pub(super) fn infer_goal_tool_action(goal_text: &str) -> Option<(String, Value)> {
-        let text = goal_text.to_lowercase();
+        let words = Self::simple_auto_tool_words(goal_text)?;
+        let word_refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        let has_word = |needle: &str| word_refs.contains(&needle);
+        let has_pair = |a: &str, b: &str| word_refs.windows(2).any(|w| w == [a, b]);
 
-        // Handle project/repo description requests by reading the README when available
-        let mentions_local_context = text.contains("this directory")
-            || text.contains("current directory")
-            || text.contains("this folder")
-            || text.contains("here");
+        // Handle simple project/repo description requests by reading the README when available.
+        let mentions_local_context = has_pair("this", "directory")
+            || has_pair("current", "directory")
+            || has_pair("this", "folder")
+            || has_word("here");
 
-        let mentions_project = text.contains("this project")
-            || text.contains("this repo")
-            || text.contains("this repository")
-            || text.contains("this codebase")
-            || ((text.contains("project")
-                || text.contains("repo")
-                || text.contains("repository")
-                || text.contains("codebase"))
+        let mentions_project = has_pair("this", "project")
+            || has_pair("this", "repo")
+            || has_pair("this", "repository")
+            || has_pair("this", "codebase")
+            || ((has_word("project")
+                || has_word("repo")
+                || has_word("repository")
+                || has_word("codebase"))
                 && mentions_local_context);
 
-        let asks_about_project = text.contains("what can")
-            || text.contains("what is")
-            || text.contains("what does")
-            || text.contains("tell me")
-            || text.contains("describe")
-            || text.contains("about");
+        let asks_about_project = has_pair("what", "can")
+            || has_pair("what", "is")
+            || has_pair("what", "does")
+            || has_pair("tell", "me")
+            || has_word("describe")
+            || has_word("about");
 
         if mentions_project && asks_about_project {
             // Prefer a README file if present in the current directory
@@ -474,30 +562,55 @@ impl AgentCore {
             ));
         }
 
-        // Handle directory listing requests
-        if text.contains("list")
-            && (text.contains("directory") || text.contains("files") || text.contains("folder"))
-        {
-            return Some((
-                "shell".to_string(),
-                json!({
-                    "command": "ls -a"
-                }),
-            ));
+        // Handle simple current-directory listing requests with a strict vocabulary guard
+        // so prompts mentioning specific files, subdirectories, or other tasks never short-circuit.
+        const LIST_DIR_ALLOWED_WORDS: [&str; 22] = [
+            "please",
+            "can",
+            "could",
+            "you",
+            "list",
+            "show",
+            "me",
+            "all",
+            "the",
+            "a",
+            "files",
+            "file",
+            "contents",
+            "of",
+            "in",
+            "this",
+            "current",
+            "working",
+            "directory",
+            "dir",
+            "folder",
+            "here",
+        ];
+
+        if word_refs.iter().all(|w| LIST_DIR_ALLOWED_WORDS.contains(w)) {
+            let is_list_request = has_word("list")
+                && (has_word("directory")
+                    || has_word("dir")
+                    || has_word("files")
+                    || has_word("folder"));
+            let is_show_dir_request = has_word("show")
+                && (has_pair("current", "directory")
+                    || has_pair("this", "directory")
+                    || (has_word("files") && mentions_local_context));
+
+            if is_list_request || is_show_dir_request {
+                return Some((
+                    "shell".to_string(),
+                    json!({
+                        "command": "ls -a"
+                    }),
+                ));
+            }
         }
 
-        if text.contains("show") && text.contains("current directory") {
-            return Some((
-                "shell".to_string(),
-                json!({
-                    "command": "ls -a"
-                }),
-            ));
-        }
-
-        // For code generation requests, return None to let the agent handle it
-        // The agent should use its normal reasoning to generate appropriate code
-        // based on the user's request, not use hardcoded snippets
+        // For all other requests, return None to let the agent's model loop handle it.
         None
     }
 

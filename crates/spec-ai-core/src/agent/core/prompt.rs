@@ -79,9 +79,13 @@ impl AgentCore {
             prompt.push_str("System: Speech mode is enabled; respond with concise, natural sentences suitable for text-to-speech. Avoid markdown/code fences and keep the reply brief.\n\n");
         }
 
-        // Add tool instructions
+        // Add tool instructions only when the provider does not pass tool schemas natively.
         let system_bytes = prompt.len();
-        let available_tools = self.tool_registry.list();
+        let available_tools = if self.provider.has_native_tools() {
+            Vec::new()
+        } else {
+            self.tool_registry.list()
+        };
         tracing::debug!("Tool registry has {} tools", available_tools.len());
         if !available_tools.is_empty() {
             prompt.push_str("Available tools:\n");

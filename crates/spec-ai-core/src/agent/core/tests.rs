@@ -1870,6 +1870,238 @@ fn test_infer_goal_tool_action_project_description() {
     }
 }
 
+#[test]
+fn test_infer_goal_tool_action_rejects_multistep_multiline_and_long_prompts() {
+    // Regression for #85: multi-step Nginx configuration prompt mentioning files/directories/listening
+    let nginx_task = "\
+Configure nginx request logging on this host:
+1. Inspect the existing files in /etc/nginx/sites-enabled directory.
+2. Add a custom log_format listing request_time and upstream_response_time.
+3. Ensure nginx is listening on port 80 and writes logs to /var/log/nginx/requests.log.
+4. Run nginx -t and reload nginx to verify the configuration.";
+    assert!(
+        AgentCore::infer_goal_tool_action(nginx_task).is_none(),
+        "Multi-step nginx prompt must never trigger auto_tool"
+    );
+
+    // Multi-line prompt
+    assert!(
+        AgentCore::infer_goal_tool_action("list files in this directory\nand inspect nginx.conf")
+            .is_none()
+    );
+
+    // Long single-line prompt (> 80 chars)
+    let long_prompt = "list files in this directory and check whether all nginx configuration templates are up to date";
+    assert!(AgentCore::infer_goal_tool_action(long_prompt).is_none());
+
+    // Multiple sentences
+    assert!(
+        AgentCore::infer_goal_tool_action("List files in this directory. Then check nginx.")
+            .is_none()
+    );
+
+    // Substring match trap ("listening" contains "list")
+    assert!(
+        AgentCore::infer_goal_tool_action(
+            "Check what port nginx is listening on in this directory"
+        )
+        .is_none()
+    );
+
+    // Specific target path or subdirectory
+    assert!(AgentCore::infer_goal_tool_action("list files in /etc/nginx").is_none());
+    assert!(AgentCore::infer_goal_tool_action("list log files in nginx").is_none());
+
+    // Numbered / bulleted list items
+    assert!(AgentCore::infer_goal_tool_action("1. list files in this directory").is_none());
+    assert!(AgentCore::infer_goal_tool_action("- list files in this directory").is_none());
+
+    // Legitimate trivial single-line prompts still match
+    let (tool, args) = AgentCore::infer_goal_tool_action("list files in this directory")
+        .expect("trivial directory listing should still match");
+    assert_eq!(tool, "shell");
+    assert_eq!(args.get("command").and_then(|v| v.as_str()), Some("ls -a"));
+
+    let (tool, args) = AgentCore::infer_goal_tool_action("show current directory")
+        .expect("trivial show current directory should still match");
+    assert_eq!(tool, "shell");
+    assert_eq!(args.get("command").and_then(|v| v.as_str()), Some("ls -a"));
+}
+
+#[tokio::test]
+async fn multistep_nginx_prompt_does_not_short_circuit_to_auto_tool() {
+    struct CountingEchoThenReplyProvider {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        reply: &'static str,
+    }
+    #[async_trait]
+    impl ModelProvider for CountingEchoThenReplyProvider {
+        async fn generate(&self, prompt: &str, _: &GenerationConfig) -> Result<ModelResponse> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let needs_tool = !prompt.contains("TOOL_RESULT from echo:");
+            Ok(ModelResponse {
+                content: if needs_tool {
+                    String::new()
+                } else {
+                    self.reply.into()
+                },
+                model: "test-model".into(),
+                usage: None,
+                reasoning: None,
+                finish_reason: Some(if needs_tool { "tool_calls" } else { "stop" }.into()),
+                tool_calls: needs_tool.then(|| {
+                    vec![ToolCall {
+                        id: "llm-call-1".into(),
+                        function_name: "echo".into(),
+                        arguments: json!({"message": "llm-invoked"}),
+                    }]
+                }),
+            })
+        }
+        async fn stream(
+            &self,
+            _: &str,
+            _: &GenerationConfig,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<ModelStreamItem>> + Send>>> {
+            anyhow::bail!("not used")
+        }
+        fn metadata(&self) -> ProviderMetadata {
+            MultiStepProvider.metadata()
+        }
+        fn kind(&self) -> ProviderKind {
+            MultiStepProvider.kind()
+        }
+    }
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (mut agent, _dir) = create_echo_tool_agent_with_approval(
+        "nginx-no-auto-tool",
+        ApprovalConfig {
+            mode: ApprovalMode::Allow,
+            ..Default::default()
+        },
+        Arc::new(CountingEchoThenReplyProvider {
+            calls: Arc::clone(&calls),
+            reply: "configured nginx logging",
+        }),
+    );
+    agent.profile.enable_graph = true;
+    agent.profile.allowed_tools = Some(vec!["shell".into(), "echo".into()]);
+    agent.tool_registry.register(Arc::new(FakeListingTool));
+
+    let nginx_task = "\
+Configure nginx request logging:
+1. List the files in the /etc/nginx directory.
+2. Update nginx.conf to log request_time.
+3. Verify nginx -t and reload.";
+
+    let output = agent.run_step(nginx_task).await.unwrap();
+    assert_ne!(
+        output.finish_reason.as_deref(),
+        Some("auto_tool"),
+        "multi-step prompt must not short-circuit with auto_tool"
+    );
+    assert!(
+        calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "LLM must be called for multi-step prompts"
+    );
+    assert!(
+        output.tool_invocations.iter().all(|t| t.name != "shell"),
+        "auto_tool must not have run shell ls -a"
+    );
+    assert!(
+        output.response.contains("configured nginx logging"),
+        "expected LLM response, got: {}",
+        output.response
+    );
+}
+
+#[tokio::test]
+async fn auto_tool_disabled_never_skips_model_even_for_trivial_prompt() {
+    struct CountingEchoThenReplyProvider {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        reply: &'static str,
+    }
+    #[async_trait]
+    impl ModelProvider for CountingEchoThenReplyProvider {
+        async fn generate(&self, prompt: &str, _: &GenerationConfig) -> Result<ModelResponse> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let needs_tool = !prompt.contains("TOOL_RESULT from echo:");
+            Ok(ModelResponse {
+                content: if needs_tool {
+                    String::new()
+                } else {
+                    self.reply.into()
+                },
+                model: "test-model".into(),
+                usage: None,
+                reasoning: None,
+                finish_reason: Some(if needs_tool { "tool_calls" } else { "stop" }.into()),
+                tool_calls: needs_tool.then(|| {
+                    vec![ToolCall {
+                        id: "llm-call-1".into(),
+                        function_name: "echo".into(),
+                        arguments: json!({"message": "llm-invoked"}),
+                    }]
+                }),
+            })
+        }
+        async fn stream(
+            &self,
+            _: &str,
+            _: &GenerationConfig,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<ModelStreamItem>> + Send>>> {
+            anyhow::bail!("not used")
+        }
+        fn metadata(&self) -> ProviderMetadata {
+            MultiStepProvider.metadata()
+        }
+        fn kind(&self) -> ProviderKind {
+            MultiStepProvider.kind()
+        }
+    }
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (mut agent, _dir) = create_echo_tool_agent_with_approval(
+        "headless-no-auto-tool",
+        ApprovalConfig {
+            mode: ApprovalMode::Allow,
+            ..Default::default()
+        },
+        Arc::new(CountingEchoThenReplyProvider {
+            calls: Arc::clone(&calls),
+            reply: "llm handled listing",
+        }),
+    );
+    agent.profile.enable_graph = true;
+    agent.set_auto_tool_enabled(false);
+    agent.profile.allowed_tools = Some(vec!["shell".into(), "echo".into()]);
+    agent.tool_registry.register(Arc::new(FakeListingTool));
+
+    let output = agent
+        .run_step("list files in this directory")
+        .await
+        .unwrap();
+    assert_ne!(
+        output.finish_reason.as_deref(),
+        Some("auto_tool"),
+        "disabling auto_tool must prevent skip_model"
+    );
+    assert!(
+        calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "LLM must be called when auto_tool is disabled"
+    );
+    assert!(
+        output.tool_invocations.iter().all(|t| t.name != "shell"),
+        "auto_tool must not execute shell ls -a when disabled"
+    );
+    assert!(
+        output.response.contains("llm handled listing"),
+        "expected LLM response, got: {}",
+        output.response
+    );
+}
+
 /// An unclassified adapter must not inherit read-only permission from its name.
 struct PlanUnsafeTool(&'static str);
 #[async_trait]
@@ -2175,12 +2407,14 @@ async fn tool_loop_prunes_stale_and_superseded_file_read_outputs_in_live_loop() 
     let db_path = root.join("pruning.duckdb");
     let persistence = Persistence::new(&db_path).unwrap();
     agent.persistence = persistence.clone();
-    agent.tool_registry = Arc::new(crate::tools::ToolRegistry::with_builtin_tools(
+    let registry = crate::tools::ToolRegistry::with_builtin_tools(
         Some(Arc::new(persistence)),
         None,
         None,
         Vec::new(),
-    ));
+    );
+    registry.register(Arc::new(crate::tools::builtin::EchoTool::new()));
+    agent.tool_registry = Arc::new(registry);
     let sample_path = root.join("sample.txt");
     let initial_content = format!("ORIGINAL_MARKER\n{}", "line_data ".repeat(120));
     std::fs::write(&sample_path, &initial_content).unwrap();
@@ -2368,12 +2602,14 @@ async fn tool_loop_deduplicates_redundant_file_read_and_invalidates_on_edit_and_
     let db_path = root.join("dedup.duckdb");
     let persistence = Persistence::new(&db_path).unwrap();
     agent.persistence = persistence.clone();
-    agent.tool_registry = Arc::new(crate::tools::ToolRegistry::with_builtin_tools(
+    let registry = crate::tools::ToolRegistry::with_builtin_tools(
         Some(Arc::new(persistence)),
         None,
         None,
         Vec::new(),
-    ));
+    );
+    registry.register(Arc::new(crate::tools::builtin::EchoTool::new()));
+    agent.tool_registry = Arc::new(registry);
 
     let sample_path = root.join("sample.rs");
     std::fs::write(&sample_path, "fn main() { /* ALPHA_CONTENT */ }\n").unwrap();
@@ -2907,4 +3143,74 @@ async fn retry_loop_guard_intercepts_repeated_search_before_max_repeated_tool_ca
         "expected 3rd search to fail with RETRY_LOOP_STOPPED nudge, got: {:?}",
         output.tool_invocations[2].error
     );
+}
+
+struct NativeToolsFlagProvider {
+    native_tools: bool,
+}
+
+#[async_trait]
+impl ModelProvider for NativeToolsFlagProvider {
+    fn has_native_tools(&self) -> bool {
+        self.native_tools
+    }
+
+    async fn generate(&self, _prompt: &str, _config: &GenerationConfig) -> Result<ModelResponse> {
+        Ok(ModelResponse {
+            content: "ok".into(),
+            model: "native-tools-test".into(),
+            usage: None,
+            finish_reason: Some("stop".into()),
+            tool_calls: None,
+            reasoning: None,
+        })
+    }
+
+    async fn stream(
+        &self,
+        _prompt: &str,
+        _config: &GenerationConfig,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ModelStreamItem>> + Send>>> {
+        anyhow::bail!("not used")
+    }
+
+    fn metadata(&self) -> ProviderMetadata {
+        MultiStepProvider.metadata()
+    }
+
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Mock
+    }
+}
+
+#[tokio::test]
+async fn build_prompt_omits_available_tools_when_native_tools_are_active() {
+    let (mut agent, _dir) = create_test_agent("prompt-native-tools");
+    agent.tool_registry = Arc::new(crate::tools::ToolRegistry::with_builtin_tools_options(
+        None,
+        None,
+        None,
+        Vec::new(),
+        crate::tools::BuiltinToolsOptions { interactive: false },
+    ));
+
+    // When provider has native tools, the duplicate text list is omitted.
+    agent.provider = Arc::new(NativeToolsFlagProvider { native_tools: true });
+    let native_prompt = agent.build_prompt("hello", &[]).await.unwrap();
+    assert!(
+        !native_prompt.contains("Available tools:"),
+        "expected duplicate Available tools section to be omitted for native tool providers, got:\n{native_prompt}"
+    );
+
+    // When provider does NOT have native tools, Available tools is preserved.
+    agent.provider = Arc::new(NativeToolsFlagProvider {
+        native_tools: false,
+    });
+    let text_prompt = agent.build_prompt("hello", &[]).await.unwrap();
+    assert!(
+        text_prompt.contains("Available tools:\n"),
+        "expected Available tools section for non-native providers, got:\n{text_prompt}"
+    );
+    assert!(text_prompt.contains("- file_read:"));
+    assert!(text_prompt.contains("- shell:"));
 }

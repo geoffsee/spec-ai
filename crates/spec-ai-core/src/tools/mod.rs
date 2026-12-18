@@ -16,16 +16,12 @@ use std::time::Instant;
 use tracing::{Instrument, debug};
 
 use self::builtin::{
-    ActivateSkillTool, AudioTranscriptionTool, BashTool, EchoTool, FileEditTool, FileExtractTool,
-    FileReadTool, FileWriteTool, GenerateCodeTool, GraphTool, GrepTool, MathTool, PromptUserTool,
-    RgTool, SearchTool, ShellTool,
+    ActivateSkillTool, FileEditTool, FileReadTool, FileWriteTool, GenerateCodeTool, PromptUserTool,
+    RgTool, ShellTool,
 };
 
-#[cfg(feature = "api")]
-use self::builtin::WebSearchTool;
-
-#[cfg(feature = "web-scraping")]
-use self::builtin::WebScraperTool;
+#[cfg(any(feature = "api", feature = "web-scraping"))]
+use self::builtin::WebTool;
 use crate::agent::model::ModelProvider;
 use crate::agent::safety::RunSafetyBudget;
 use crate::embeddings::EmbeddingsClient;
@@ -137,6 +133,23 @@ pub trait Tool: Send + Sync {
     }
 }
 
+/// Options controlling which optional built-in tools are registered by default.
+#[derive(Debug, Clone, Copy)]
+pub struct BuiltinToolsOptions {
+    /// Whether interactive terminal tools such as `prompt_user` may be registered.
+    /// Even when `true`, `prompt_user` is only registered if stdin/stdout is a live TTY
+    /// not owned by a full-screen frontend.
+    pub interactive: bool,
+}
+
+impl Default for BuiltinToolsOptions {
+    fn default() -> Self {
+        Self {
+            interactive: PromptUserTool::is_interactive_available(),
+        }
+    }
+}
+
 /// Registry for managing and executing tools
 pub struct ToolRegistry {
     tools: Mutex<BTreeMap<String, Arc<dyn Tool>>>,
@@ -173,60 +186,62 @@ impl ToolRegistry {
         crate::agent::plan::check(name, self.get(name).as_deref(), args)
     }
 
-    /// Create a registry populated with all built-in tools.
+    /// Create a registry populated with the default built-in tool surface.
     ///
-    /// Tools that require persistence (e.g., `graph`) are only registered when
-    /// an [`Arc<Persistence>`] is provided.
-    #[allow(unused_variables)]
+    /// Registers flat hot-path coding tools (`file_read`, `file_write`, `file_edit`, `rg`,
+    /// `shell`) plus categorical tools (`jobs`, `web`), and conditionally attaches
+    /// `prompt_user`, `activate_skill`, and `generate_code` only when active.
     pub fn with_builtin_tools(
         persistence: Option<Arc<Persistence>>,
         embeddings: Option<EmbeddingsClient>,
         code_model_provider: Option<Arc<dyn ModelProvider>>,
         skills_dirs: Vec<PathBuf>,
     ) -> Self {
-        let registry = Self::new();
-        for name in crate::jobs::JOB_TOOLS {
-            registry.register(Arc::new(crate::jobs::JobTool::unbound(name)));
-        }
+        Self::with_builtin_tools_options(
+            persistence,
+            embeddings,
+            code_model_provider,
+            skills_dirs,
+            BuiltinToolsOptions::default(),
+        )
+    }
 
-        // Register all built-in tools
-        registry.register(Arc::new(EchoTool::new()));
-        registry.register(Arc::new(MathTool::new()));
+    /// Create a registry populated with the default built-in tool surface using explicit options.
+    #[allow(unused_variables)]
+    pub fn with_builtin_tools_options(
+        persistence: Option<Arc<Persistence>>,
+        embeddings: Option<EmbeddingsClient>,
+        code_model_provider: Option<Arc<dyn ModelProvider>>,
+        skills_dirs: Vec<PathBuf>,
+        options: BuiltinToolsOptions,
+    ) -> Self {
+        let registry = Self::new();
+
+        // Flat hot-path coding tools
         let files = Arc::new(crate::files::FileService::from_persistence(
             persistence.as_deref(),
         ));
         registry.register(Arc::new(FileReadTool::with_service(files.clone())));
-        registry.register(Arc::new(FileExtractTool::new()));
         registry.register(Arc::new(FileWriteTool::with_service(files.clone())));
         registry.register(Arc::new(FileEditTool::with_service(files)));
-        registry.register(Arc::new(PromptUserTool::new()));
-        registry.register(Arc::new(SearchTool::new()));
-        registry.register(Arc::new(GrepTool::new()));
         registry.register(Arc::new(RgTool::new()));
-        registry.register(Arc::new(BashTool::new()));
         registry.register(Arc::new(ShellTool::new()));
+
+        // Categorical tools for long-tail domains
+        registry.register(Arc::new(crate::jobs::JobsTool::unbound()));
+
+        #[cfg(any(feature = "api", feature = "web-scraping"))]
+        registry.register(Arc::new(WebTool::new(embeddings)));
+
+        // Contextual / interactive tools (only attached when active)
+        if options.interactive && PromptUserTool::is_interactive_available() {
+            registry.register(Arc::new(PromptUserTool::new()));
+        }
         if !skills_dirs.is_empty() {
             registry.register(Arc::new(ActivateSkillTool::new(skills_dirs)));
         }
         if let Some(provider) = code_model_provider {
             registry.register(Arc::new(GenerateCodeTool::new(provider)));
-        }
-
-        // Register web search if api feature is enabled
-        #[cfg(feature = "api")]
-        registry.register(Arc::new(WebSearchTool::new().with_embeddings(embeddings)));
-
-        // Register web scraper if feature is enabled
-        #[cfg(feature = "web-scraping")]
-        registry.register(Arc::new(WebScraperTool::new()));
-
-        if let Some(persistence) = persistence {
-            registry.register(Arc::new(GraphTool::new(persistence.clone())));
-            registry.register(Arc::new(AudioTranscriptionTool::with_persistence(
-                persistence,
-            )));
-        } else {
-            registry.register(Arc::new(AudioTranscriptionTool::new()));
         }
 
         tracing::debug!("ToolRegistry created with {} tools", registry.len());
@@ -597,5 +612,71 @@ mod tests {
         let result = ToolResult::failure("test error");
         assert!(!result.success);
         assert_eq!(result.error, Some("test error".to_string()));
+    }
+
+    #[test]
+    fn default_builtin_tool_surface_is_compact_and_deduplicated() {
+        let registry = ToolRegistry::with_builtin_tools_options(
+            None,
+            None,
+            None,
+            Vec::new(),
+            BuiltinToolsOptions { interactive: false },
+        );
+        let names = registry.list();
+
+        // Core flat coding tools + categorical jobs (+ web when feature-enabled)
+        #[cfg(any(feature = "api", feature = "web-scraping"))]
+        assert_eq!(names.len(), 7, "unexpected default tools: {names:?}");
+        #[cfg(not(any(feature = "api", feature = "web-scraping")))]
+        assert_eq!(names.len(), 6, "unexpected default tools: {names:?}");
+
+        for required in [
+            "file_read",
+            "file_write",
+            "file_edit",
+            "rg",
+            "shell",
+            "jobs",
+        ] {
+            assert!(
+                registry.has(required),
+                "expected core tool '{required}' in {names:?}"
+            );
+        }
+        #[cfg(any(feature = "api", feature = "web-scraping"))]
+        assert!(
+            registry.has("web"),
+            "expected categorical 'web' tool in {names:?}"
+        );
+
+        for excluded in [
+            "bash",
+            "grep",
+            "search",
+            "echo",
+            "math",
+            "calculator",
+            "prompt_user",
+            "audio_transcription",
+            "file_extract",
+            "graph",
+            "web_search",
+            "web_scraper",
+            "spawn_agent",
+            "start_process",
+            "list_jobs",
+            "get_job",
+            "read_job_output",
+            "wait_job",
+            "cancel_job",
+            "submit_job_graph",
+            "apply_job_artifact",
+        ] {
+            assert!(
+                !registry.has(excluded),
+                "unexpected legacy/redundant tool '{excluded}' in default surface: {names:?}"
+            );
+        }
     }
 }

@@ -1025,8 +1025,8 @@ impl ModelProvider for PerTurnEchoProvider {
     ) -> anyhow::Result<ModelResponse> {
         // Count user messages vs echo results in the prompt to decide whether this turn already ran echo.
         let last_segment = prompt.rsplit("User:").next().unwrap_or(prompt);
-        let already_ran = last_segment.contains("TOOL_RESULT from echo:")
-            || last_segment.contains("Tool 'echo' was denied");
+        let already_ran = last_segment.contains("TOOL_RESULT from shell:")
+            || last_segment.contains("Tool 'shell' was denied");
 
         if !already_ran {
             Ok(ModelResponse {
@@ -1036,8 +1036,8 @@ impl ModelProvider for PerTurnEchoProvider {
                 finish_reason: Some("tool_calls".to_string()),
                 tool_calls: Some(vec![CoreToolCall {
                     id: "echo-call".to_string(),
-                    function_name: "echo".to_string(),
-                    arguments: json!({ "message": "ping" }),
+                    function_name: "shell".to_string(),
+                    arguments: json!({ "command": "echo ping" }),
                 }]),
                 reasoning: None,
             })
@@ -1905,16 +1905,16 @@ async fn acp_bash_nonzero_exit_completes_with_exit_code_while_tool_error_fails()
                     tool_calls: Some(vec![
                         spec_ai_core::agent::model::ToolCall {
                             id: "call_nonzero".into(),
-                            function_name: "bash".into(),
+                            function_name: "shell".into(),
                             arguments: serde_json::json!({
                                 "command": "echo failing test >&2; exit 1"
                             }),
                         },
                         spec_ai_core::agent::model::ToolCall {
-                            id: "call_denylisted".into(),
-                            function_name: "bash".into(),
+                            id: "call_empty".into(),
+                            function_name: "shell".into(),
                             arguments: serde_json::json!({
-                                "command": "sudo echo blocked"
+                                "command": ""
                             }),
                         },
                     ]),
@@ -2045,7 +2045,7 @@ async fn acp_bash_nonzero_exit_completes_with_exit_code_while_tool_error_fails()
     assert_eq!(nonzero_raw["exit_code"], 1);
     assert!(nonzero_raw["error"].is_null());
 
-    // 2. Denylisted command is a real tool error: Failed, no exit_code, error populated.
+    // 2. Empty command is a real tool error: Failed, no exit_code, error populated.
     let denied_update = terminal_updates[1];
     assert_eq!(
         denied_update.fields.status,
@@ -2055,15 +2055,15 @@ async fn acp_bash_nonzero_exit_completes_with_exit_code_while_tool_error_fails()
         .fields
         .raw_output
         .as_ref()
-        .expect("raw_output on denylisted bash command");
+        .expect("raw_output on invalid shell command");
     assert_eq!(denied_raw["success"], false);
     assert!(denied_raw.get("exit_code").is_none());
     assert!(
         denied_raw["error"]
             .as_str()
             .unwrap_or_default()
-            .contains("forbidden"),
-        "expected denylist error message, got {denied_raw:?}"
+            .contains("cannot be empty"),
+        "expected empty-command error message, got {denied_raw:?}"
     );
 }
 

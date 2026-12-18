@@ -35,6 +35,22 @@ mod phase4_tests {
         assert_eq!(config.model.default_effort, Some(Effort::XHigh));
         assert_eq!(config.model.effort_routes[&Effort::High], "grok-4.7");
         assert_eq!(config.ui.osc52, Osc52Mode::Never);
+
+        let default_eff: AppConfig = toml::from_str(
+            "[model]\nprovider = 'openai'\nbase_url = 'http://127.0.0.1:8080/v1'\ndefault_effort = 'default'\nsend_reasoning_effort = true\nmax_output_tokens = 16384\n",
+        )
+        .unwrap();
+        assert_eq!(default_eff.model.default_effort, None);
+        assert_eq!(
+            default_eff.model.base_url.as_deref(),
+            Some("http://127.0.0.1:8080/v1")
+        );
+        assert!(default_eff.model.send_reasoning_effort);
+        assert_eq!(default_eff.model.max_output_tokens, Some(16384));
+
+        let off_eff: AppConfig =
+            toml::from_str("[model]\nprovider = 'openai'\ndefault_effort = 'off'\n").unwrap();
+        assert_eq!(off_eff.model.default_effort, Some(Effort::None));
     }
 }
 
@@ -465,6 +481,8 @@ impl Default for DatabaseConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
+    #[serde(rename = "none", alias = "off")]
+    None,
     Low,
     Medium,
     High,
@@ -473,10 +491,17 @@ pub enum Effort {
 }
 
 impl Effort {
-    pub const ALL: [Effort; 4] = [Effort::Low, Effort::Medium, Effort::High, Effort::XHigh];
+    pub const ALL: [Effort; 5] = [
+        Effort::None,
+        Effort::Low,
+        Effort::Medium,
+        Effort::High,
+        Effort::XHigh,
+    ];
 
     pub fn as_str(&self) -> &'static str {
         match self {
+            Effort::None => "none",
             Effort::Low => "low",
             Effort::Medium => "medium",
             Effort::High => "high",
@@ -486,12 +511,37 @@ impl Effort {
 
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Some(Effort::None),
             "low" => Some(Effort::Low),
             "medium" | "med" => Some(Effort::Medium),
             "high" => Some(Effort::High),
             "xhigh" | "x-high" | "extra-high" => Some(Effort::XHigh),
             _ => None,
         }
+    }
+}
+
+fn deserialize_optional_effort<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Effort>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    match raw {
+        None => Ok(None),
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+                Ok(None)
+            } else {
+                Effort::parse(trimmed).map(Some).ok_or_else(|| {
+                    serde::de::Error::custom(format!(
+                        "invalid effort '{trimmed}'; expected none, off, low, medium, high, xhigh, or default"
+                    ))
+                })
+            }
+        },
     }
 }
 
@@ -531,12 +581,22 @@ pub struct ModelConfig {
     /// API key source (e.g., environment variable name or path)
     #[serde(default)]
     pub api_key_source: Option<String>,
+    /// Optional base URL for OpenAI-compatible HTTP endpoints.
+    #[serde(default)]
+    pub base_url: Option<String>,
     /// Default temperature for model completions (0.0 to 2.0)
     #[serde(default = "default_temperature")]
     pub temperature: f32,
     /// Effort used by new sessions until `/effort` changes it.
-    #[serde(default)]
+    /// `"default"` or empty string omits the reasoning effort parameter.
+    #[serde(default, deserialize_with = "deserialize_optional_effort")]
     pub default_effort: Option<Effort>,
+    /// Send `reasoning_effort` on OpenAI-compatible requests regardless of model name.
+    #[serde(default)]
+    pub send_reasoning_effort: bool,
+    /// Optional maximum output tokens per model call.
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
     /// Per-effort model name routes used instead of native effort controls.
     #[serde(default)]
     pub effort_routes: std::collections::BTreeMap<Effort, String>,
@@ -938,8 +998,11 @@ impl Default for ModelConfig {
             code_model: None,
             embeddings_model: None,
             api_key_source: None,
+            base_url: None,
             temperature: default_temperature(),
             default_effort: None,
+            send_reasoning_effort: false,
+            max_output_tokens: None,
             effort_routes: Default::default(),
         }
     }

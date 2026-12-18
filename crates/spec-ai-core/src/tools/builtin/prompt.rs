@@ -31,6 +31,11 @@ impl PromptUserTool {
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
     }
 
+    /// Whether interactive terminal prompting is currently usable.
+    pub fn is_interactive_available() -> bool {
+        !FRONTEND_OWNS_TERMINAL.load(Ordering::SeqCst) && Self::supports_interactive()
+    }
+
     fn default_required() -> bool {
         true
     }

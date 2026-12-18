@@ -229,6 +229,13 @@ pub trait ModelProvider: Send + Sync {
     fn supports_images(&self) -> bool {
         false
     }
+
+    /// Whether this provider attaches tool definitions natively in API requests
+    /// (for example OpenAI `tools[]` or Anthropic `tools`), so the text prompt
+    /// does not need to duplicate the `Available tools:` list.
+    fn has_native_tools(&self) -> bool {
+        false
+    }
     /// Generate a complete, tool-capable response while delivering optional text deltas.
     /// Providers without tool-capable streaming retain their normal generation path.
     async fn generate_with_deltas(

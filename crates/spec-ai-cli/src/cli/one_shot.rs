@@ -136,13 +136,19 @@ pub(crate) fn write_run_event<W: Write>(
 async fn print_run_events(
     mut receiver: mpsc::UnboundedReceiver<RunEvent>,
     format: OneShotOutputFormat,
-) -> Result<()> {
+    mut atif: Option<spec_ai_core::atif::AtifRecorder>,
+) -> Result<Option<spec_ai_core::atif::AtifRecorder>> {
     while let Some(event) = receiver.recv().await {
+        if let Some(recorder) = atif.as_mut() {
+            if let Err(err) = recorder.record_event(&event) {
+                tracing::warn!("Failed to update ATIF trajectory: {err:#}");
+            }
+        }
         let stdout = std::io::stdout();
         let mut handle = stdout.lock();
         write_run_event(&mut handle, format, &event)?;
     }
-    Ok(())
+    Ok(atif)
 }
 
 pub async fn run_one_shot(
@@ -151,6 +157,7 @@ pub async fn run_one_shot(
     output_format: OneShotOutputFormat,
     approval_override: Option<ApprovalMode>,
     engine: Option<EngineType>,
+    atif_path: Option<PathBuf>,
 ) -> Result<i32> {
     // CLI02: one-shot run span + duration histogram (exit-code outcome).
     let started = std::time::Instant::now();
@@ -161,6 +168,7 @@ pub async fn run_one_shot(
         output_format,
         approval_override,
         engine,
+        atif_path,
     )
     .instrument(span)
     .await;
@@ -183,6 +191,7 @@ async fn run_one_shot_inner(
     output_format: OneShotOutputFormat,
     approval_override: Option<ApprovalMode>,
     engine: Option<EngineType>,
+    atif_path: Option<PathBuf>,
 ) -> Result<i32> {
     let mut cli_state = match CliState::initialize_with_path_and_engine(config_path, engine) {
         Ok(cli) => cli,
@@ -202,12 +211,28 @@ async fn run_one_shot_inner(
     };
 
     cli_state.set_approval_override(approval_override);
+    // Headless one-shot execution must never short-circuit to heuristic auto-tools without calling the LLM.
+    cli_state.agent.set_auto_tool_enabled(false);
+
+    let resolved_atif_path = atif_path.or_else(|| {
+        std::env::var_os("SPEC_AI_ATIF_PATH")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let atif_recorder = resolved_atif_path.map(|path| {
+        spec_ai_core::atif::AtifRecorder::new(
+            path,
+            cli_state.agent.session_id().to_string(),
+            env!("CARGO_PKG_VERSION"),
+            cli_state.config.model.model_name.clone(),
+        )
+    });
 
     let (event_sender, receiver) = mpsc::unbounded_channel();
     let error_sender = event_sender.clone();
     cli_state.agent.set_event_sender(Some(event_sender));
 
-    let printer = tokio::spawn(print_run_events(receiver, output_format));
+    let printer = tokio::spawn(print_run_events(receiver, output_format, atif_recorder));
 
     // Load MCP tools if configured
     // CLI14: one-shot MCP load can abort the run on failure.
@@ -285,7 +310,30 @@ async fn run_one_shot_inner(
     eprintln!("{}", cli_state.exit_summary());
     cli_state.agent.set_event_sender(None);
     drop(error_sender);
-    printer.await??;
+    let mut atif_recorder = printer.await??;
+    if let Some(recorder) = atif_recorder.as_mut() {
+        let totals = cli_state
+            .persistence
+            .usage_totals(Some(cli_state.agent.session_id()))
+            .unwrap_or_default();
+        let prompt_tokens = totals
+            .iter()
+            .map(|t| u64::try_from(t.prompt_tokens.max(0)).unwrap_or(0))
+            .sum();
+        let completion_tokens = totals
+            .iter()
+            .map(|t| u64::try_from(t.completion_tokens.max(0)).unwrap_or(0))
+            .sum();
+        let cached_tokens = totals
+            .iter()
+            .map(|t| u64::try_from(t.cached_tokens.max(0)).unwrap_or(0))
+            .sum();
+        if let Err(err) =
+            recorder.finalize_with_usage(prompt_tokens, completion_tokens, cached_tokens)
+        {
+            tracing::warn!("Failed to finalize ATIF trajectory: {err:#}");
+        }
+    }
 
     output?;
     Ok(if jobs_ok && speech_ok && shutdown.is_ok() {

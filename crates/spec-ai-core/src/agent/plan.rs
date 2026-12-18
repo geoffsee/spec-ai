@@ -22,6 +22,7 @@ pub const PLAN_MODE_TOOLS: &[&str] = &[
     "activate_skill",
     "prompt_user",
     "graph",
+    "web",
     "web_search",
     "web_scraper",
 ];

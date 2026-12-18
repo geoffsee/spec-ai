@@ -379,10 +379,12 @@ impl AgentCore {
         let mut reasoning: Option<String> = None;
         let mut reasoning_summary: Option<String> = None;
 
-        // Heuristic auto-tools (e.g. `ls -a` for "list"+"directory") only belong
-        // with graph-driven short-circuits. Coding agents with enable_graph=false
-        // must reach the normal model/tool loop.
-        if self.profile.enable_graph {
+        // Heuristic auto-tools (e.g. `ls -a` for trivial "list files in this directory")
+        // only belong with interactive graph-driven short-circuits. Coding agents with
+        // enable_graph=false or headless/one-shot runs with auto_tool_enabled=false must
+        // reach the normal model/tool loop.
+        let auto_tool_allowed = self.profile.enable_graph && self.auto_tool_enabled;
+        if auto_tool_allowed {
             if let Some(goal) = goal_context.as_mut().filter(|goal| goal.requires_tool) {
                 let (response, invocation, stop, errors) =
                     self.try_auto_goal_tool(run_id, goal, &safety).await;
@@ -395,7 +397,7 @@ impl AgentCore {
             }
         }
 
-        let skip_model = self.profile.enable_graph
+        let skip_model = auto_tool_allowed
             && goal_context
                 .as_ref()
                 .map(|goal| goal.requires_tool && goal.satisfied && auto_response.is_some())

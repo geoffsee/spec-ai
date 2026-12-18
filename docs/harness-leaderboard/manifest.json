@@ -1,0 +1,199 @@
+{
+  "schema": 1,
+  "id": "spec-ai",
+  "display": "spec-ai",
+  "vendor": "spec-ai contributors (geoffsee)",
+  "homepage": "https://github.com/geoffsee/spec-ai",
+  "license": "AGPL-3.0-only",
+  "logo": "logo.svg",
+  "version": "1.7.0",
+  "install": {
+    "release": {
+      "url": "https://github.com/geoffsee/spec-ai/releases/download/v<version>/spec-ai-v<version>-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "REPLACE_WITH_V1_7_0_LINUX_X86_64_TARBALL_SHA256",
+      "unpack": [
+        "spec-ai"
+      ]
+    },
+    "system_packages": [
+      "ca-certificates",
+      "curl",
+      "coreutils",
+      "tar"
+    ]
+  },
+  "version_command": "<install>/spec-ai --version",
+  "wire_api": "openai-chat",
+  "key_env": "OPENAI_API_KEY",
+  "effort_map": {
+    "off": "none",
+    "max": "xhigh"
+  },
+  "files": [
+    {
+      "path": "/tmp/hlb-spec-ai.toml",
+      "format": "toml",
+      "content": {
+        "default_agent": "default",
+        "database": {
+          "path": "/tmp/hlb-spec-ai/sessions.duckdb"
+        },
+        "telemetry": {
+          "enabled": false
+        },
+        "sidecars": {
+          "otel-relay": {
+            "enabled": false
+          }
+        },
+        "model": {
+          "provider": "openai",
+          "model_name": "<model>",
+          "base_url": "<base_url>",
+          "api_key_source": "env:OPENAI_API_KEY",
+          "default_effort": "<effort>",
+          "send_reasoning_effort": true,
+          "max_output_tokens": "<max_output_tokens>"
+        },
+        "safety": {
+          "enabled": false
+        },
+        "approval": {
+          "mode": "allow_all"
+        },
+        "mcp": {
+          "enabled": false
+        },
+        "skills": {
+          "enabled": false
+        },
+        "ui": {
+          "prompt": "specai> ",
+          "theme": "default",
+          "osc52": "never"
+        }
+      }
+    }
+  ],
+  "env": {
+    "OPENAI_BASE_URL": "<base_url>",
+    "SPEC_AI_ATIF_PATH": "<logs>/trajectory.json"
+  },
+  "run": "mkdir -p /tmp/hlb-spec-ai && <install>/spec-ai --config /tmp/hlb-spec-ai.toml --dangerously-allow-all --output-format json --atif-path <logs>/trajectory.json \"$(cat <task_file>)\" > <logs>/spec-ai.stdout.jsonl 2> <logs>/spec-ai.stderr.log",
+  "trajectory": "atif",
+  "notes": [
+    "Single-binary Rust CLI (bundled DuckDB) speaking OpenAI Chat Completions (streaming) against <base_url> and writing ATIF-v1.6 directly to <logs>/trajectory.json via --atif-path / SPEC_AI_ATIF_PATH.",
+    "Safety limits are disabled ([safety] enabled = false) so nothing caps steps, tokens, or cost per task.",
+    "Telemetry, otel-relay sidecar, MCP servers, and skills discovery are disabled in /tmp/hlb-spec-ai.toml for clean headless benchmark runs.",
+    "Update version and install.release.sha256 from the v1.7.0 GitHub Release SHA256SUMS.txt before opening the PR on huggingface.co/spaces/harness-hub/harness-leaderboard."
+  ],
+  "board": {
+    "command": "spec-ai --config /tmp/hlb-spec-ai.toml --dangerously-allow-all --output-format json --atif-path <logs>/trajectory.json <task>",
+    "wire_api": "Speaks OpenAI Chat Completions (streaming) via async-openai pointed at our proxy by model.base_url / OPENAI_BASE_URL, sending reasoning_effort via model.send_reasoning_effort=true.",
+    "deviations": "Runs headless one-shot with --dangerously-allow-all and isolated DuckDB storage under /tmp/hlb-spec-ai. Safety caps, telemetry, otel-relay sidecar, MCP, and skills are disabled in /tmp/hlb-spec-ai.toml. Model id (<model>), base URL (<base_url>), effort (<effort>; 'default' omitted, 'off' mapped to 'none', 'max' mapped to 'xhigh'), and max_output_tokens (<max_output_tokens>) are passed through config. Native ATIF-v1.6 is written incrementally to <logs>/trajectory.json."
+  },
+  "settings": {
+    "context_window": {
+      "given": false,
+      "assumes": "does not take a model context window override; relies on default conversation context handling and manual/reactive compaction",
+      "source": "geoffsee/spec-ai crates/spec-ai-core/src/agent/core/prompt.rs:34-42"
+    },
+    "output_limit": {
+      "given": true,
+      "path": [
+        "files",
+        "/tmp/hlb-spec-ai.toml",
+        "model",
+        "max_output_tokens"
+      ],
+      "strict_window": "meter fits",
+      "sends": "max_completion_tokens = model.max_output_tokens on Chat Completions requests",
+      "source": "geoffsee/spec-ai crates/spec-ai-core/src/agent/providers/openai.rs:167-169"
+    },
+    "input_modalities": {
+      "given": false,
+      "assumes": "text-only prompts in headless one-shot CLI mode",
+      "source": "geoffsee/spec-ai crates/spec-ai-cli/src/cli/one_shot.rs:180-245"
+    },
+    "compaction": {
+      "policy": "shipped context pruning and history management; no automatic proactive summarization triggered in one-shot mode",
+      "source": "geoffsee/spec-ai crates/spec-ai-core/src/agent/core/pruning.rs"
+    },
+    "effort": {
+      "path": [
+        "files",
+        "/tmp/hlb-spec-ai.toml",
+        "model",
+        "default_effort"
+      ],
+      "sends": "reasoning_effort=<effort> on Chat Completions when model.send_reasoning_effort=true (omits field for 'default'; maps 'off' to 'none' and 'max' to 'xhigh')",
+      "source": "geoffsee/spec-ai crates/spec-ai-core/src/agent/providers/openai.rs:157-166"
+    },
+    "sampling": {
+      "sends": "temperature=0.7 and top_p=0.9 for non-gpt-5 models (omitted for gpt-5*)",
+      "source": "geoffsee/spec-ai crates/spec-ai-core/src/agent/core/prompt.rs:10-42"
+    },
+    "disabled": [
+      {
+        "feature": "safety budget caps",
+        "path": [
+          "files",
+          "/tmp/hlb-spec-ai.toml",
+          "safety",
+          "enabled"
+        ],
+        "value": false,
+        "why": "board rule: nothing caps steps, tokens, or cost per task"
+      },
+      {
+        "feature": "telemetry and otel-relay sidecar",
+        "path": [
+          "files",
+          "/tmp/hlb-spec-ai.toml",
+          "telemetry",
+          "enabled"
+        ],
+        "value": false,
+        "why": "keep headless benchmark containers free of background telemetry processes"
+      },
+      {
+        "feature": "MCP servers",
+        "path": [
+          "files",
+          "/tmp/hlb-spec-ai.toml",
+          "mcp",
+          "enabled"
+        ],
+        "value": false,
+        "why": "no external MCP servers in isolated benchmark containers"
+      },
+      {
+        "feature": "skills discovery",
+        "path": [
+          "files",
+          "/tmp/hlb-spec-ai.toml",
+          "skills",
+          "enabled"
+        ],
+        "value": false,
+        "why": "avoid loading stray skills from task repositories"
+      }
+    ],
+    "tools": {
+      "default": "shipped spec-ai built-in tool registry (file read/write/edit, shell, search, etc.)",
+      "source": "geoffsee/spec-ai crates/spec-ai-core/src/tools"
+    },
+    "instructions": {
+      "files": "shipped default agent profile prompt and tool instructions",
+      "source": "geoffsee/spec-ai crates/spec-ai-core/src/agent/core/prompt.rs:46-120"
+    },
+    "permissions": {
+      "mode": "headless CLI with --dangerously-allow-all and [approval] mode = 'allow_all'",
+      "source": "geoffsee/spec-ai crates/spec-ai-cli/src/cli/args.rs:50-52"
+    },
+    "loop": {
+      "limits": "uncapped with [safety] enabled = false; exits when the model responds without tool calls",
+      "source": "geoffsee/spec-ai crates/spec-ai-core/src/agent/safety.rs:193-197"
+    }
+  }
+}

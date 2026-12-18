@@ -100,6 +100,7 @@ pub async fn run() -> Result<()> {
             cli.output_format,
             approval_override,
             engine,
+            cli.atif_path,
         )
         .await?;
         crate::telemetry::flush_before_exit(exit_code);

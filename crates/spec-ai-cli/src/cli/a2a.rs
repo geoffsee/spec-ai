@@ -37,6 +37,8 @@ impl Executor for AgentExecutor {
             .build()?;
         engine.set_safety_config(self.config.safety.clone());
         engine.set_usage_purpose(UsagePurpose::A2a);
+        // Unattended A2A execution must never short-circuit to heuristic auto-tools without calling the LLM.
+        engine.set_auto_tool_enabled(false);
         // Unattended A2A has no approval UI. Honor the configured approval mode:
         // AllowAll / Allow / Auto / Deny can run without a frontend; Ask always
         // fails on a closed channel, so keep the historical closed-sender setup.

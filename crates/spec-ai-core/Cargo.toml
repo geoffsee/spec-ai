@@ -14,7 +14,7 @@ anthropic = ["reqwest"]
 ollama = ["reqwest"]
 mlx = ["reqwest"]
 lmstudio = ["reqwest"]
-vttrs = []
+vttrs = ["dep:vtt-rs"]
 web-scraping = ["spider"]
 integration-tests = []
 api = ["reqwest", "spec-ai-graph-sync"]
@@ -60,7 +60,7 @@ tracing-subscriber = { workspace = true }
 toml = { workspace = true }
 uuid = { workspace = true }
 walkdir = { workspace = true }
-vtt-rs = { workspace = true }
+vtt-rs = { workspace = true, optional = true }
 spec-ai-config = { workspace = true }
 spec-ai-a2a.workspace = true
 spec-ai-neocortex = { workspace = true }

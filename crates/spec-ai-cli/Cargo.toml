@@ -10,7 +10,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = ["openai", "lmstudio", "web-scraping", "vttrs"]
+default = ["openai", "lmstudio", "web-scraping"]
 bundled = ["spec-ai-config/bundled"]
 duck-sys = ["spec-ai-config/duck-sys"]
 openai = ["spec-ai-core/openai"]
@@ -18,7 +18,7 @@ anthropic = ["spec-ai-core/anthropic"]
 ollama = ["spec-ai-core/ollama"]
 mlx = ["spec-ai-core/mlx"]
 lmstudio = ["spec-ai-core/lmstudio"]
-vttrs = ["spec-ai-core/vttrs"]
+vttrs = ["spec-ai-core/vttrs", "spec-ai-tui-app/vttrs"]
 web-scraping = ["spec-ai-core/web-scraping"]
 integration-tests = ["spec-ai-core/integration-tests"]
 api = ["dep:spec-ai-api", "spec-ai-core/api"]

@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 description = "Interactive terminal UI for spec-ai built on spec-ai-tui"
 
+[features]
+default = []
+vttrs = ["spec-ai-core/vttrs"]
+
 [dependencies]
 spec-ai-otel = { workspace = true }
 anyhow = { workspace = true }
@@ -14,7 +18,7 @@ chrono = { workspace = true }
 futures = { workspace = true }
 image = "0.25"
 serde_json = { workspace = true }
-spec-ai-core = { workspace = true, features = ["openai", "lmstudio", "vttrs"] }
+spec-ai-core = { workspace = true, features = ["openai", "lmstudio"] }
 spec-ai-tui = { workspace = true }
 spec-ai-supervisor = { workspace = true }
 tokio = { workspace = true }

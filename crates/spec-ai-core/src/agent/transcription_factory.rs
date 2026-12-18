@@ -43,8 +43,16 @@ impl Default for TranscriptionProviderConfig {
 pub fn create_transcription_provider(
     config: &TranscriptionProviderConfig,
 ) -> Result<Arc<dyn TranscriptionProvider>> {
-    let provider_kind = TranscriptionProviderKind::from_str(&config.provider)
-        .ok_or_else(|| anyhow!("Unknown transcription provider: {}", config.provider))?;
+    let provider_kind = TranscriptionProviderKind::from_str(&config.provider).ok_or_else(|| {
+        #[cfg(not(feature = "vttrs"))]
+        if matches!(config.provider.to_lowercase().as_str(), "vttrs" | "vtt-rs") {
+            return anyhow!(
+                "Transcription provider '{}' is not enabled in this build (rebuild with --features vttrs)",
+                config.provider
+            );
+        }
+        anyhow!("Unknown transcription provider: {}", config.provider)
+    })?;
 
     match provider_kind {
         TranscriptionProviderKind::Mock => {
@@ -204,6 +212,23 @@ mod tests {
         assert_eq!(config.provider, "mock");
         assert!(config.api_key_source.is_none());
         assert!(config.endpoint.is_none());
+    }
+
+    #[cfg(not(feature = "vttrs"))]
+    #[test]
+    fn test_vttrs_provider_disabled_without_feature() {
+        let config = TranscriptionProviderConfig {
+            provider: "vttrs".to_string(),
+            ..Default::default()
+        };
+
+        let err = create_transcription_provider(&config)
+            .err()
+            .expect("vttrs should fail when feature is disabled");
+        assert!(
+            err.to_string().contains("--features vttrs"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

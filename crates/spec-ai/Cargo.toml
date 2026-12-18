@@ -10,17 +10,17 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-default = ["openai", "lmstudio", "web-scraping", "vttrs", "api", "cli"]
+default = ["openai", "lmstudio", "web-scraping", "api", "cli"]
 bundled = ["spec-ai-config/bundled"]
 duck-sys = ["spec-ai-config/duck-sys"]
-openai = ["spec-ai-core/openai"]
-anthropic = ["spec-ai-core/anthropic"]
-ollama = ["spec-ai-core/ollama"]
-mlx = ["spec-ai-core/mlx"]
-lmstudio = ["spec-ai-core/lmstudio"]
-vttrs = ["spec-ai-core/vttrs"]
-web-scraping = ["spec-ai-core/web-scraping"]
-integration-tests = ["spec-ai-core/integration-tests"]
+openai = ["spec-ai-core/openai", "spec-ai-cli?/openai"]
+anthropic = ["spec-ai-core/anthropic", "spec-ai-cli?/anthropic"]
+ollama = ["spec-ai-core/ollama", "spec-ai-cli?/ollama"]
+mlx = ["spec-ai-core/mlx", "spec-ai-cli?/mlx"]
+lmstudio = ["spec-ai-core/lmstudio", "spec-ai-cli?/lmstudio"]
+vttrs = ["spec-ai-core/vttrs", "spec-ai-cli?/vttrs"]
+web-scraping = ["spec-ai-core/web-scraping", "spec-ai-cli?/web-scraping"]
+integration-tests = ["spec-ai-core/integration-tests", "spec-ai-cli?/integration-tests"]
 api = ["dep:spec-ai-api", "spec-ai-core/api", "spec-ai-cli?/api"]
 cli = ["dep:spec-ai-cli"]
 axum-extra = ["api"]
@@ -36,7 +36,7 @@ spec-ai-config = { workspace = true }
 spec-ai-policy = { workspace = true }
 spec-ai-supervisor = { workspace = true }
 spec-ai-api = { workspace = true, optional = true }
-spec-ai-cli = { workspace = true, optional = true }
+spec-ai-cli = { workspace = true, default-features = false, optional = true }
 
 anyhow = { workspace = true }
 

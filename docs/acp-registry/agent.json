@@ -1,0 +1,41 @@
+{
+  "id": "spec-ai",
+  "name": "SpecAI",
+  "version": "1.7.0",
+  "description": "Local-first Rust AI coding agent with specification-driven workflows, persistent DuckDB sessions, and ACP v1 support.",
+  "repository": "https://github.com/geoffsee/spec-ai",
+  "website": "https://github.com/geoffsee/spec-ai",
+  "authors": [
+    "Geoff Seemueller <https://github.com/geoffsee>"
+  ],
+  "license": "AGPL-3.0-only",
+  "license_url": "https://github.com/geoffsee/spec-ai/blob/main/LICENSE",
+  "distribution": {
+    "binary": {
+      "darwin-aarch64": {
+        "archive": "https://github.com/geoffsee/spec-ai/releases/download/v1.7.0/spec-ai-v1.7.0-aarch64-apple-darwin.tar.gz",
+        "sha256": "4ee2b4305d3c232167e7ed515f74b04e8632f1d38fbfcf9700f74f2922d34999",
+        "cmd": "./spec-ai",
+        "args": [
+          "acp"
+        ]
+      },
+      "linux-x86_64": {
+        "archive": "https://github.com/geoffsee/spec-ai/releases/download/v1.7.0/spec-ai-v1.7.0-x86_64-unknown-linux-gnu.tar.gz",
+        "sha256": "6b38e2c06b7781bc3660a7269a2a91a0ee93962f62ddedd1de7aea35e9cb394d",
+        "cmd": "./spec-ai",
+        "args": [
+          "acp"
+        ]
+      },
+      "linux-aarch64": {
+        "archive": "https://github.com/geoffsee/spec-ai/releases/download/v1.7.0/spec-ai-v1.7.0-aarch64-unknown-linux-gnu.tar.gz",
+        "sha256": "433ae91de51eccb741ef37a2ee3b7bd7eeeb8e22b457c8003f41b9dc30660b40",
+        "cmd": "./spec-ai",
+        "args": [
+          "acp"
+        ]
+      }
+    }
+  }
+}

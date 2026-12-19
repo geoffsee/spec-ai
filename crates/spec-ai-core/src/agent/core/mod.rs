@@ -43,6 +43,7 @@ mod graph_extract;
 mod memory;
 mod prompt;
 mod pruning;
+mod salience_rerank;
 mod tools;
 pub(crate) mod worktree_index;
 
@@ -153,13 +154,17 @@ pub struct AgentCore {
     /// Accumulated token usage from the most recent turn, preserved across
     /// mid-flight errors and cancellations.
     last_turn_usage: Option<TokenUsage>,
-    /// Online `tinymind` salience reranker for Knowledge Graph recall (gated on
-    /// `CortexConfig::graph_salience_enabled`, default `false`).
+    /// Calibrated 10d `tinymind` salience reranker for `[Repo Graph]` recall
+    /// (online updates gated on `CortexConfig::graph_salience_enabled`, default `false`).
     graph_salience: Arc<std::sync::Mutex<crate::neocortex::GraphSalienceHead>>,
-    /// Canonical graph hub keys recalled on the active turn (key -> 12d feature vector)
-    /// for self-supervised feedback when tools touch those files/symbols.
+    /// Canonical graph hub keys recalled on the active turn (key -> 10d feature vector)
+    /// for opt-in self-supervised feedback when tools touch those files/symbols.
     recalled_graph_hubs:
         Arc<std::sync::Mutex<HashMap<String, [f32; crate::neocortex::SALIENCE_DIM]>>>,
+    /// Cached whole-worktree `W_decl` Stage-1 index for `[Repo Graph]` recall.
+    worktree_index: Arc<tokio::sync::Mutex<Option<worktree_index::WorktreeIndex>>>,
+    /// Cached bounded `git log -n 80` touch/recency stats keyed by `(root, HEAD)`.
+    git_history_cache: Arc<std::sync::Mutex<Option<salience_rerank::GitHistoryStats>>>,
     /// Whether heuristic auto-tool short-circuiting is allowed (disabled for headless/one-shot runs).
     auto_tool_enabled: bool,
 }
@@ -217,9 +222,23 @@ impl AgentCore {
             None
         };
 
-        let mut graph_salience_head = crate::neocortex::GraphSalienceHead::default();
-        if let Some(snap) = cortex.as_ref().and_then(|c| c.graph_salience_snapshot()) {
-            graph_salience_head.restore(snap);
+        let test_mismatch_weight = profile
+            .cortex
+            .as_ref()
+            .map_or(0.0, |c| c.graph_salience_test_mismatch_weight);
+        let mut graph_salience_head =
+            crate::neocortex::GraphSalienceHead::with_test_mismatch_weight(
+                0.15,
+                test_mismatch_weight,
+            );
+        if let Some(snap) = cortex.as_ref().and_then(|c| c.graph_salience_snapshot())
+            && snap.updates > 0
+            && let Err(error) = graph_salience_head.restore(snap)
+        {
+            warn!(
+                %error,
+                "Ignoring incompatible persisted graph salience snapshot; using calibrated 10d weights"
+            );
         }
 
         let instructions = persistence
@@ -259,6 +278,8 @@ impl AgentCore {
             last_turn_usage: None,
             graph_salience: Arc::new(std::sync::Mutex::new(graph_salience_head)),
             recalled_graph_hubs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            worktree_index: Arc::new(tokio::sync::Mutex::new(None)),
+            git_history_cache: Arc::new(std::sync::Mutex::new(None)),
             auto_tool_enabled: true,
         }
     }
@@ -303,6 +324,12 @@ impl AgentCore {
     /// Most recent cortex telemetry, separate from the unchanged LLM payload.
     pub fn cortex_record(&self) -> Option<&cortex::CortexTurnRecord> {
         self.cortex.as_ref().and_then(|c| c.last_record.as_ref())
+    }
+
+    fn workspace_root(&self) -> Option<std::path::PathBuf> {
+        self.working_dir
+            .clone()
+            .or_else(|| self.persistence.project_root().map(Path::to_path_buf))
     }
 
     fn graph_salience_enabled(&self) -> bool {

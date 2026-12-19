@@ -57,13 +57,28 @@ impl AgentCore {
         // Optimization: Skip current-session semantic message recall for very new
         // sessions (first interaction only) to avoid redundant embedding calls when
         // there is no current-session history yet. When graph memory is enabled,
-        // still run compact `[Repo Graph]` recall against existing `project.db` hubs
-        // so Turn-1 receives cross-session workspace knowledge.
+        // still run compact `[Repo Graph]` recall against the worktree index (and/or
+        // existing `project.db` hubs) so Turn-1 receives workspace knowledge even on
+        // a brand-new checkout with an empty `project.db`.
         if self.conversation_history.is_empty() && recent_messages.is_empty() {
             let mut messages = Vec::new();
             if self.profile.enable_graph && self.profile.graph_memory {
+                let turn1_embedding_owned = self
+                    .resolve_turn1_query_embedding(query, embedding, embedding_attempted)
+                    .await;
+                let query_embedding = embedding
+                    .filter(|e| !e.is_empty())
+                    .or(turn1_embedding_owned.as_deref());
+
                 let mut graph_expanded = Vec::new();
-                self.expand_semantic_graph_messages(query, &[], graph_depth, &mut graph_expanded)?;
+                self.expand_semantic_graph_messages(
+                    query,
+                    query_embedding,
+                    &[],
+                    graph_depth,
+                    &mut graph_expanded,
+                )
+                .await?;
                 if !graph_expanded.is_empty() {
                     spec_ai_otel::instrument::record_counter(
                         "agent.memory.graph_expand",
@@ -244,10 +259,12 @@ impl AgentCore {
 
             self.expand_semantic_graph_messages(
                 query,
+                Some(&query_embedding),
                 &semantic_context,
                 graph_depth,
                 &mut graph_expanded,
-            )?;
+            )
+            .await?;
 
             // Combine semantic and graph-expanded context with weighted limits
             let total_slots = memory_k.max(1);
@@ -298,17 +315,19 @@ impl AgentCore {
         })
     }
 
-    fn expand_semantic_graph_messages(
+    async fn expand_semantic_graph_messages(
         &self,
         query: &str,
+        query_embedding: Option<&[f32]>,
         semantic_context: &[Message],
         graph_depth: usize,
         graph_expanded: &mut Vec<Message>,
     ) -> Result<()> {
         let salience_on = self.graph_salience_enabled();
 
-        // When GraphSalienceHead is enabled, apply negative self-supervised
-        // feedback to hubs recalled on the previous turn that were never touched.
+        // When opt-in online GraphSalienceHead adaptation is enabled, apply negative
+        // self-supervised feedback to hubs recalled on the previous turn that were
+        // never touched.
         if salience_on
             && let Ok(mut prev_recalled) = self.recalled_graph_hubs.lock()
             && !prev_recalled.is_empty()
@@ -330,87 +349,77 @@ impl AgentCore {
             .iter()
             .map(|e| graph_extract::canonical_entity_key(&e.entity_type, &e.name))
             .collect();
+        let mentioned_paths: HashSet<String> = query_entities
+            .iter()
+            .filter(|e| e.entity_type == "File")
+            .map(|e| {
+                e.name
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .to_string()
+            })
+            .collect();
 
-        // Collect unique candidate nodes: (canonical_key, node, hop_depth, edge_weight, query_match)
-        let mut candidates: HashMap<String, (crate::persistence::GraphNode, usize, f32, bool)> =
-            HashMap::new();
-        self.collect_project_entity_candidates(&query_keys, &mut candidates);
-        self.collect_semantic_neighbor_candidates(
-            semantic_context,
-            graph_depth,
-            &query_keys,
-            &mut candidates,
-        );
+        let mut lines = Vec::new();
+        let mut candidates_total = 0usize;
 
-        let cortex_novelty = self
-            .cortex
-            .as_ref()
-            .filter(|c| c.last_signals.healthy && c.last_signals.novelty.is_finite())
-            .map(|c| c.last_signals.novelty.clamp(0.0, 1.0))
-            .unwrap_or(0.5);
+        // Stage 1 -> Stage 2 worktree pipeline when a workspace root is available.
+        if let Some(workspace_root) = self.workspace_root() {
+            let (worktree_lines, worktree_total) = self
+                .collect_worktree_graph_lines(
+                    &workspace_root,
+                    query,
+                    query_embedding,
+                    &mentioned_paths,
+                    salience_on,
+                )
+                .await;
+            candidates_total = worktree_total;
+            lines = worktree_lines;
+        }
 
-        let candidates_total = candidates.len();
-        let mut scored: Vec<(
-            f32,
-            bool,
-            String,
-            crate::persistence::GraphNode,
-            [f32; crate::neocortex::SALIENCE_DIM],
-        )> = {
-            let head = self
-                .graph_salience
+        // Fallback to project.db hubs when workspace root is unavailable or worktree is empty.
+        if lines.is_empty() {
+            let mut candidates: HashMap<String, (crate::persistence::GraphNode, usize, f32, bool)> =
+                HashMap::new();
+            self.collect_project_entity_candidates(&query_keys, &mut candidates);
+            self.collect_semantic_neighbor_candidates(
+                semantic_context,
+                graph_depth,
+                &query_keys,
+                &mut candidates,
+            );
+            candidates_total = candidates.len();
+
+            let db_inputs: Vec<(String, crate::persistence::GraphNode, bool)> = candidates
+                .into_iter()
+                .map(|(key, (node, _hop, _weight, matched))| (key, node, matched))
+                .collect();
+
+            let scored = {
+                let head = self
+                    .graph_salience
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                salience_rerank::score_fallback_db_candidates(query, db_inputs, &head)
+            };
+
+            let mut recalled_map = self
+                .recalled_graph_hubs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            candidates
-                .into_iter()
-                .map(|(key, (node, hop, weight, matched))| {
-                    let is_cross_session = node.session_id != self.session_id;
-                    let feats = build_salience_features(
-                        &node,
-                        hop,
-                        weight,
-                        matched,
-                        is_cross_session,
-                        cortex_novelty,
-                    );
-                    let score = if salience_on {
-                        head.score(&feats)
-                    } else {
-                        heuristic_hub_score(
-                            &node,
-                            hop,
-                            weight,
-                            matched,
-                            is_cross_session,
-                            cortex_novelty,
-                        )
-                    };
-                    (score, matched, key, node, feats)
-                })
-                .collect()
-        };
-
-        // Deterministic tie-breaker on canonical key when scores match.
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
-
-        // Pack the top 6 recalled hubs into a single compact `[Repo Graph]` system
-        // message with actionable `File -> Symbol` summaries.
-        let mut recalled_map = self
-            .recalled_graph_hubs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut lines = Vec::new();
-        for (score, matched, key, neighbor, feats) in scored {
-            if lines.len() >= 6 {
-                break;
+            for (score, matched, key, neighbor, feats) in scored {
+                if lines.len() >= 6 {
+                    break;
+                }
+                if neighbor.label != "File" && !matched && score < 0.55 {
+                    continue;
+                }
+                if salience_on {
+                    recalled_map.insert(key, feats);
+                }
+                lines.push(format_compact_hub_line(&neighbor, &self.session_id));
             }
-            if neighbor.label != "File" && !matched && score < 0.55 {
-                continue;
-            }
-            if salience_on {
-                recalled_map.insert(key, feats);
-            }
-            lines.push(format_compact_hub_line(&neighbor, &self.session_id));
         }
 
         if !lines.is_empty() {
@@ -419,9 +428,9 @@ impl AgentCore {
                 lines.join("\n")
             );
             let scorer = if salience_on {
-                "salience_head"
+                "salience_head_online"
             } else {
-                "fixed_prior"
+                "salience_head_calibrated"
             };
             spec_ai_otel::instrument::record_counter(
                 "agent.memory.repo_graph_injected",
@@ -444,7 +453,6 @@ impl AgentCore {
                 candidates_total,
                 hubs_injected = lines.len(),
                 bytes = graph_content.len(),
-                novelty = cortex_novelty,
                 "Injected compact [Repo Graph] context"
             );
             graph_expanded.push(Message {
@@ -457,6 +465,118 @@ impl AgentCore {
         }
 
         Ok(())
+    }
+
+    async fn resolve_turn1_query_embedding(
+        &self,
+        query: &str,
+        embedding: Option<&[f32]>,
+        embedding_attempted: bool,
+    ) -> Option<Vec<f32>> {
+        if embedding.is_some_and(|e| !e.is_empty())
+            || embedding_attempted
+            || query.trim().is_empty()
+            || self.workspace_root().is_none()
+        {
+            return None;
+        }
+        let client = self.embeddings_client.as_ref()?;
+        let mut vecs = client.embed_batch(&[query]).await.ok()?;
+        vecs.pop().filter(|v| !v.is_empty())
+    }
+
+    async fn collect_worktree_graph_lines(
+        &self,
+        workspace_root: &Path,
+        query: &str,
+        query_embedding: Option<&[f32]>,
+        mentioned_paths: &HashSet<String>,
+        salience_on: bool,
+    ) -> (Vec<String>, usize) {
+        let shortlist = {
+            let mut guard = self.worktree_index.lock().await;
+            let needs_init = guard
+                .as_ref()
+                .is_none_or(|idx| idx.root() != workspace_root);
+            if needs_init {
+                *guard = Some(worktree_index::WorktreeIndex::new(workspace_root));
+            }
+            guard
+                .as_mut()
+                .expect("worktree index initialized")
+                .shortlist_with_client(
+                    query,
+                    query_embedding,
+                    self.embeddings_client.as_ref(),
+                    worktree_index::DEFAULT_SHORTLIST_LIMIT,
+                )
+                .await
+        };
+
+        if shortlist.is_empty() {
+            return (Vec::new(), 0);
+        }
+
+        let candidates_total = shortlist.len();
+        let git_history = salience_rerank::GitHistoryStats::load_or_cached(
+            &self.git_history_cache,
+            workspace_root,
+        );
+        let ranked = salience_rerank::rank_stage2_worktree_shortlist(
+            workspace_root,
+            query,
+            query_embedding,
+            self.embeddings_client.as_ref(),
+            &shortlist,
+            mentioned_paths,
+            git_history.as_ref(),
+            &self.graph_salience,
+        )
+        .await;
+
+        let db_file_nodes = self.load_db_file_node_map();
+        let mut recalled_map = self
+            .recalled_graph_hubs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut lines = Vec::with_capacity(6);
+        for cand in ranked.into_iter().take(6) {
+            if salience_on {
+                recalled_map.insert(cand.canonical_key.clone(), cand.features);
+            }
+            let line = db_file_nodes.get(&cand.rel_path).map_or_else(
+                || format_worktree_hub_line(&cand),
+                |db_node| {
+                    format_compact_hub_line_with_fallback_symbols(
+                        db_node,
+                        &self.session_id,
+                        &cand.declarations,
+                    )
+                },
+            );
+            lines.push(line);
+        }
+
+        (lines, candidates_total)
+    }
+
+    fn load_db_file_node_map(&self) -> HashMap<String, crate::persistence::GraphNode> {
+        let mut db_file_nodes = HashMap::new();
+        let Ok(file_nodes) = self.persistence.list_project_graph_nodes_by_labels(
+            Some(NodeType::Entity),
+            &["File"],
+            Some(80),
+        ) else {
+            return db_file_nodes;
+        };
+        for node in file_nodes {
+            let Some(name) = node.properties.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let norm = name.replace('\\', "/").trim_start_matches("./").to_string();
+            db_file_nodes.entry(norm).or_insert(node);
+        }
+        db_file_nodes
     }
 
     fn collect_project_entity_candidates(
@@ -935,91 +1055,15 @@ fn insert_project_entity_candidates(
     }
 }
 
-fn build_salience_features(
-    node: &crate::persistence::GraphNode,
-    hop: usize,
-    weight: f32,
-    matched: bool,
-    is_cross_session: bool,
-    cortex_novelty: f32,
-) -> [f32; crate::neocortex::SALIENCE_DIM] {
-    let touch_count = node
-        .properties
-        .get("touch_count")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1) as f32;
-    [
-        if matched { 1.0 } else { 0.35 },
-        1.0 / (hop as f32).max(1.0),
-        weight.clamp(0.0, 1.0),
-        0.8,
-        (touch_count.ln_1p() / 4.0).clamp(0.0, 1.0),
-        if node.label == "File" { 1.0 } else { 0.0 },
-        if node.label == "Symbol" { 1.0 } else { 0.0 },
-        if node.node_type == NodeType::Fact {
-            1.0
-        } else {
-            0.0
-        },
-        if node.node_type == NodeType::Goal {
-            1.0
-        } else {
-            0.0
-        },
-        if is_cross_session { 1.0 } else { 0.0 },
-        cortex_novelty.clamp(0.0, 1.0),
-        1.0,
-    ]
-}
-
-/// Deterministic fixed-prior hub scorer used for compact `[Repo Graph]` recall
-/// before any learned salience head is enabled.
-fn heuristic_hub_score(
-    node: &crate::persistence::GraphNode,
-    hop: usize,
-    weight: f32,
-    matched: bool,
-    is_cross_session: bool,
-    cortex_novelty: f32,
-) -> f32 {
-    let touch_count = node
-        .properties
-        .get("touch_count")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1) as f32;
-    let semantic = if matched { 1.0 } else { 0.35 };
-    let inv_hop = 1.0 / (hop as f32).max(1.0);
-    let touch_norm = (touch_count.ln_1p() / 4.0).clamp(0.0, 1.0);
-    let is_file = if node.label == "File" { 1.0 } else { 0.0 };
-    let is_symbol = if node.label == "Symbol" { 1.0 } else { 0.0 };
-    let is_fact = if node.node_type == NodeType::Fact {
-        1.0
-    } else {
-        0.0
-    };
-    let is_goal = if node.node_type == NodeType::Goal {
-        1.0
-    } else {
-        0.0
-    };
-    let cross = if is_cross_session { 1.0 } else { 0.0 };
-
-    let logit = 0.80 * semantic
-        + 0.50 * inv_hop
-        + 0.40 * weight.clamp(0.0, 1.0)
-        + 0.30 * 0.8
-        + 0.35 * touch_norm
-        + 0.45 * is_file
-        + 0.35 * is_symbol
-        + 0.30 * is_fact
-        + 0.25 * is_goal
-        + 0.20 * cross
-        + 0.10 * cortex_novelty.clamp(0.0, 1.0)
-        - 0.60;
-    1.0 / (1.0 + (-logit).exp())
-}
-
 fn format_compact_hub_line(neighbor: &crate::persistence::GraphNode, session_id: &str) -> String {
+    format_compact_hub_line_with_fallback_symbols(neighbor, session_id, &[])
+}
+
+fn format_compact_hub_line_with_fallback_symbols(
+    neighbor: &crate::persistence::GraphNode,
+    session_id: &str,
+    fallback_symbols: &[String],
+) -> String {
     let name = neighbor
         .properties
         .get("name")
@@ -1041,12 +1085,15 @@ fn format_compact_hub_line(neighbor: &crate::persistence::GraphNode, session_id:
         .and_then(|v| v.as_u64())
         .map(|n| format!("{n} lines, "))
         .unwrap_or_default();
-    let symbols: Vec<&str> = neighbor
+    let mut symbols: Vec<&str> = neighbor
         .properties
         .get("symbols")
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
         .unwrap_or_default();
+    if symbols.is_empty() && !fallback_symbols.is_empty() {
+        symbols.extend(fallback_symbols.iter().take(8).map(String::as_str));
+    }
     if symbols.is_empty() {
         format!(
             "- {} `{}` ({}touched {}x, {})",
@@ -1061,6 +1108,38 @@ fn format_compact_hub_line(neighbor: &crate::persistence::GraphNode, session_id:
             touches,
             scope,
             symbols.join(", ")
+        )
+    }
+}
+
+fn format_worktree_hub_line(cand: &salience_rerank::Stage2WorktreeCandidate) -> String {
+    let line_info = cand
+        .line_count
+        .map(|n| format!("{n} lines, "))
+        .unwrap_or_default();
+    let touch_info = if cand.git_touches > 0 {
+        format!("git {}x, ", cand.git_touches)
+    } else {
+        String::new()
+    };
+    if cand.declarations.is_empty() {
+        format!(
+            "- File `{}` ({}{}worktree)",
+            cand.rel_path, line_info, touch_info
+        )
+    } else {
+        let decls: Vec<&str> = cand
+            .declarations
+            .iter()
+            .take(8)
+            .map(String::as_str)
+            .collect();
+        format!(
+            "- File `{}` ({}{}worktree): {}",
+            cand.rel_path,
+            line_info,
+            touch_info,
+            decls.join(", ")
         )
     }
 }
@@ -1108,12 +1187,30 @@ mod compact_recall_tests {
     }
 
     #[test]
-    fn heuristic_hub_score_ranks_matched_file_above_unmatched_concept() {
-        let file_node = sample_node("File", "src/lib.rs", "sess-1", json!({"touch_count": 4}));
-        let other_node = sample_node("Command", "cargo test", "sess-2", json!({"touch_count": 1}));
-        let s_file = heuristic_hub_score(&file_node, 1, 1.0, true, true, 0.5);
-        let s_other = heuristic_hub_score(&other_node, 2, 0.5, false, false, 0.5);
-        assert!(s_file > s_other, "expected {s_file} > {s_other}");
+    fn calibrated_fallback_scorer_ranks_matched_file_above_unmatched_concept() {
+        let file_node = sample_node(
+            "File",
+            "src/policy_engine.rs",
+            "sess-1",
+            json!({"name": "src/policy_engine.rs", "touch_count": 4}),
+        );
+        let other_node = sample_node(
+            "Command",
+            "cargo test",
+            "sess-2",
+            json!({"name": "cargo test", "touch_count": 1}),
+        );
+        let head = crate::neocortex::GraphSalienceHead::default();
+        let scored = salience_rerank::score_fallback_db_candidates(
+            "Inspect src/policy_engine.rs",
+            vec![
+                ("file:src/policy_engine.rs".to_string(), file_node, true),
+                ("command:cargo test".to_string(), other_node, false),
+            ],
+            &head,
+        );
+        assert_eq!(scored[0].2, "file:src/policy_engine.rs");
+        assert!(scored[0].0 > scored[1].0);
     }
 
     fn build_graph_test_agent(
@@ -1288,6 +1385,58 @@ mod compact_recall_tests {
             recalled.messages[0].content.contains("src/core_engine.rs"),
             "expected File hub to survive >80 non-File entities, got: {}",
             recalled.messages[0].content
+        );
+    }
+
+    #[tokio::test]
+    async fn turn1_empty_project_db_recalls_top6_worktree_files_via_stage1_stage2() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo_root = dir.path().join("repo");
+        std::fs::create_dir_all(repo_root.join("src")).unwrap();
+        for i in 0..8 {
+            std::fs::write(
+                repo_root.join(format!("src/module_{i}.rs")),
+                format!("pub fn helper_{i}() -> usize {{ {i} }}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            repo_root.join("src/rate_limiter.rs"),
+            "pub struct TokenBucketLimiter;\n\
+             impl TokenBucketLimiter {\n\
+                 pub fn refill_tokens(&mut self, delta: u64) -> u64 { delta }\n\
+             }\n",
+        )
+        .unwrap();
+
+        // Brand-new empty project.db, but working_dir points at the checkout.
+        let db_path = dir.path().join("fresh_project.duckdb");
+        let mut agent = build_graph_test_agent(&db_path, "sess-turn1-worktree", true, true);
+        agent.set_working_dir(Some(repo_root));
+
+        let recalled = agent
+            .recall_memories("Fix refill_tokens bug in TokenBucketLimiter")
+            .await
+            .expect("turn-1 worktree recall");
+
+        assert_eq!(recalled.messages.len(), 1);
+        let content = &recalled.messages[0].content;
+        assert!(content.contains("[Repo Graph"));
+        let hub_lines: Vec<&str> = content.lines().skip(1).collect();
+        assert_eq!(
+            hub_lines.len(),
+            6,
+            "expected exactly top-6 hubs, got: {content}"
+        );
+        assert!(
+            hub_lines[0].contains("src/rate_limiter.rs"),
+            "expected src/rate_limiter.rs ranked #1, got: {}",
+            hub_lines[0]
+        );
+        assert!(
+            hub_lines[0].contains("TokenBucketLimiter"),
+            "expected extracted declarations in worktree hub line, got: {}",
+            hub_lines[0]
         );
     }
 }

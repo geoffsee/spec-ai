@@ -55,7 +55,9 @@ pub use embeddings::EmbeddingProvider;
 pub use encoding::{SparseProjection, feature_hash_text};
 pub use experiments::{ExperimentConfig, ExperimentResult, ExperimentRunner, ExperimentSuite};
 pub use graph_salience::{
-    GraphSalienceHead, GraphSalienceSnapshot, SALIENCE_CLASSES, SALIENCE_DIM,
+    CALIBRATED_TEST_MISMATCH_WEIGHT, CALIBRATED_WEIGHTS_FULL, CALIBRATED_WEIGHTS_NO_TEST_PENALTY,
+    DEFAULT_TEST_MISMATCH_WEIGHT, GraphSalienceHead, GraphSalienceSnapshot, SALIENCE_CLASSES,
+    SALIENCE_DIM,
 };
 pub use observer::{CortexObserver, CortexSignals, ObserverConfig};
 pub use output::CortexStepOutput;

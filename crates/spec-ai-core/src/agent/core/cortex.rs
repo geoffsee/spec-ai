@@ -132,7 +132,9 @@ impl CortexBackend for CortexObserver {
         Some(self.graph_salience_snapshot())
     }
     fn restore_graph_salience(&mut self, snap: spec_ai_neocortex::GraphSalienceSnapshot) {
-        self.restore_graph_salience(snap);
+        if let Err(error) = self.restore_graph_salience(snap) {
+            tracing::warn!(%error, "Failed to restore graph salience snapshot on observer backend");
+        }
     }
 }
 

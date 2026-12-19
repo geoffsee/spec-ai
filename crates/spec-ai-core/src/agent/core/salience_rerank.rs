@@ -22,7 +22,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::Instant;
 
+use spec_ai_otel::KeyValue;
 use tracing::warn;
 
 use super::bm25::{SparseDoc, TermInterner, score_bm25_pool, tokenize_code};
@@ -60,6 +62,7 @@ impl GitHistoryStats {
         cache: &Mutex<Option<GitHistoryStats>>,
         root: &Path,
     ) -> Option<Self> {
+        let started = Instant::now();
         let head_sha = git_head_sha(root)?;
 
         if let Ok(guard) = cache.lock()
@@ -67,6 +70,11 @@ impl GitHistoryStats {
             && existing.root == root
             && existing.head_sha == head_sha
         {
+            spec_ai_otel::instrument::record_histogram(
+                "agent.memory.repo_graph_git_history_duration_ms",
+                started.elapsed().as_secs_f64() * 1000.0,
+                &[KeyValue::new("cache", "hit")],
+            );
             return Some(existing.clone());
         }
 
@@ -74,6 +82,11 @@ impl GitHistoryStats {
         if let Ok(mut guard) = cache.lock() {
             *guard = Some(stats.clone());
         }
+        spec_ai_otel::instrument::record_histogram(
+            "agent.memory.repo_graph_git_history_duration_ms",
+            started.elapsed().as_secs_f64() * 1000.0,
+            &[KeyValue::new("cache", "miss")],
+        );
         Some(stats)
     }
 
@@ -166,6 +179,7 @@ pub(crate) async fn rank_stage2_worktree_shortlist(
     git_history: Option<&GitHistoryStats>,
     head: &Mutex<GraphSalienceHead>,
 ) -> Vec<Stage2WorktreeCandidate> {
+    let started = Instant::now();
     let n = shortlist.len();
     if n == 0 {
         return Vec::new();
@@ -285,6 +299,12 @@ pub(crate) async fn rank_stage2_worktree_shortlist(
             .total_cmp(&a.score)
             .then_with(|| a.rel_path.cmp(&b.rel_path))
     });
+    let mode = if has_blink { "hybrid" } else { "bm25_only" };
+    spec_ai_otel::instrument::record_histogram(
+        "agent.memory.repo_graph_stage2_duration_ms",
+        started.elapsed().as_secs_f64() * 1000.0,
+        &[KeyValue::new("mode", mode)],
+    );
     scored
 }
 
@@ -894,5 +914,219 @@ mod tests {
         // Second call hits cache with same HEAD
         let stats2 = GitHistoryStats::load_or_cached(&cache, dir.path()).expect("cached stats");
         assert_eq!(stats1.head_sha, stats2.head_sha);
+    }
+
+    #[tokio::test]
+    #[ignore = "Manual/release latency benchmark for Issue #93 (set SPEC_AI_LATENCY_REPOS=name=path,...)"]
+    async fn benchmark_repo_graph_stage1_and_stage2_latency() {
+        use std::sync::Arc;
+
+        use super::super::worktree_index::{DEFAULT_SHORTLIST_LIMIT, WorktreeIndex};
+        use crate::embeddings::Model2VecEmbeddingsService;
+
+        fn percentile(sorted: &[f64], p: f64) -> f64 {
+            if sorted.is_empty() {
+                return 0.0;
+            }
+            let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+            sorted[idx.min(sorted.len() - 1)]
+        }
+
+        let repos_env = std::env::var("SPEC_AI_LATENCY_REPOS").unwrap_or_default();
+        if repos_env.trim().is_empty() {
+            return;
+        }
+        let model_dir = std::env::var("SPEC_AI_BLINK_MODEL_DIR")
+            .unwrap_or_else(|_| "minishlab/blink-code-16M".to_string());
+        let cache_dir = std::env::var("SPEC_AI_BLINK_CACHE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/tmp/spec-ai-models"));
+
+        let service = Arc::new(Model2VecEmbeddingsService::new(&model_dir, cache_dir));
+        let client = EmbeddingsClient::with_service(&model_dir, service);
+        // Pre-load model weights once before measuring per-turn latency
+        let _ = client.embed("warmup query").await.expect("blink warmup");
+
+        let queries = [
+            "Fix Turn-1 fresh-session graph recall gate and LIMIT 80 entity dilution",
+            "Resolve linker relocation overflow in section layout and symbol resolution",
+            "Fix ArrayOfDoublesSketch aggregator null handling during segment merge",
+            "Handle invalid UTF-8 byte boundary when reading source declarations",
+            "Prevent duplicate tool call retries on empty ripgrep search pattern",
+            "Update snapshot restore validation when salience feature dimension changes",
+            "Fix concurrent query cancellation leak in segment cache manager",
+            "Add C++ and Ruby declaration extraction patterns for repository indexing",
+            "Ensure deterministic tie-breaking by relative file path in BM25 shortlist",
+            "Fix race condition in background process job status polling",
+            "Validate configuration schema defaults for test mismatch penalty weight",
+            "Optimize chunked cosine similarity batching over large source files",
+            "Fix off-by-one line number calculation in unified diff parser",
+            "Handle missing git repository gracefully with walkdir directory fallback",
+            "Preserve cached prompt prefix across multi-session ACP resume turns",
+            "Fix deadlock when acquiring database connection during graph node upsert",
+            "Correct exponential recency decay calculation from bounded git commit log",
+            "Reject binary files containing NUL bytes in leading 8 KB probe window",
+            "Fix memory vector cosine normalization on zero-norm embedding vectors",
+            "Support configurable base_url and reasoning effort on OpenAI provider",
+        ];
+
+        let mut report = Vec::new();
+        for spec in repos_env.split(';') {
+            let Some((label, path_str)) = spec.split_once('=') else {
+                continue;
+            };
+            let root = PathBuf::from(path_str);
+            assert!(
+                root.exists(),
+                "repo path does not exist: {}",
+                root.display()
+            );
+
+            // 1. Cold BM25-only Stage-1
+            let mut idx_bm25 = WorktreeIndex::new(&root);
+            let t0 = Instant::now();
+            let _ = idx_bm25
+                .shortlist_with_client(queries[0], None, None, DEFAULT_SHORTLIST_LIMIT)
+                .await;
+            let cold_stage1_bm25_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let refresh_stats = idx_bm25.last_refresh_stats();
+
+            // Warm BM25-only Stage-1 across 20 queries
+            let mut warm_bm25_ms = Vec::with_capacity(queries.len());
+            for q in &queries {
+                let t = Instant::now();
+                let _ = idx_bm25
+                    .shortlist_with_client(q, None, None, DEFAULT_SHORTLIST_LIMIT)
+                    .await;
+                warm_bm25_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            warm_bm25_ms.sort_by(|a, b| a.total_cmp(b));
+
+            // 2. Cold Hybrid (BM25 + blink-code-16M) Stage-1 + git log + Stage-2
+            let mut idx_hybrid = WorktreeIndex::new(&root);
+            let git_cache: Mutex<Option<GitHistoryStats>> = Mutex::new(None);
+            let head = Mutex::new(GraphSalienceHead::default());
+            let mentioned = HashSet::new();
+
+            let q0_vec = client.embed(queries[0]).await.expect("embed q0");
+            let t_s1 = Instant::now();
+            let short0 = idx_hybrid
+                .shortlist_with_client(
+                    queries[0],
+                    Some(&q0_vec),
+                    Some(&client),
+                    DEFAULT_SHORTLIST_LIMIT,
+                )
+                .await;
+            let cold_stage1_hybrid_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
+
+            let t_git = Instant::now();
+            let git_stats = GitHistoryStats::load_or_cached(&git_cache, &root);
+            let cold_git_ms = t_git.elapsed().as_secs_f64() * 1000.0;
+
+            let t_s2 = Instant::now();
+            let _ = rank_stage2_worktree_shortlist(
+                &root,
+                queries[0],
+                Some(&q0_vec),
+                Some(&client),
+                &short0,
+                &mentioned,
+                git_stats.as_ref(),
+                &head,
+            )
+            .await;
+            let cold_stage2_hybrid_ms = t_s2.elapsed().as_secs_f64() * 1000.0;
+
+            // 3. Warm Hybrid (20 queries): Stage-1, cached git, Stage-2, and Total
+            let mut warm_s1_hybrid = Vec::with_capacity(queries.len());
+            let mut warm_git = Vec::with_capacity(queries.len());
+            let mut warm_s2_hybrid = Vec::with_capacity(queries.len());
+            let mut warm_s2_bm25 = Vec::with_capacity(queries.len());
+            let mut warm_total_hybrid = Vec::with_capacity(queries.len());
+
+            for q in &queries {
+                let t_tot = Instant::now();
+                let q_vec = client.embed(q).await.expect("embed q");
+
+                let t1 = Instant::now();
+                let short = idx_hybrid
+                    .shortlist_with_client(q, Some(&q_vec), Some(&client), DEFAULT_SHORTLIST_LIMIT)
+                    .await;
+                let s1_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+                let tg = Instant::now();
+                let gs = GitHistoryStats::load_or_cached(&git_cache, &root);
+                let g_ms = tg.elapsed().as_secs_f64() * 1000.0;
+
+                let t2 = Instant::now();
+                let _ = rank_stage2_worktree_shortlist(
+                    &root,
+                    q,
+                    Some(&q_vec),
+                    Some(&client),
+                    &short,
+                    &mentioned,
+                    gs.as_ref(),
+                    &head,
+                )
+                .await;
+                let s2_ms = t2.elapsed().as_secs_f64() * 1000.0;
+                let tot_ms = t_tot.elapsed().as_secs_f64() * 1000.0;
+
+                let t2_bm = Instant::now();
+                let _ = rank_stage2_worktree_shortlist(
+                    &root,
+                    q,
+                    None,
+                    None,
+                    &short,
+                    &mentioned,
+                    gs.as_ref(),
+                    &head,
+                )
+                .await;
+                let s2_bm_ms = t2_bm.elapsed().as_secs_f64() * 1000.0;
+
+                warm_s1_hybrid.push(s1_ms);
+                warm_git.push(g_ms);
+                warm_s2_hybrid.push(s2_ms);
+                warm_s2_bm25.push(s2_bm_ms);
+                warm_total_hybrid.push(tot_ms);
+            }
+
+            warm_s1_hybrid.sort_by(|a, b| a.total_cmp(b));
+            warm_git.sort_by(|a, b| a.total_cmp(b));
+            warm_s2_hybrid.sort_by(|a, b| a.total_cmp(b));
+            warm_s2_bm25.sort_by(|a, b| a.total_cmp(b));
+            warm_total_hybrid.sort_by(|a, b| a.total_cmp(b));
+
+            report.push(serde_json::json!({
+                "repo": label,
+                "enumerated_files": refresh_stats.total_enumerated,
+                "indexed_files": refresh_stats.indexed_files,
+                "skipped_files": refresh_stats.skipped_files,
+                "cold_stage1_bm25_ms": cold_stage1_bm25_ms,
+                "warm_stage1_bm25_p50_ms": percentile(&warm_bm25_ms, 0.50),
+                "warm_stage1_bm25_p95_ms": percentile(&warm_bm25_ms, 0.95),
+                "cold_stage1_hybrid_ms": cold_stage1_hybrid_ms,
+                "warm_stage1_hybrid_p50_ms": percentile(&warm_s1_hybrid, 0.50),
+                "warm_stage1_hybrid_p95_ms": percentile(&warm_s1_hybrid, 0.95),
+                "cold_git_log80_ms": cold_git_ms,
+                "warm_git_log80_p50_ms": percentile(&warm_git, 0.50),
+                "cold_stage2_w_full_hybrid_ms": cold_stage2_hybrid_ms,
+                "warm_stage2_w_full_hybrid_p50_ms": percentile(&warm_s2_hybrid, 0.50),
+                "warm_stage2_w_full_hybrid_p95_ms": percentile(&warm_s2_hybrid, 0.95),
+                "warm_stage2_w_full_bm25_p50_ms": percentile(&warm_s2_bm25, 0.50),
+                "warm_stage2_w_full_bm25_p95_ms": percentile(&warm_s2_bm25, 0.95),
+                "warm_end_to_end_hybrid_p50_ms": percentile(&warm_total_hybrid, 0.50),
+                "warm_end_to_end_hybrid_p95_ms": percentile(&warm_total_hybrid, 0.95),
+            }));
+        }
+
+        println!(
+            "REPO_GRAPH_LATENCY_JSON={}",
+            serde_json::to_string_pretty(&report).unwrap()
+        );
     }
 }

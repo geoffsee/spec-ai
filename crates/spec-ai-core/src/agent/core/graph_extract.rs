@@ -20,7 +20,7 @@ pub(super) fn extract_entities(text: &str, working_dir: Option<&Path>) -> Vec<Ex
 
     let file_re = FILE_RE.get_or_init(|| {
         Regex::new(
-            r#"(?:^|[\s`'"\(\[,])((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.(?:rs|toml|md|json|ya?ml|py|ts|tsx|js|jsx|kt|java|go|sql|sh)|(?:Cargo\.toml|Cargo\.lock|README\.md|Dockerfile|Makefile))"#,
+            r#"(?:^|[\s`'"\(\[,])((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.(?:rs|toml|md|json|ya?ml|py|tsx|ts|jsx|js|kt|java|go|sql|sh|cpp|cc|c|hpp|h|rb|php)|(?:Cargo\.toml|Cargo\.lock|README\.md|Dockerfile|Makefile))"#,
         )
         .expect("valid file regex")
     });
@@ -204,7 +204,7 @@ pub(super) struct FileSymbolSummary {
 }
 
 /// Deterministically scan up to 64 KB of a workspace source file and extract
-/// up to 12 concise public/top-level declarations (e.g. `struct PolicyEngine`,
+/// up to 24 concise public/top-level declarations (e.g. `struct PolicyEngine`,
 /// `fn from_dsl`) so cross-session graph recall carries actionable repo structure.
 pub(super) fn extract_file_summary(path: &Path) -> Option<FileSymbolSummary> {
     use std::io::Read;
@@ -227,9 +227,17 @@ pub(super) fn extract_file_summary(path: &Path) -> Option<FileSymbolSummary> {
     })
 }
 
+const MAX_FILE_DECLARATIONS: usize = 24;
+
 pub(super) fn extract_declarations_from_source(source: &str, ext: &str) -> Vec<String> {
     static RUST_DECL_RE: OnceLock<Regex> = OnceLock::new();
     static GENERIC_DECL_RE: OnceLock<Regex> = OnceLock::new();
+    static RUBY_DECL_RE: OnceLock<Regex> = OnceLock::new();
+    static PHP_DECL_RE: OnceLock<Regex> = OnceLock::new();
+
+    if matches!(ext, "c" | "cc" | "cpp" | "h" | "hpp") {
+        return extract_c_cpp_declarations(source);
+    }
 
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -251,6 +259,20 @@ pub(super) fn extract_declarations_from_source(source: &str, ext: &str) -> Vec<S
             )
             .expect("valid generic decl regex")
         })
+    } else if ext == "rb" {
+        RUBY_DECL_RE.get_or_init(|| {
+            Regex::new(
+                r"(?m)^\s*(class|module|def)\s+(?:self\.)?([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*[?!]?)",
+            )
+            .expect("valid ruby decl regex")
+        })
+    } else if ext == "php" {
+        PHP_DECL_RE.get_or_init(|| {
+            Regex::new(
+                r"(?m)^\s*(?:(?:public|protected|private|static|abstract|final|readonly)\s+)*(class|interface|trait|function)\s+&?([A-Za-z_][A-Za-z0-9_]*)",
+            )
+            .expect("valid php decl regex")
+        })
     } else {
         return out;
     };
@@ -262,7 +284,99 @@ pub(super) fn extract_declarations_from_source(source: &str, ext: &str) -> Vec<S
         let entry = format!("{} {}", kind.as_str(), name.as_str());
         if seen.insert(entry.clone()) {
             out.push(entry);
-            if out.len() >= 12 {
+            if out.len() >= MAX_FILE_DECLARATIONS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn extract_c_cpp_declarations(source: &str) -> Vec<String> {
+    static C_TYPE_RE: OnceLock<Regex> = OnceLock::new();
+    static C_TYPEDEF_SIMPLE_RE: OnceLock<Regex> = OnceLock::new();
+    static C_TYPEDEF_FNPTR_RE: OnceLock<Regex> = OnceLock::new();
+    static C_FN_RE: OnceLock<Regex> = OnceLock::new();
+
+    let type_re = C_TYPE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^\s*(?:template\s*<[^>]*>\s*)?(?:typedef\s+)?(struct|class|enum)(?:\s+class)?\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\{|;|:|final\b|$)",
+        )
+        .expect("valid c/cpp type regex")
+    });
+    let typedef_simple_re = C_TYPEDEF_SIMPLE_RE.get_or_init(|| {
+        Regex::new(r"(?m)^\s*typedef\s+(?:[^;{}()]+?)\b([A-Za-z_][A-Za-z0-9_]*)\s*;")
+            .expect("valid c/cpp typedef regex")
+    });
+    let typedef_fnptr_re = C_TYPEDEF_FNPTR_RE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^\s*typedef\s+[^;{}]+\(\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\([^;]*\)\s*;",
+        )
+        .expect("valid c/cpp fnptr typedef regex")
+    });
+    let fn_re = C_FN_RE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^\s*(?:(?:static|inline|extern|virtual|constexpr|consteval|explicit|friend|unsigned|signed|const|volatile|struct|enum|class)\s+)*([A-Za-z_][A-Za-z0-9_:<>]*)[\s*&]+([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_~][A-Za-z0-9_]*)?)\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?(?:final\s*)?(?:\{|;|$)",
+        )
+        .expect("valid c/cpp fn regex")
+    });
+
+    let mut matches: Vec<(usize, String)> = Vec::new();
+
+    for cap in type_re.captures_iter(source) {
+        let (Some(m), Some(kind), Some(name)) = (cap.get(0), cap.get(1), cap.get(2)) else {
+            continue;
+        };
+        matches.push((m.start(), format!("{} {}", kind.as_str(), name.as_str())));
+    }
+
+    for cap in typedef_simple_re.captures_iter(source) {
+        let (Some(m), Some(name)) = (cap.get(0), cap.get(1)) else {
+            continue;
+        };
+        matches.push((m.start(), format!("typedef {}", name.as_str())));
+    }
+
+    for cap in typedef_fnptr_re.captures_iter(source) {
+        let (Some(m), Some(name)) = (cap.get(0), cap.get(1)) else {
+            continue;
+        };
+        matches.push((m.start(), format!("typedef {}", name.as_str())));
+    }
+
+    for cap in fn_re.captures_iter(source) {
+        let (Some(m), Some(ret), Some(name)) = (cap.get(0), cap.get(1), cap.get(2)) else {
+            continue;
+        };
+        let ret_str = ret.as_str();
+        let name_str = name.as_str();
+        if matches!(
+            ret_str,
+            "return"
+                | "else"
+                | "delete"
+                | "throw"
+                | "co_return"
+                | "typedef"
+                | "using"
+                | "namespace"
+        ) || matches!(
+            name_str,
+            "if" | "else" | "for" | "while" | "switch" | "catch" | "return" | "sizeof" | "typeof"
+        ) {
+            continue;
+        }
+        matches.push((m.start(), format!("fn {name_str}")));
+    }
+
+    matches.sort_by_key(|(pos, _)| *pos);
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (_pos, entry) in matches {
+        if seen.insert(entry.clone()) {
+            out.push(entry);
+            if out.len() >= MAX_FILE_DECLARATIONS {
                 break;
             }
         }
@@ -372,5 +486,163 @@ mod tests {
                 "fn evaluate_batch",
             ]
         );
+    }
+
+    #[test]
+    fn extracts_c_cpp_ruby_and_php_file_paths() {
+        let text = r#"
+            Inspect `src/parser.c`, `src/engine.cc`, `src/runtime.cpp`,
+            `include/parser.h`, `include/engine.hpp`, `app/models/user.rb`,
+            and `src/Http/Controller.php`.
+        "#;
+        let entities = extract_entities(text, None);
+        let files: Vec<&str> = entities
+            .iter()
+            .filter(|e| e.entity_type == "File")
+            .map(|e| e.name.as_str())
+            .collect();
+
+        for expected in [
+            "src/parser.c",
+            "src/engine.cc",
+            "src/runtime.cpp",
+            "include/parser.h",
+            "include/engine.hpp",
+            "app/models/user.rb",
+            "src/Http/Controller.php",
+        ] {
+            assert!(
+                files.contains(&expected),
+                "missing {expected} in files={files:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn extracts_c_and_cpp_declarations() {
+        let c_src = r#"
+            typedef unsigned long RuleId;
+            typedef int (*CompareFn)(const void *a, const void *b);
+            struct PolicyRule {
+                int id;
+            };
+            enum Action {
+                ALLOW,
+                DENY
+            };
+            static inline struct PolicyRule *create_rule(int id) {
+                if (id < 0) {
+                    return fallback_rule(id);
+                }
+                return NULL;
+            }
+            int evaluate_rule(const struct PolicyRule *rule);
+        "#;
+        let c_decls = extract_declarations_from_source(c_src, "c");
+        assert_eq!(
+            c_decls,
+            vec![
+                "typedef RuleId",
+                "typedef CompareFn",
+                "struct PolicyRule",
+                "enum Action",
+                "fn create_rule",
+                "fn evaluate_rule",
+            ]
+        );
+        // Header extensions share C/C++ extraction
+        assert_eq!(extract_declarations_from_source(c_src, "h"), c_decls);
+
+        let cpp_src = r#"
+            enum class Verdict { Allow, Deny };
+            class PolicyEngine : public BaseEngine {
+            public:
+                bool evaluate(const Request &req) const;
+            };
+            void PolicyEngine::reset() noexcept {
+            }
+        "#;
+        for ext in ["cc", "cpp", "hpp"] {
+            let cpp_decls = extract_declarations_from_source(cpp_src, ext);
+            assert_eq!(
+                cpp_decls,
+                vec![
+                    "enum Verdict",
+                    "class PolicyEngine",
+                    "fn evaluate",
+                    "fn PolicyEngine::reset",
+                ],
+                "failed for ext={ext}"
+            );
+        }
+    }
+
+    #[test]
+    fn extracts_ruby_and_php_declarations() {
+        let rb_src = r#"
+            module Auth
+              class PolicyEngine < Base
+                def self.from_dsl(src)
+                end
+
+                def evaluate(req)
+                end
+
+                def valid?
+                end
+              end
+            end
+        "#;
+        assert_eq!(
+            extract_declarations_from_source(rb_src, "rb"),
+            vec![
+                "module Auth",
+                "class PolicyEngine",
+                "def from_dsl",
+                "def evaluate",
+                "def valid?",
+            ]
+        );
+
+        let php_src = r#"
+            <?php
+            interface Evaluator {}
+            trait Auditable {}
+            final readonly class PolicyEngine implements Evaluator {
+                public static function fromDsl(string $src): self {}
+                protected function evaluate(array $req): bool {}
+            }
+            function helper_fn($x) {}
+        "#;
+        assert_eq!(
+            extract_declarations_from_source(php_src, "php"),
+            vec![
+                "interface Evaluator",
+                "trait Auditable",
+                "class PolicyEngine",
+                "function fromDsl",
+                "function evaluate",
+                "function helper_fn",
+            ]
+        );
+    }
+
+    #[test]
+    fn caps_per_file_declarations_at_24() {
+        let src: String = (0..30)
+            .map(|i| format!("pub fn func_{i}() {{}}\n"))
+            .collect();
+        let decls = extract_declarations_from_source(&src, "rs");
+        assert_eq!(decls.len(), 24);
+        assert_eq!(decls[0], "fn func_0");
+        assert_eq!(decls[23], "fn func_23");
+
+        let c_src: String = (0..30)
+            .map(|i| format!("int c_func_{i}(void);\n"))
+            .collect();
+        let c_decls = extract_declarations_from_source(&c_src, "c");
+        assert_eq!(c_decls.len(), 24);
+        assert_eq!(c_decls[0], "fn c_func_0");
+        assert_eq!(c_decls[23], "fn c_func_23");
     }
 }

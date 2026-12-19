@@ -112,6 +112,14 @@ pub trait GraphRepository: Send + Sync {
         limit: Option<i64>,
     ) -> Result<Vec<GraphNode>>;
 
+    /// List graph nodes across all sessions in the project database filtered by labels.
+    async fn list_project_graph_nodes_by_labels(
+        &self,
+        node_type: Option<NodeType>,
+        labels: &[&str],
+        limit: Option<i64>,
+    ) -> Result<Vec<GraphNode>>;
+
     /// Project-scoped BFS neighbor traversal returning `(node, hop_depth, edge_weight)`.
     async fn traverse_project_neighbors(
         &self,

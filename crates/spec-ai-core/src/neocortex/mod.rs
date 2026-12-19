@@ -14,7 +14,9 @@ pub use spec_ai_neocortex::experiments::{
     ExperimentConfig, ExperimentResult, ExperimentRunner, ExperimentSuite,
 };
 pub use spec_ai_neocortex::graph_salience::{
-    GraphSalienceHead, GraphSalienceSnapshot, SALIENCE_CLASSES, SALIENCE_DIM,
+    CALIBRATED_TEST_MISMATCH_WEIGHT, CALIBRATED_WEIGHTS_FULL, CALIBRATED_WEIGHTS_NO_TEST_PENALTY,
+    DEFAULT_TEST_MISMATCH_WEIGHT, GraphSalienceHead, GraphSalienceSnapshot, SALIENCE_CLASSES,
+    SALIENCE_DIM,
 };
 pub use spec_ai_neocortex::observer::{CortexObserver, CortexSignals, ObserverConfig};
 pub use spec_ai_neocortex::route_head::{

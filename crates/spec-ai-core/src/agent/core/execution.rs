@@ -7,6 +7,11 @@ use tracing::Instrument;
 /// retry-loop guard stops further identical retries and forces a change of approach.
 const MAX_IDENTICAL_FAILED_RETRIES: usize = 2;
 
+/// Number of empty-input pre-call rejections (`rg` without `pattern` when `files != true`,
+/// or `search` without `query`) allowed across *any* argument variations before the
+/// retry-loop guard stops further empty-input calls immediately.
+const MAX_EMPTY_INPUT_RETRIES: usize = 1;
+
 /// Default number of identical `search` calls (whether successful or failed) allowed
 /// without an intervening file mutation before the retry-loop guard intercepts the next
 /// identical call and nudges the model to change approach before `max_repeated_tool_calls`
@@ -51,7 +56,49 @@ impl RetryLoopGuard {
         matches!(tool_name, "rg" | "file_edit" | "search")
     }
 
+    fn empty_input_bucket_key(tool_name: &str, args: &Value) -> Option<&'static str> {
+        match tool_name {
+            "rg" => {
+                if args.get("files").and_then(Value::as_bool) == Some(true) {
+                    return None;
+                }
+                let has_pattern = args
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .is_some_and(|pat| !pat.trim().is_empty());
+                if has_pattern {
+                    None
+                } else {
+                    Some("rg:__empty_pattern__")
+                }
+            },
+            "search" => {
+                let has_query = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .is_some_and(|q| !q.trim().is_empty());
+                if has_query {
+                    None
+                } else {
+                    Some("search:__empty_query__")
+                }
+            },
+            _ => None,
+        }
+    }
+
+    fn failure_limit(tool_name: &str, args: &Value) -> usize {
+        if Self::empty_input_bucket_key(tool_name, args).is_some() {
+            MAX_EMPTY_INPUT_RETRIES
+        } else {
+            MAX_IDENTICAL_FAILED_RETRIES
+        }
+    }
+
     fn canonical_key(tool_name: &str, args: &Value) -> String {
+        if let Some(bucket) = Self::empty_input_bucket_key(tool_name, args) {
+            return bucket.to_string();
+        }
         let canonical = canonicalize_json(args);
         let serialized = serde_json::to_string(&canonical).unwrap_or_else(|_| args.to_string());
         let hash = blake3::hash(serialized.as_bytes()).to_hex().to_string();
@@ -61,61 +108,68 @@ impl RetryLoopGuard {
     fn change_approach_hint(tool_name: &str) -> &'static str {
         match tool_name {
             "rg" => {
-                "Change approach: escape regex metacharacters, pass fixed_strings=true for literal text, simplify the pattern, or read the file directly with file_read."
+                "Change approach: escape regex metacharacters, pass fixed_strings=true for literal text, set files=true to list file paths, or read a specific file directly with file_read."
             },
             "file_edit" => {
                 "Change approach: re-read the file with file_read to verify exact lines, include more unique surrounding context, or rewrite the file with file_write."
             },
             "search" => {
-                "You already ran this exact search query. Change the query, use `rg` or `file_read` on a specific path, or proceed to editing."
+                "You already ran this exact search query. Change the query, use `rg` (or `rg` with `files=true` to list files) or `file_read` on a specific path, or proceed to editing."
             },
             _ => "Change approach instead of retrying the same arguments.",
         }
     }
 
-    /// Rejects empty or missing `rg` patterns or `search` queries before invoking the tool.
+    /// Rejects empty or missing `rg` patterns (when `files != true`) or `search` queries
+    /// before invoking the tool.
     fn validate_before_call(tool_name: &str, args: &Value) -> Option<String> {
-        match tool_name {
-            "rg" => {
-                let pattern = args.get("pattern").and_then(Value::as_str);
-                match pattern {
-                    Some(pat) if !pat.trim().is_empty() => None,
-                    _ => Some(
-                        "rg rejected before execution: 'pattern' must be a non-empty string. Provide a concrete search pattern (or fixed_strings=true for literal text), or use file_read / glob instead."
-                            .to_string(),
-                    ),
-                }
-            },
-            "search" => {
-                let query = args.get("query").and_then(Value::as_str);
-                match query {
-                    Some(q) if !q.trim().is_empty() => None,
-                    _ => Some(
-                        "search rejected before execution: 'query' must be a non-empty string. Provide a concrete search query, or use `rg` / `file_read` on a specific path instead."
-                            .to_string(),
-                    ),
-                }
-            },
+        match Self::empty_input_bucket_key(tool_name, args) {
+            Some("rg:__empty_pattern__") => Some(
+                "rg rejected before execution: 'pattern' must be a non-empty string unless 'files: true' is set. Pass a concrete search pattern (or fixed_strings=true for literal text), set 'files: true' to list file paths in a directory, or call 'file_read' to read a specific file."
+                    .to_string(),
+            ),
+            Some("search:__empty_query__") => Some(
+                "search rejected before execution: 'query' must be a non-empty string. Pass a concrete search query, or use `rg` (with a pattern, or `files: true` to list files) / `file_read` on a specific path instead."
+                    .to_string(),
+            ),
             _ => None,
         }
     }
 
-    /// Returns a stop-and-change-approach error if an identical `rg`, `file_edit`, or
-    /// `search` call has already failed `MAX_IDENTICAL_FAILED_RETRIES` times, or if an
-    /// identical `search` call has already been executed `search_repeat_limit` times
-    /// without an intervening file mutation.
+    /// Returns a stop-and-change-approach error if an empty-input validation failure has
+    /// already occurred once (across any argument variation), if an identical `rg`,
+    /// `file_edit`, or `search` call has already failed `MAX_IDENTICAL_FAILED_RETRIES`
+    /// times, or if an identical `search` call has already been executed
+    /// `search_repeat_limit` times without an intervening file mutation.
     fn check_blocked(&self, tool_name: &str, args: &Value) -> Option<String> {
         if !Self::is_guarded_tool(tool_name) {
             return None;
         }
         let key = Self::canonical_key(tool_name, args);
         let failed_count = self.failed_counts.get(&key).copied().unwrap_or(0);
+        let fail_limit = Self::failure_limit(tool_name, args);
+
+        if let Some(bucket) = Self::empty_input_bucket_key(tool_name, args)
+            && failed_count >= fail_limit
+        {
+            return Some(match bucket {
+                "rg:__empty_pattern__" => format!(
+                    "RETRY_LOOP_STOPPED: 'rg' was already rejected {failed_count} time(s) for an empty 'pattern'. Do NOT call 'rg' with an empty 'pattern' again (changing path, type, or flags will still be rejected). Pass a non-empty 'pattern', set 'files: true' to list file paths, or use 'file_read' to read a specific file."
+                ),
+                "search:__empty_query__" => format!(
+                    "RETRY_LOOP_STOPPED: 'search' was already rejected {failed_count} time(s) for an empty 'query'. Do NOT call 'search' with an empty 'query' again. Pass a non-empty 'query', or use 'rg' (with a pattern or 'files: true') / 'file_read' instead."
+                ),
+                _ => format!(
+                    "RETRY_LOOP_STOPPED: '{tool_name}' was already rejected {failed_count} time(s) for empty required input. {}",
+                    Self::change_approach_hint(tool_name)
+                ),
+            });
+        }
+
         if tool_name == "search" {
             let search_count = self.search_call_counts.get(&key).copied().unwrap_or(0);
             let effective_count = search_count.max(failed_count);
-            if failed_count >= MAX_IDENTICAL_FAILED_RETRIES
-                || effective_count >= self.search_repeat_limit
-            {
+            if failed_count >= fail_limit || effective_count >= self.search_repeat_limit {
                 let repeat_count = effective_count + 1;
                 tracing::info!(
                     event = "retry_loop_guard_search_blocked",
@@ -125,7 +179,7 @@ impl RetryLoopGuard {
                     failed_calls = failed_count,
                     "Blocked repeated identical search call before max_repeated_tool_calls"
                 );
-                let detail = if failed_count >= MAX_IDENTICAL_FAILED_RETRIES {
+                let detail = if failed_count >= fail_limit {
                     format!(
                         "Identical 'search' call already failed {failed_count} times with the same arguments."
                     )
@@ -142,7 +196,7 @@ impl RetryLoopGuard {
             return None;
         }
 
-        if failed_count >= MAX_IDENTICAL_FAILED_RETRIES {
+        if failed_count >= fail_limit {
             Some(format!(
                 "RETRY_LOOP_STOPPED: Identical '{tool_name}' call already failed {failed_count} times with the same arguments. Do NOT retry it unchanged. {}",
                 Self::change_approach_hint(tool_name)
@@ -153,24 +207,34 @@ impl RetryLoopGuard {
     }
 
     /// Records a failed `rg`, `file_edit`, or `search` call. When the failure count reaches
-    /// `MAX_IDENTICAL_FAILED_RETRIES`, returns an explicit warning instructing the
-    /// model to stop and change approach.
+    /// the applicable threshold (`1` for empty-input rejections, `2` for identical tool
+    /// failures), returns an explicit warning instructing the model to stop and change
+    /// approach.
     fn record_failure(&mut self, tool_name: &str, args: &Value) -> Option<String> {
         if !Self::is_guarded_tool(tool_name) {
             return None;
         }
+        let fail_limit = Self::failure_limit(tool_name, args);
+        let is_empty_bucket = Self::empty_input_bucket_key(tool_name, args).is_some();
         let key = Self::canonical_key(tool_name, args);
         if tool_name == "search" {
             *self.search_call_counts.entry(key.clone()).or_insert(0) += 1;
         }
         let entry = self.failed_counts.entry(key).or_insert(0);
         *entry += 1;
-        if *entry >= MAX_IDENTICAL_FAILED_RETRIES {
-            Some(format!(
-                "RETRY_LOOP_WARNING: This exact '{tool_name}' call has now failed {} times. Stop retrying identical arguments. {}",
-                *entry,
-                Self::change_approach_hint(tool_name)
-            ))
+        if *entry >= fail_limit {
+            if is_empty_bucket {
+                Some(format!(
+                    "RETRY_LOOP_WARNING: '{tool_name}' was rejected for empty required input. Any further '{tool_name}' call with an empty pattern/query will be blocked immediately regardless of other flags. {}",
+                    Self::change_approach_hint(tool_name)
+                ))
+            } else {
+                Some(format!(
+                    "RETRY_LOOP_WARNING: This exact '{tool_name}' call has now failed {} times. Stop retrying identical arguments. {}",
+                    *entry,
+                    Self::change_approach_hint(tool_name)
+                ))
+            }
         } else {
             None
         }
@@ -1886,13 +1950,36 @@ mod retry_guard_tests {
     use serde_json::json;
 
     #[test]
-    fn rejects_empty_missing_or_whitespace_rg_pattern_before_call() {
-        assert!(RetryLoopGuard::validate_before_call("rg", &json!({})).is_some());
+    fn rejects_empty_missing_or_whitespace_rg_pattern_unless_files_mode_is_set() {
+        let msg = RetryLoopGuard::validate_before_call("rg", &json!({}))
+            .expect("missing pattern without files=true must be rejected");
+        assert!(
+            !msg.contains("glob"),
+            "must not reference unregistered glob tool: {msg}"
+        );
+        assert!(
+            msg.contains("files: true"),
+            "should advertise files: true mode: {msg}"
+        );
+        assert!(msg.contains("file_read"), "should mention file_read: {msg}");
+
         assert!(RetryLoopGuard::validate_before_call("rg", &json!({"pattern": ""})).is_some());
         assert!(
             RetryLoopGuard::validate_before_call("rg", &json!({"pattern": "   \t\n"})).is_some()
         );
         assert!(RetryLoopGuard::validate_before_call("rg", &json!({"pattern": null})).is_some());
+        assert!(
+            RetryLoopGuard::validate_before_call("rg", &json!({"files": true})).is_none(),
+            "files: true must allow omitted pattern"
+        );
+        assert!(
+            RetryLoopGuard::validate_before_call(
+                "rg",
+                &json!({"files": true, "pattern": "", "type": "rust"})
+            )
+            .is_none(),
+            "files: true must allow empty pattern"
+        );
         assert!(
             RetryLoopGuard::validate_before_call("rg", &json!({"pattern": "fn main"})).is_none()
         );
@@ -1968,30 +2055,78 @@ mod retry_guard_tests {
     }
 
     #[test]
-    fn repeated_empty_rg_patterns_hit_retry_loop_stopped_on_third_attempt() {
+    fn multi_variant_empty_rg_patterns_hit_retry_loop_stopped_on_second_attempt() {
         let mut guard = RetryLoopGuard::default();
-        let empty_args = json!({"pattern": "   "});
+        let first_empty = json!({"path": "repo", "pattern": "", "type": null});
 
-        for attempt in 1..=2 {
-            let msg = guard
-                .check_blocked("rg", &empty_args)
-                .or_else(|| RetryLoopGuard::validate_before_call("rg", &empty_args))
-                .expect("empty pattern should be rejected");
+        let first_msg = guard
+            .check_blocked("rg", &first_empty)
+            .or_else(|| RetryLoopGuard::validate_before_call("rg", &first_empty))
+            .expect("first empty pattern should be rejected");
+        assert!(
+            first_msg.contains("rg rejected before execution") && !first_msg.contains("glob"),
+            "attempt 1: {first_msg}"
+        );
+        let warn = guard.record_failure("rg", &first_empty);
+        assert!(
+            warn.as_deref()
+                .is_some_and(|w| w.contains("RETRY_LOOP_WARNING")),
+            "expected immediate 1-strike warning on empty pattern, got: {warn:?}"
+        );
+
+        // Toggling sibling fields (`fixed_strings`, `type`, `max_count`, `path`) while keeping
+        // `pattern: ""` must immediately hit RETRY_LOOP_STOPPED on attempt 2.
+        let variants = [
+            json!({"path": "repo", "pattern": "", "fixed_strings": true}),
+            json!({"path": "repo", "pattern": "", "type": "rust", "max_count": 1000}),
+            json!({"path": "repo/src/policy.rs", "pattern": "   ", "type": "rust"}),
+            json!({}),
+        ];
+        for (idx, variant) in variants.iter().enumerate() {
+            let blocked = guard
+                .check_blocked("rg", variant)
+                .or_else(|| RetryLoopGuard::validate_before_call("rg", variant))
+                .expect("mutated empty-pattern variant must be blocked");
             assert!(
-                msg.contains("rg rejected before execution"),
-                "attempt {attempt}: {msg}"
+                blocked.contains("RETRY_LOOP_STOPPED")
+                    && blocked.contains("files: true")
+                    && !blocked.contains("glob"),
+                "variant {idx} should hit RETRY_LOOP_STOPPED without mentioning glob, got: {blocked}"
             );
-            guard.record_failure("rg", &empty_args);
         }
 
-        let third = guard
-            .check_blocked("rg", &empty_args)
-            .or_else(|| RetryLoopGuard::validate_before_call("rg", &empty_args))
-            .expect("third identical empty pattern should be blocked");
+        // Switching to `files: true` or providing a real `pattern` succeeds immediately.
         assert!(
-            third.contains("RETRY_LOOP_STOPPED"),
-            "expected RETRY_LOOP_STOPPED on 3rd attempt, got: {third}"
+            guard
+                .check_blocked(
+                    "rg",
+                    &json!({"path": "repo", "files": true, "type": "rust"})
+                )
+                .is_none()
         );
+        assert!(
+            guard
+                .check_blocked("rg", &json!({"path": "repo", "pattern": "PolicyEngine"}))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn multi_variant_empty_search_queries_hit_retry_loop_stopped_on_second_attempt() {
+        let mut guard = RetryLoopGuard::default();
+        let first = json!({"query": "", "root": "crates/spec-ai-core"});
+        let msg = guard
+            .check_blocked("search", &first)
+            .or_else(|| RetryLoopGuard::validate_before_call("search", &first))
+            .expect("empty search query must be rejected");
+        assert!(msg.contains("search rejected before execution") && !msg.contains("glob"));
+        assert!(guard.record_failure("search", &first).is_some());
+
+        let mutated = json!({"query": "  ", "root": "crates/spec-ai-cli", "regex": true});
+        let blocked = guard
+            .check_blocked("search", &mutated)
+            .expect("2nd empty search query with mutated root/flags must be blocked");
+        assert!(blocked.contains("RETRY_LOOP_STOPPED") && !blocked.contains("glob"));
     }
 
     #[test]

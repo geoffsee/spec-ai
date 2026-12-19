@@ -532,8 +532,8 @@ impl CortexObserver {
     }
 
     /// Replace the persisted Knowledge Graph salience head state.
-    pub fn restore_graph_salience(&mut self, snap: GraphSalienceSnapshot) {
-        self.graph_salience.restore(snap);
+    pub fn restore_graph_salience(&mut self, snap: GraphSalienceSnapshot) -> Result<()> {
+        self.graph_salience.restore(snap)
     }
 
     fn snapshot(&self) -> ObserverSnapshot {
@@ -625,8 +625,13 @@ impl CortexObserver {
         if let Some(route_head_state) = snapshot.route_head_state {
             observer.route_head.restore(route_head_state);
         }
-        if let Some(graph_salience_state) = snapshot.graph_salience_state {
-            observer.graph_salience.restore(graph_salience_state);
+        if let Some(graph_salience_state) = snapshot.graph_salience_state
+            && let Err(error) = observer.graph_salience.restore(graph_salience_state)
+        {
+            tracing::warn!(
+                %error,
+                "Ignoring incompatible persisted graph salience snapshot; using calibrated 10d weights"
+            );
         }
         Ok(observer)
     }
@@ -1351,21 +1356,45 @@ mod tests {
 
         let mut observer = CortexObserver::new(ObserverConfig::default()).unwrap();
         let mut head = GraphSalienceHead::default();
-        let file_hub = [0.9, 1.0, 0.9, 0.9, 0.5, 1.0, 0.0, 0.0, 0.0, 1.0, 0.5, 1.0];
-        let noise_node = [0.1, 0.3, 0.2, 0.1, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0];
+        let file_hub = [2.0, 1.2, 0.9, 0.95, 1.0, 1.0, 0.5, 0.9, 0.375, 0.0];
+        let noise_node = [-0.8, -0.5, -0.2, 0.15, 0.0, 0.0, 0.0, 0.0, 0.125, 0.0];
         for _ in 0..6 {
             head.train(&file_hub, true);
             head.train(&noise_node, false);
         }
         let expected_score = head.score(&file_hub);
-        observer.restore_graph_salience(head.snapshot());
+        observer.restore_graph_salience(head.snapshot()).unwrap();
         observer.save(&path).unwrap();
 
         let restored = CortexObserver::load(&path).unwrap();
         let mut restored_head = GraphSalienceHead::default();
-        restored_head.restore(restored.graph_salience_snapshot());
+        restored_head
+            .restore(restored.graph_salience_snapshot())
+            .unwrap();
         assert_eq!(restored_head.updates(), 12);
         assert_eq!(restored_head.score(&file_hub), expected_score);
+
+        // Legacy 12d snapshot inside `.cortex.zst` must be ignored cleanly on load
+        // while keeping the calibrated 10d weights intact.
+        let mut legacy_12d_value: serde_json::Value =
+            serde_json::to_value(observer.snapshot()).unwrap();
+        legacy_12d_value["graph_salience_state"] = serde_json::json!({
+            "weights": [vec![0.1f32; 12], vec![0.2f32; 12]],
+            "biases": [0.0f32, 0.0f32],
+            "updates": 99
+        });
+        let legacy_12d_path = dir.path().join("legacy_12d_salience.json");
+        std::fs::write(
+            &legacy_12d_path,
+            serde_json::to_string(&legacy_12d_value).unwrap(),
+        )
+        .unwrap();
+        let legacy_12d = CortexObserver::load(&legacy_12d_path).unwrap();
+        assert_eq!(legacy_12d.graph_salience_snapshot().updates, 0);
+        assert_eq!(
+            legacy_12d.graph_salience_snapshot().weights[1].len(),
+            crate::SALIENCE_DIM
+        );
 
         // Legacy v2 snapshot without `graph_salience_state` must still load cleanly.
         let mut value: serde_json::Value = serde_json::to_value(observer.snapshot()).unwrap();

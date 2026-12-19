@@ -879,6 +879,58 @@ impl KnowledgeGraphStore {
         }
     }
 
+    /// List graph nodes across all sessions in the project database filtered by
+    /// optional `node_type` and one or more `labels` (`label IN (...)`), ordered
+    /// by most recently updated first.
+    ///
+    /// When `labels` is empty, delegates to [`Self::list_project_graph_nodes`].
+    pub fn list_project_graph_nodes_by_labels(
+        &self,
+        node_type: Option<NodeType>,
+        labels: &[&str],
+        limit: Option<i64>,
+    ) -> Result<Vec<GraphNode>> {
+        if labels.is_empty() {
+            return self.list_project_graph_nodes(node_type, limit);
+        }
+        let conn = self.conn();
+        let lim = limit.unwrap_or(100);
+        let placeholders = std::iter::repeat_n("?", labels.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let mut sql = String::from(
+            "SELECT id, session_id, node_type, label, properties, embedding_id,
+                    CAST(created_at AS TEXT), CAST(updated_at AS TEXT)
+             FROM graph_nodes
+             WHERE ",
+        );
+        let mut owned_params: Vec<duckdb::types::Value> = Vec::with_capacity(labels.len() + 2);
+        if let Some(nt) = node_type {
+            sql.push_str("node_type = ? AND ");
+            owned_params.push(duckdb::types::Value::Text(nt.as_str().to_string()));
+        }
+        sql.push_str("label IN (");
+        sql.push_str(&placeholders);
+        sql.push_str(") ORDER BY updated_at DESC, id DESC LIMIT ?");
+        for label in labels {
+            owned_params.push(duckdb::types::Value::Text((*label).to_string()));
+        }
+        owned_params.push(duckdb::types::Value::BigInt(lim));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let param_refs: Vec<&dyn duckdb::ToSql> = owned_params
+            .iter()
+            .map(|v| v as &dyn duckdb::ToSql)
+            .collect();
+        let mut rows = stmt.query(param_refs.as_slice())?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(Self::row_to_graph_node(row)?);
+        }
+        Ok(out)
+    }
+
     /// List graph edges across all sessions in the project database.
     pub fn list_project_graph_edges(
         &self,
@@ -2434,6 +2486,76 @@ mod tests {
 
         let both = store.traverse_project_neighbors(sym_id, TraversalDirection::Both, 1, 10)?;
         assert_eq!(both.len(), 2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn list_project_graph_nodes_by_labels_prevents_limit_80_entity_dilution() -> Result<()> {
+        let store = setup_store();
+
+        // Insert File hubs first in a prior session
+        for i in 0..5 {
+            store.upsert_canonical_node(
+                "session_prior",
+                NodeType::Entity,
+                "File",
+                &format!("file:src/module_{i}.rs"),
+                &serde_json::json!({"name": format!("src/module_{i}.rs")}),
+                None,
+            )?;
+        }
+
+        // Insert >80 non-File entities (Command, ErrorCode, URL) afterwards
+        for i in 0..95 {
+            let (label, prefix) = match i % 3 {
+                0 => ("Command", "command"),
+                1 => ("ErrorCode", "errorcode"),
+                _ => ("URL", "url"),
+            };
+            store.upsert_canonical_node(
+                "session_noisy",
+                NodeType::Entity,
+                label,
+                &format!("{prefix}:item_{i}"),
+                &serde_json::json!({"name": format!("item_{i}")}),
+                None,
+            )?;
+        }
+
+        // Unfiltered LIMIT 80 is completely diluted by newer non-File entities
+        let unfiltered = store.list_project_graph_nodes(Some(NodeType::Entity), Some(80))?;
+        assert_eq!(unfiltered.len(), 80);
+        assert!(
+            unfiltered.iter().all(|n| n.label != "File"),
+            "expected unfiltered LIMIT 80 to be diluted by newer non-File entities"
+        );
+
+        // Label-filtered query returns all 5 File hubs without dilution
+        let files = store.list_project_graph_nodes_by_labels(
+            Some(NodeType::Entity),
+            &["File"],
+            Some(80),
+        )?;
+        assert_eq!(files.len(), 5);
+        assert!(files.iter().all(|n| n.label == "File"));
+
+        // Multi-label query returns only requested labels
+        let cmds_and_errs = store.list_project_graph_nodes_by_labels(
+            Some(NodeType::Entity),
+            &["Command", "ErrorCode"],
+            Some(50),
+        )?;
+        assert_eq!(cmds_and_errs.len(), 50);
+        assert!(
+            cmds_and_errs
+                .iter()
+                .all(|n| matches!(n.label.as_str(), "Command" | "ErrorCode"))
+        );
+
+        // Empty labels falls back to unfiltered behavior
+        let fallback = store.list_project_graph_nodes_by_labels(None, &[], Some(10))?;
+        assert_eq!(fallback.len(), 10);
 
         Ok(())
     }

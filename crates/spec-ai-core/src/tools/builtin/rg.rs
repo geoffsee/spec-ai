@@ -18,8 +18,12 @@ const FALLBACK_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct RgArgs {
-    /// Pattern to search for
+    /// Pattern to search for (required unless `files` is `true`)
+    #[serde(default)]
     pattern: String,
+    /// List matching file paths only (`rg --files`) without searching contents
+    #[serde(default)]
+    files: bool,
     /// File or directory to search in
     path: Option<String>,
     /// Glob pattern to filter files (e.g., "*.rs")
@@ -106,10 +110,30 @@ impl RgTool {
     fn build_command(&self, args: &RgArgs) -> Command {
         let mut cmd = Command::new(&self.program);
 
-        // Always use these flags for consistent output
+        cmd.arg("--color=never"); // No ANSI colors
+
+        if args.files {
+            cmd.arg("--files");
+            if let Some(ref glob) = args.glob {
+                cmd.arg("-g").arg(glob);
+            }
+            if let Some(ref file_type) = args.file_type {
+                cmd.arg("-t").arg(file_type);
+            }
+            if args.hidden {
+                cmd.arg("--hidden");
+            }
+            if args.no_ignore {
+                cmd.arg("--no-ignore");
+            }
+            let search_path = self.resolve_path(&args.path);
+            cmd.arg(&search_path);
+            return cmd;
+        }
+
+        // Always use these flags for consistent content-search output
         cmd.arg("--line-number"); // Show line numbers
         cmd.arg("--with-filename"); // Always show filename
-        cmd.arg("--color=never"); // No ANSI colors
 
         // Pattern matching options
         if args.case_insensitive {
@@ -186,7 +210,7 @@ impl Tool for RgTool {
     }
 
     fn description(&self) -> &str {
-        "Search for patterns in files using ripgrep (rg), with automatic fallback to built-in regex search if 'rg' is not installed. Returns matching lines with file paths and line numbers."
+        "Search for patterns in files or list matching file paths (files=true) using ripgrep (rg), with automatic fallback to built-in search if 'rg' is not installed. Returns matching lines with file paths and line numbers, or matching file paths when files=true."
     }
 
     fn parameters(&self) -> Value {
@@ -195,7 +219,12 @@ impl Tool for RgTool {
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "Pattern to search for (regex by default, or literal if fixed_strings=true)"
+                    "description": "Non-empty pattern to search for (regex by default, or literal if fixed_strings=true). Required unless files=true."
+                },
+                "files": {
+                    "type": "boolean",
+                    "description": "List matching file paths only (rg --files) without searching file contents; supports path, glob, type, hidden, and no_ignore filters.",
+                    "default": false
                 },
                 "path": {
                     "type": "string",
@@ -255,16 +284,17 @@ impl Tool for RgTool {
                     "description": "Enable multiline matching (-U)",
                     "default": false
                 }
-            },
-            "required": ["pattern"]
+            }
         })
     }
 
     async fn execute(&self, args: Value) -> Result<ToolResult> {
         let args: RgArgs = serde_json::from_value(args).context("Failed to parse rg arguments")?;
 
-        if args.pattern.trim().is_empty() {
-            return Err(anyhow!("rg pattern cannot be empty"));
+        if !args.files && args.pattern.trim().is_empty() {
+            return Err(anyhow!(
+                "rg 'pattern' cannot be empty unless 'files: true' is set to list file paths"
+            ));
         }
 
         let search_path = self.resolve_path(&args.path);
@@ -289,13 +319,16 @@ impl Tool for RgTool {
                 }
 
                 let raw = stdout.to_string();
-                let count = raw
-                    .lines()
-                    .filter(|line| {
-                        // Context lines use file:line-, match lines use file:line:
-                        line.contains(':') && !line.starts_with("--")
-                    })
-                    .count();
+                let count = if args.files {
+                    raw.lines().filter(|line| !line.trim().is_empty()).count()
+                } else {
+                    raw.lines()
+                        .filter(|line| {
+                            // Context lines use file:line-, match lines use file:line:
+                            line.contains(':') && !line.starts_with("--")
+                        })
+                        .count()
+                };
                 (raw, count)
             },
             Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -578,14 +611,32 @@ fn search_file_fallback(
 }
 
 fn fallback_search(args: &RgArgs, search_path: &Path) -> Result<(String, usize)> {
-    let regex = build_fallback_regex(args)?;
+    let regex = if args.files {
+        None
+    } else {
+        Some(build_fallback_regex(args)?)
+    };
     let glob_filter = args.glob.as_deref().map(glob_to_regex).transpose()?;
 
     let mut out = String::new();
     let mut total_matches = 0usize;
 
     if search_path.is_file() {
-        search_file_fallback(search_path, &regex, args, &mut out, &mut total_matches);
+        if let Some(ref re) = regex {
+            search_file_fallback(search_path, re, args, &mut out, &mut total_matches);
+        } else {
+            let type_ok = args
+                .file_type
+                .as_deref()
+                .is_none_or(|ft| matches_file_type(search_path, ft));
+            let glob_ok = glob_filter
+                .as_ref()
+                .is_none_or(|g| matches_glob(search_path, g));
+            if type_ok && glob_ok {
+                out.push_str(&format!("{}\n", search_path.display()));
+                total_matches = 1;
+            }
+        }
         return Ok((out, total_matches));
     }
 
@@ -619,7 +670,12 @@ fn fallback_search(args: &RgArgs, search_path: &Path) -> Result<(String, usize)>
         {
             continue;
         }
-        search_file_fallback(path, &regex, args, &mut out, &mut total_matches);
+        if let Some(ref re) = regex {
+            search_file_fallback(path, re, args, &mut out, &mut total_matches);
+        } else {
+            out.push_str(&format!("{}\n", path.display()));
+            total_matches += 1;
+        }
         if out.len() > MAX_OUTPUT_BYTES + 1024 {
             break;
         }
@@ -637,6 +693,7 @@ mod tests {
         let tool = RgTool::new();
         let args = RgArgs {
             pattern: "test".to_string(),
+            files: false,
             path: Some("/tmp".to_string()),
             glob: None,
             file_type: None,
@@ -669,6 +726,7 @@ mod tests {
         let tool = RgTool::new();
         let args = RgArgs {
             pattern: "TODO".to_string(),
+            files: false,
             path: None,
             glob: Some("*.rs".to_string()),
             file_type: Some("rust".to_string()),
@@ -708,6 +766,7 @@ mod tests {
         let tool = RgTool::new();
         let args = RgArgs {
             pattern: "test".to_string(),
+            files: false,
             path: None,
             glob: None,
             file_type: None,
@@ -810,5 +869,86 @@ mod tests {
             msg.contains("fixed_strings=true"),
             "expected fixed_strings hint in error: {msg}"
         );
+
+        // `files: true` lists matching file paths without requiring a pattern.
+        let files_res = tool
+            .execute(serde_json::json!({
+                "files": true,
+                "type": "rust"
+            }))
+            .await
+            .unwrap();
+        assert!(files_res.success);
+        let parsed_files: Value = serde_json::from_str(&files_res.output).unwrap();
+        assert_eq!(parsed_files["match_count"], 1);
+        let files_out = parsed_files["output"].as_str().unwrap();
+        assert!(files_out.contains("main.rs"), "{files_out}");
+        assert!(!files_out.contains("notes.txt"), "{files_out}");
+        assert!(!files_out.contains(".hidden.rs"), "{files_out}");
+    }
+
+    #[test]
+    fn test_build_command_files_mode() {
+        let tool = RgTool::new();
+        let args = RgArgs {
+            pattern: String::new(),
+            files: true,
+            path: Some("/tmp".to_string()),
+            glob: Some("*.rs".to_string()),
+            file_type: Some("rust".to_string()),
+            case_insensitive: false,
+            word_regexp: false,
+            fixed_strings: false,
+            context: None,
+            before_context: None,
+            after_context: None,
+            max_count: None,
+            hidden: true,
+            no_ignore: false,
+            multiline: false,
+        };
+
+        let cmd = tool.build_command(&args);
+        let args_vec: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        assert!(args_vec.contains(&"--files".into()));
+        assert!(args_vec.contains(&"--color=never".into()));
+        assert!(args_vec.contains(&"-g".into()));
+        assert!(args_vec.contains(&"*.rs".into()));
+        assert!(args_vec.contains(&"-t".into()));
+        assert!(args_vec.contains(&"rust".into()));
+        assert!(args_vec.contains(&"--hidden".into()));
+        assert!(!args_vec.contains(&"--line-number".into()));
+    }
+
+    #[tokio::test]
+    async fn test_execute_files_mode_end_to_end_and_rejects_empty_pattern_without_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/lib.rs"), "pub fn demo() {}\n").unwrap();
+        fs::write(dir.path().join("README.md"), "# demo\n").unwrap();
+
+        let tool = RgTool::new().with_root(dir.path());
+        let res = tool
+            .execute(serde_json::json!({
+                "files": true,
+                "type": "rust"
+            }))
+            .await
+            .unwrap();
+        assert!(res.success);
+        let parsed: Value = serde_json::from_str(&res.output).unwrap();
+        assert_eq!(parsed["match_count"], 1);
+        let out = parsed["output"].as_str().unwrap();
+        assert!(out.contains("lib.rs"), "{out}");
+        assert!(!out.contains("README.md"), "{out}");
+
+        let err = tool
+            .execute(serde_json::json!({
+                "pattern": "   ",
+                "type": "rust"
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("files: true"), "{err}");
     }
 }

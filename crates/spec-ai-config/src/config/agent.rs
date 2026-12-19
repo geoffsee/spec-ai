@@ -496,6 +496,7 @@ kind = "snn_linear"
     fn graph_salience_defaults_to_off_and_can_be_enabled_in_toml() {
         let default_cortex = CortexConfig::default();
         assert!(!default_cortex.graph_salience_enabled);
+        assert_eq!(default_cortex.graph_salience_test_mismatch_weight, 0.0);
 
         let enabled: AgentProfile = toml::from_str(
             r#"
@@ -504,7 +505,20 @@ graph_salience_enabled = true
 "#,
         )
         .unwrap();
-        assert!(enabled.cortex.unwrap().graph_salience_enabled);
+        let cortex = enabled.cortex.unwrap();
+        assert!(cortex.graph_salience_enabled);
+        assert_eq!(cortex.graph_salience_test_mismatch_weight, 0.0);
+
+        let penalized: AgentProfile = toml::from_str(
+            r#"
+[cortex]
+graph_salience_test_mismatch_weight = -1.2185
+"#,
+        )
+        .unwrap();
+        let cortex = penalized.cortex.unwrap();
+        assert!(!cortex.graph_salience_enabled);
+        assert!((cortex.graph_salience_test_mismatch_weight - (-1.2185)).abs() < 1e-6);
     }
 
     #[test]
@@ -703,9 +717,15 @@ pub struct CortexConfig {
     pub novelty_low: f32,
     /// Maximum semantic recall size after novelty expansion.
     pub recall_cap: usize,
-    /// Enable the online `tinymind` `GraphSalienceHead` reranker for `[Repo Graph]` recall.
-    /// Off by default until offline `project.db` replay proves it outperforms fixed priors.
+    /// Enable opt-in online self-supervised `GraphSalienceHead::train` updates
+    /// for `[Repo Graph]` recall. Off by default; the frozen 53-repo-calibrated
+    /// 10d `DenseHead<10, 2>` reranker is used without online weight drift.
     pub graph_salience_enabled: bool,
+    /// Configurable `test_mismatch` feature weight for the 10d `[Repo Graph]`
+    /// `GraphSalienceHead` reranker. Defaults to `0.0` (no test-file penalty so
+    /// coding agents can freely edit tests); set to `-1.2185` for the
+    /// 53-repo-calibrated full-feature test-path penalty.
+    pub graph_salience_test_mismatch_weight: f32,
     /// Heuristic reward weights.
     pub outcome_weights: CortexOutcomeWeights,
     /// Snapshot directory; builder defaults to the database's parent directory.
@@ -725,6 +745,7 @@ impl Default for CortexConfig {
             novelty_low: 0.2,
             recall_cap: 40,
             graph_salience_enabled: false,
+            graph_salience_test_mismatch_weight: 0.0,
             outcome_weights: Default::default(),
             snapshot_dir: None,
             save_every_turns: 2,

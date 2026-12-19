@@ -34,6 +34,7 @@ use std::time::Instant;
 use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, info, warn};
 
+pub(crate) mod bm25;
 mod compact;
 pub mod cortex;
 mod execution;
@@ -43,6 +44,7 @@ mod memory;
 mod prompt;
 mod pruning;
 mod tools;
+pub(crate) mod worktree_index;
 
 #[cfg(test)]
 mod tests;

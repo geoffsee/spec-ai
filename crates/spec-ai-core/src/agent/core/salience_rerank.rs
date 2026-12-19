@@ -17,7 +17,6 @@
 //! 9. `test_mismatch`: `1.0` if test file and query doesn't mention test/spec/assert, else `0.0`
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,8 +27,10 @@ use spec_ai_otel::KeyValue;
 use tracing::warn;
 
 use super::bm25::{SparseDoc, TermInterner, score_bm25_pool, tokenize_code};
+use super::graph_extract::canonical_entity_key;
 use super::worktree_index::{
     BINARY_PROBE_BYTES, MAX_FILE_BYTES, ShortlistCandidate, cosine_similarity,
+    is_local_worktree_embedding_provider, open_confined_worktree_file,
 };
 use crate::embeddings::EmbeddingsClient;
 use crate::neocortex::{GraphSalienceHead, SALIENCE_DIM};
@@ -191,8 +192,7 @@ pub(crate) async fn rank_stage2_worktree_shortlist(
     let mut full_docs: Vec<SparseDoc> = Vec::with_capacity(n);
 
     for cand in shortlist {
-        let abs_path = workspace_root.join(&cand.rel_path);
-        let body = read_w_full_utf8(&abs_path);
+        let body = read_w_full_utf8(workspace_root, &cand.rel_path);
         let lines = body.as_deref().map(|text| text.lines().count() as u64);
         let path_doc = interner.intern_tokens(&tokenize_code(&cand.rel_path, PATH_MAX_TOKENS));
         let body_doc = match body.as_deref() {
@@ -213,9 +213,10 @@ pub(crate) async fn rank_stage2_worktree_shortlist(
     let bm25_full = score_bm25_pool(&doc_refs, &q_terms);
     let bm25_z = z_scores(&bm25_full);
 
-    let query_vec = query_embedding.filter(|v| !v.is_empty());
+    let local_client = embeddings_client.filter(|c| is_local_worktree_embedding_provider(c));
+    let query_vec = local_client.and(query_embedding.filter(|v| !v.is_empty()));
     let (blink_glob_raw, blink_chunk_raw, has_blink) =
-        if let (Some(q_vec), Some(client)) = (query_vec, embeddings_client) {
+        if let (Some(q_vec), Some(client)) = (query_vec, local_client) {
             compute_w_full_blink_scores(shortlist, &bodies, q_vec, client).await
         } else {
             (vec![0.0; n], vec![0.0; n], false)
@@ -284,7 +285,7 @@ pub(crate) async fn rank_stage2_worktree_shortlist(
         let score = head_guard.score(&features);
         scored.push(Stage2WorktreeCandidate {
             rel_path: cand.rel_path.clone(),
-            canonical_key: format!("file:{}", cand.rel_path.to_lowercase()),
+            canonical_key: canonical_entity_key("File", &cand.rel_path),
             score,
             features,
             declarations: cand.declarations.clone(),
@@ -308,13 +309,35 @@ pub(crate) async fn rank_stage2_worktree_shortlist(
     scored
 }
 
-/// Build 10d salience features for fallback `project.db` graph nodes when a
-/// workspace root is unavailable or empty.
-pub(crate) fn score_fallback_db_candidates(
+/// Input candidate from `project.db` (entity hub or semantic-neighbor `Fact`/`Concept`/`Entity`).
+#[derive(Debug, Clone)]
+pub(crate) struct DbCandidateInput {
+    pub key: String,
+    pub node: GraphNode,
+    pub matched: bool,
+    pub from_semantic_neighbor: bool,
+    pub hop: usize,
+    pub edge_weight: f32,
+}
+
+/// Scored `project.db` graph candidate with 10d `GraphSalienceHead` features.
+#[derive(Debug, Clone)]
+pub(crate) struct ScoredDbCandidate {
+    pub score: f32,
+    pub matched: bool,
+    pub from_semantic_neighbor: bool,
+    pub has_lexical_hit: bool,
+    pub key: String,
+    pub node: GraphNode,
+    pub features: [f32; SALIENCE_DIM],
+}
+
+/// Score `project.db` entity and semantic-neighbor candidates using 10d salience features.
+pub(crate) fn score_db_candidates(
     query: &str,
-    candidates: Vec<(String, GraphNode, bool)>,
+    candidates: Vec<DbCandidateInput>,
     head: &GraphSalienceHead,
-) -> Vec<(f32, bool, String, GraphNode, [f32; SALIENCE_DIM])> {
+) -> Vec<ScoredDbCandidate> {
     let n = candidates.len();
     if n == 0 {
         return Vec::new();
@@ -324,26 +347,30 @@ pub(crate) fn score_fallback_db_candidates(
     let mut docs: Vec<SparseDoc> = Vec::with_capacity(n);
     let mut names: Vec<String> = Vec::with_capacity(n);
 
-    for (_key, node, _matched) in &candidates {
+    for item in &candidates {
+        let node = &item.node;
         let name = node
             .properties
             .get("name")
             .and_then(|v| v.as_str())
             .unwrap_or(&node.label)
             .to_string();
-        let symbols_text = node
+        let mut extra_parts: Vec<&str> = node
             .properties
             .get("symbols")
             .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
             .unwrap_or_default();
+        for prop_key in ["summary", "content", "description", "text"] {
+            if let Some(val) = node.properties.get(prop_key).and_then(|v| v.as_str())
+                && !val.is_empty()
+            {
+                extra_parts.push(val);
+            }
+        }
+        let extra_text = extra_parts.join(" ");
         let path_doc = interner.intern_tokens(&tokenize_code(&name, PATH_MAX_TOKENS));
-        let sym_doc = interner.intern_tokens(&tokenize_code(&symbols_text, 1_024));
+        let sym_doc = interner.intern_tokens(&tokenize_code(&extra_text, 1_024));
         docs.push(TermInterner::merge_weighted(
             &path_doc,
             PATH_BM25_WEIGHT,
@@ -362,26 +389,43 @@ pub(crate) fn score_fallback_db_candidates(
     let query_tokens: HashSet<String> = tokenize_code(query, 8_192).into_iter().collect();
     let query_has_test = query_mentions_test(&query_tokens);
 
-    let mut scored: Vec<(f32, bool, String, GraphNode, [f32; SALIENCE_DIM])> = candidates
+    let mut scored: Vec<ScoredDbCandidate> = candidates
         .into_iter()
         .enumerate()
-        .map(|(i, (key, node, matched))| {
+        .map(|(i, item)| {
             let name = &names[i];
-            let exact_path_hit = if matched || (!name.is_empty() && query.contains(name.as_str())) {
-                1.0
-            } else {
-                0.0
-            };
+            let exact_path_hit =
+                if item.matched || (!name.is_empty() && query.contains(name.as_str())) {
+                    1.0
+                } else {
+                    0.0
+                };
             let basename_hit = compute_basename_hit(name, query, &query_tokens);
-            let touches = node
+            let default_touches = u64::from(item.from_semantic_neighbor);
+            let touches = item
+                .node
                 .properties
                 .get("touch_count")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+                .unwrap_or(default_touches);
             let touch_norm = if touches > 0 {
                 ((touches as f32).ln_1p() / 4.0).clamp(0.0, 1.0)
             } else {
                 0.0
+            };
+            let (blink_glob_z, recency_decay) = if item.from_semantic_neighbor {
+                let w = if item.edge_weight.is_finite() {
+                    item.edge_weight.clamp(0.0, 1.0)
+                } else {
+                    0.7
+                };
+                let hop_factor = 1.0 / (item.hop.max(1) as f32);
+                (
+                    (2.0 * w * hop_factor).clamp(0.0, 2.0),
+                    (w * hop_factor).clamp(0.0, 1.0),
+                )
+            } else {
+                (0.0, 0.0)
             };
             let path_depth = compute_path_depth(name);
             let test_mismatch =
@@ -390,25 +434,64 @@ pub(crate) fn score_fallback_db_candidates(
                 } else {
                     0.0
                 };
+            let bm25_feat = if bm25_raw[i] > 0.0 {
+                bm25_z[i].max(0.0)
+            } else {
+                bm25_z[i]
+            };
             let features: [f32; SALIENCE_DIM] = [
-                bm25_z[i],
-                0.0, // blink_glob_z unavailable without W_full
+                bm25_feat,
+                blink_glob_z,
                 0.0, // blink_chunk_z unavailable without W_full
                 rrf_local[i],
                 exact_path_hit,
                 basename_hit,
                 touch_norm,
-                0.0, // recency_decay: never hardcoded
+                recency_decay,
                 path_depth,
                 test_mismatch,
             ];
             let score = head.score(&features);
-            (score, matched, key, node, features)
+            let has_lexical_hit = bm25_raw[i] > 0.0 || exact_path_hit > 0.0 || basename_hit > 0.0;
+            ScoredDbCandidate {
+                score,
+                matched: item.matched,
+                from_semantic_neighbor: item.from_semantic_neighbor,
+                has_lexical_hit,
+                key: item.key,
+                node: item.node,
+                features,
+            }
         })
         .collect();
 
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+    scored.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
     scored
+}
+
+/// Build 10d salience features for fallback `project.db` graph nodes when a
+/// workspace root is unavailable or empty.
+#[cfg(test)]
+pub(crate) fn score_fallback_db_candidates(
+    query: &str,
+    candidates: Vec<(String, GraphNode, bool)>,
+    head: &GraphSalienceHead,
+) -> Vec<(f32, bool, String, GraphNode, [f32; SALIENCE_DIM])> {
+    let inputs = candidates
+        .into_iter()
+        .map(|(key, node, matched)| DbCandidateInput {
+            key,
+            node,
+            matched,
+            from_semantic_neighbor: false,
+            hop: 2,
+            edge_weight: 0.7,
+        })
+        .collect();
+    score_db_candidates(query, inputs, head)
+        .into_iter()
+        .map(|c| (c.score, c.matched, c.key, c.node, c.features))
+        .collect()
 }
 
 async fn compute_w_full_blink_scores(
@@ -547,12 +630,8 @@ fn compute_pool_rrf_local(
     }
 }
 
-fn read_w_full_utf8(abs_path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(abs_path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-        return None;
-    }
-    let file = File::open(abs_path).ok()?;
+fn read_w_full_utf8(workspace_root: &Path, rel_path: &str) -> Option<String> {
+    let (file, meta) = open_confined_worktree_file(workspace_root, rel_path)?;
     let mut buf = Vec::with_capacity(meta.len() as usize);
     file.take(MAX_FILE_BYTES + 1).read_to_end(&mut buf).ok()?;
     if buf.len() as u64 > MAX_FILE_BYTES {
@@ -914,6 +993,111 @@ mod tests {
         // Second call hits cache with same HEAD
         let stats2 = GitHistoryStats::load_or_cached(&cache, dir.path()).expect("cached stats");
         assert_eq!(stats1.head_sha, stats2.head_sha);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stage2_confines_w_full_reads_to_workspace_root_and_skips_remote_embeddings() {
+        use crate::embeddings::EmbeddingsService;
+        use anyhow::Result;
+        use async_trait::async_trait;
+        use std::os::unix::fs::symlink;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RemoteOpenAiMock {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl EmbeddingsService for RemoteOpenAiMock {
+            async fn create_embeddings(
+                &self,
+                _model: &str,
+                inputs: Vec<String>,
+            ) -> Result<Vec<Vec<f32>>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![vec![1.0, 0.0]; inputs.len()])
+            }
+
+            fn provider_name(&self) -> &str {
+                "openai"
+            }
+        }
+
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        let outside_file = outside.path().join("outside_secret.rs");
+        std::fs::write(
+            &outside_file,
+            "pub fn ultra_unique_outside_token() { /* ultra_unique_outside_token */ }\n",
+        )
+        .unwrap();
+
+        let repo = tempfile::tempdir().expect("repo tempdir");
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(
+            repo.path().join("src/legit.rs"),
+            "pub fn ordinary_helper() {}\n",
+        )
+        .unwrap();
+        symlink(&outside_file, repo.path().join("src/escaped.rs")).unwrap();
+
+        let shortlist = vec![
+            ShortlistCandidate {
+                rel_path: "src/escaped.rs".to_string(),
+                bm25_w_decl: 1.0,
+                blink_w_decl: None,
+                rrf_stage1: 0.016,
+                declarations: Vec::new(),
+            },
+            ShortlistCandidate {
+                rel_path: "src/legit.rs".to_string(),
+                bm25_w_decl: 1.0,
+                blink_w_decl: None,
+                rrf_stage1: 0.016,
+                declarations: Vec::new(),
+            },
+        ];
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let remote_client = EmbeddingsClient::with_service(
+            "text-embedding-3-small",
+            Arc::new(RemoteOpenAiMock {
+                calls: Arc::clone(&calls),
+            }),
+        );
+        let head = Mutex::new(GraphSalienceHead::default());
+        let mentioned = HashSet::new();
+
+        let ranked = rank_stage2_worktree_shortlist(
+            repo.path(),
+            "ultra_unique_outside_token",
+            Some(&[1.0, 0.0]),
+            Some(&remote_client),
+            &shortlist,
+            &mentioned,
+            None,
+            &head,
+        )
+        .await;
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "Stage-2 must never send W_full file contents to a remote 'openai' provider"
+        );
+        let escaped = ranked
+            .iter()
+            .find(|c| c.rel_path == "src/escaped.rs")
+            .unwrap();
+        assert_eq!(
+            escaped.line_count, None,
+            "Stage-2 must reject symlink escaping workspace_root"
+        );
+        assert_eq!(
+            escaped.features[0], 0.0,
+            "escaped symlink body must not be read into W_full BM25"
+        );
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 //! Whole-worktree `W_decl` Stage-1 lexical + semantic shortlist for `[Repo Graph]`.
 //!
-//! Enumerates repository files (via `git ls-files -z` with a `walkdir` fallback),
+//! Enumerates repository files (via `git ls-files -z --cached --others --exclude-standard`
+//! with a `walkdir` fallback),
 //! filters out oversized (`> 512 KB`) and binary (NUL-byte) files, extracts up to
 //! 24 top-level declarations from the first `64 KB` of each source file, and caches
 //! per-file `W_decl` summaries + optional embeddings keyed by `(rel_path, mtime, size)`.
@@ -50,6 +51,85 @@ const RRF_K: f32 = 60.0;
 const EMBED_BATCH_CHUNK: usize = 128;
 
 const WALKDIR_SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv", "dist", "build"];
+
+/// Return `true` only for local in-process embedding backends (`model2vec`, `ort`)
+/// that can embed repository source files locally without sending workspace code
+/// over the network to a remote API.
+pub(crate) fn is_local_worktree_embedding_provider(client: &EmbeddingsClient) -> bool {
+    matches!(client.provider_name(), "model2vec" | "ort")
+}
+
+/// Open a workspace-relative source file strictly confined inside `workspace_root`.
+///
+/// Rejects empty, absolute, or `..`-traversing paths, symlinks anywhere beneath
+/// `workspace_root`, paths whose canonical target escapes `canonical_root`,
+/// non-regular files, and files larger than [`MAX_FILE_BYTES`], while keeping
+/// ordinary files inside symlinked system tempdirs (e.g. macOS `/var` -> `/private/var`)
+/// working seamlessly.
+pub(crate) fn open_confined_worktree_file(
+    workspace_root: &Path,
+    rel_path: &str,
+) -> Option<(File, std::fs::Metadata)> {
+    let canonical_root = workspace_root.canonicalize().ok()?;
+    let (canonical_target, pre_meta) = confined_regular_metadata(&canonical_root, rel_path)?;
+    if pre_meta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let file = File::open(&canonical_target).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    Some((file, meta))
+}
+
+fn confined_regular_metadata(
+    canonical_root: &Path,
+    rel_path: &str,
+) -> Option<(PathBuf, std::fs::Metadata)> {
+    use std::path::Component;
+
+    if rel_path.is_empty() {
+        return None;
+    }
+    let rel = Path::new(rel_path);
+    if rel.is_absolute() {
+        return None;
+    }
+
+    let mut cur = canonical_root.to_path_buf();
+    let mut saw_normal = false;
+    let mut last_meta = None;
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {},
+            Component::Normal(part) => {
+                saw_normal = true;
+                cur.push(part);
+                let sym_meta = std::fs::symlink_metadata(&cur).ok()?;
+                if sym_meta.file_type().is_symlink() {
+                    return None;
+                }
+                last_meta = Some(sym_meta);
+            },
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return None;
+            },
+        }
+    }
+    if !saw_normal {
+        return None;
+    }
+    let meta = last_meta?;
+    if !meta.is_file() {
+        return None;
+    }
+    let canonical_target = cur.canonicalize().ok()?;
+    if !canonical_target.starts_with(canonical_root) {
+        return None;
+    }
+    Some((canonical_target, meta))
+}
 
 /// A Stage-1 candidate file produced by [`WorktreeIndex::shortlist`] or
 /// [`WorktreeIndex::shortlist_with_client`].
@@ -133,6 +213,12 @@ impl WorktreeIndex {
     /// Returns the sorted list of relative paths that currently have an indexed
     /// `W_decl` summary.
     pub(crate) fn refresh(&mut self) -> Vec<String> {
+        let Ok(canonical_root) = self.root.canonicalize() else {
+            self.entries.clear();
+            self.last_refresh = RefreshStats::default();
+            return Vec::new();
+        };
+
         let (rel_paths, used_git) = enumerate_worktree_files(&self.root);
         let active_set: HashSet<&str> = rel_paths.iter().map(String::as_str).collect();
         self.entries.retain(|k, _| active_set.contains(k.as_str()));
@@ -146,17 +232,13 @@ impl WorktreeIndex {
         let mut indexed = Vec::with_capacity(rel_paths.len());
 
         for rel_path in rel_paths {
-            let abs_path = self.root.join(&rel_path);
-            let Ok(meta) = std::fs::metadata(&abs_path) else {
+            let Some((_canonical_target, meta)) =
+                confined_regular_metadata(&canonical_root, &rel_path)
+            else {
                 self.entries.remove(&rel_path);
                 stats.skipped_files += 1;
                 continue;
             };
-            if !meta.is_file() {
-                self.entries.remove(&rel_path);
-                stats.skipped_files += 1;
-                continue;
-            }
 
             let mtime = meta.modified().ok();
             let size = meta.len();
@@ -178,7 +260,7 @@ impl WorktreeIndex {
             let summary = if size > MAX_FILE_BYTES {
                 None
             } else {
-                build_file_w_decl(&abs_path, &rel_path, &mut self.interner)
+                build_file_w_decl(&self.root, &rel_path, &mut self.interner)
             };
 
             let has_summary = summary.is_some();
@@ -286,8 +368,9 @@ impl WorktreeIndex {
             return Vec::new();
         }
 
-        let query_vec = query_embedding.filter(|v| !v.is_empty());
-        if let (Some(_), Some(client)) = (query_vec, embeddings_client) {
+        let local_client = embeddings_client.filter(|c| is_local_worktree_embedding_provider(c));
+        let query_vec = local_client.and(query_embedding.filter(|v| !v.is_empty()));
+        if let (Some(_), Some(client)) = (query_vec, local_client) {
             self.populate_embeddings_with_client(&indexed_paths, client)
                 .await;
         }
@@ -377,80 +460,78 @@ impl WorktreeIndex {
                 .then_with(|| indexed_paths[a].cmp(&indexed_paths[b]))
         });
 
-        let has_matching_embeddings = query_embedding.is_some_and(|q_vec| {
-            summaries.iter().any(|s| {
-                s.embedding
-                    .as_deref()
-                    .is_some_and(|v| v.len() == q_vec.len())
-            })
-        });
-
-        if let (Some(q_vec), true) = (query_embedding, has_matching_embeddings) {
-            let mut rank_bm = vec![0usize; n];
-            for (r, &i) in idx_bm.iter().enumerate() {
-                rank_bm[i] = r;
-            }
-
-            let blink_scores: Vec<f32> = summaries
+        if let Some(q_vec) = query_embedding {
+            let blink_scores: Vec<Option<f32>> = summaries
                 .iter()
                 .map(|s| {
                     s.embedding
                         .as_deref()
-                        .map_or(0.0, |v| cosine_similarity(q_vec, v))
+                        .filter(|v| v.len() == q_vec.len())
+                        .map(|v| cosine_similarity(q_vec, v))
                 })
                 .collect();
 
-            let mut idx_bl: Vec<usize> = (0..n).collect();
-            idx_bl.sort_unstable_by(|&a, &b| {
-                blink_scores[b]
-                    .total_cmp(&blink_scores[a])
-                    .then_with(|| indexed_paths[a].cmp(&indexed_paths[b]))
-            });
+            let mut idx_bl: Vec<usize> = (0..n).filter(|&i| blink_scores[i].is_some()).collect();
 
-            let mut rank_bl = vec![0usize; n];
-            for (r, &i) in idx_bl.iter().enumerate() {
-                rank_bl[i] = r;
+            if !idx_bl.is_empty() {
+                let mut rank_bm = vec![0usize; n];
+                for (r, &i) in idx_bm.iter().enumerate() {
+                    rank_bm[i] = r;
+                }
+
+                idx_bl.sort_unstable_by(|&a, &b| {
+                    blink_scores[b]
+                        .expect("idx_bl filtered to Some")
+                        .total_cmp(&blink_scores[a].expect("idx_bl filtered to Some"))
+                        .then_with(|| indexed_paths[a].cmp(&indexed_paths[b]))
+                });
+
+                let mut rank_bl: Vec<Option<usize>> = vec![None; n];
+                for (r, &i) in idx_bl.iter().enumerate() {
+                    rank_bl[i] = Some(r);
+                }
+
+                let mut rrf_scores = vec![0.0_f32; n];
+                for i in 0..n {
+                    let bm_term = 1.0 / (RRF_K + (rank_bm[i] + 1) as f32);
+                    let bl_term = rank_bl[i].map_or(0.0, |r| 1.0 / (RRF_K + (r + 1) as f32));
+                    rrf_scores[i] = bm_term + bl_term;
+                }
+
+                // Stage-1 union: Top-(limit/2) BM25 ∪ Top-(limit/2) blink-code-16M
+                // (Top-32 ∪ Top-32 for default limit = 64), padded to `cap` by RRF.
+                let selected =
+                    select_hybrid_shortlist(&idx_bm, &idx_bl, &rrf_scores, indexed_paths, cap);
+
+                let candidates = selected
+                    .into_iter()
+                    .map(|i| ShortlistCandidate {
+                        rel_path: indexed_paths[i].clone(),
+                        bm25_w_decl: bm25_scores[i],
+                        blink_w_decl: blink_scores[i],
+                        rrf_stage1: rrf_scores[i],
+                        declarations: summaries[i].declarations.clone(),
+                    })
+                    .collect();
+
+                return (candidates, "hybrid");
             }
-
-            let mut rrf_scores = vec![0.0_f32; n];
-            for i in 0..n {
-                rrf_scores[i] = 1.0 / (RRF_K + (rank_bm[i] + 1) as f32)
-                    + 1.0 / (RRF_K + (rank_bl[i] + 1) as f32);
-            }
-
-            // Stage-1 union: Top-(limit/2) BM25 ∪ Top-(limit/2) blink-code-16M
-            // (Top-32 ∪ Top-32 for default limit = 64), padded to `cap` by RRF.
-            let selected =
-                select_hybrid_shortlist(&idx_bm, &idx_bl, &rrf_scores, indexed_paths, cap);
-
-            let candidates = selected
-                .into_iter()
-                .map(|i| ShortlistCandidate {
-                    rel_path: indexed_paths[i].clone(),
-                    bm25_w_decl: bm25_scores[i],
-                    blink_w_decl: Some(blink_scores[i]),
-                    rrf_stage1: rrf_scores[i],
-                    declarations: summaries[i].declarations.clone(),
-                })
-                .collect();
-
-            (candidates, "hybrid")
-        } else {
-            let candidates = idx_bm
-                .into_iter()
-                .take(cap)
-                .enumerate()
-                .map(|(rank, i)| ShortlistCandidate {
-                    rel_path: indexed_paths[i].clone(),
-                    bm25_w_decl: bm25_scores[i],
-                    blink_w_decl: None,
-                    rrf_stage1: 1.0 / (RRF_K + (rank + 1) as f32),
-                    declarations: summaries[i].declarations.clone(),
-                })
-                .collect();
-
-            (candidates, "bm25_only")
         }
+
+        let candidates = idx_bm
+            .into_iter()
+            .take(cap)
+            .enumerate()
+            .map(|(rank, i)| ShortlistCandidate {
+                rel_path: indexed_paths[i].clone(),
+                bm25_w_decl: bm25_scores[i],
+                blink_w_decl: None,
+                rrf_stage1: 1.0 / (RRF_K + (rank + 1) as f32),
+                declarations: summaries[i].declarations.clone(),
+            })
+            .collect();
+
+        (candidates, "bm25_only")
     }
 }
 
@@ -530,7 +611,13 @@ fn enumerate_via_git(root: &Path) -> Option<Vec<String>> {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["ls-files", "-z"])
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -597,11 +684,11 @@ fn normalize_rel_path(raw: &str) -> String {
 }
 
 fn build_file_w_decl(
-    abs_path: &Path,
+    workspace_root: &Path,
     rel_path: &str,
     interner: &mut TermInterner,
 ) -> Option<FileWDecl> {
-    let mut file = File::open(abs_path).ok()?;
+    let (mut file, _meta) = open_confined_worktree_file(workspace_root, rel_path)?;
     let mut raw_buf = Vec::with_capacity(BINARY_PROBE_BYTES);
     file.by_ref()
         .take(W_DECL_SCAN_BYTES as u64)
@@ -801,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn git_ls_files_enumerates_tracked_files_in_git_repo() {
+    fn git_ls_files_enumerates_tracked_and_untracked_non_ignored_files() {
         let dir = TempDir::new().unwrap();
         let init = Command::new("git")
             .arg("-C")
@@ -813,11 +900,35 @@ mod tests {
             return;
         }
 
+        write_file(
+            dir.path(),
+            ".gitignore",
+            b".gitignore\nignored_dir/\n*.ignored.rs\n",
+        );
         write_file(dir.path(), "src/tracked.rs", b"pub fn tracked_fn() {}\n");
         write_file(
             dir.path(),
             "src/untracked.rs",
             b"pub fn untracked_fn() {}\n",
+        );
+        write_file(
+            dir.path(),
+            "ignored_dir/skip.rs",
+            b"pub fn ignored_dir_fn() {}\n",
+        );
+        write_file(
+            dir.path(),
+            "src/secret.ignored.rs",
+            b"pub fn ignored_glob_fn() {}\n",
+        );
+
+        // Even before staging anything, a fresh `git init` repo indexes untracked non-ignored files.
+        let mut fresh_index = WorktreeIndex::new(dir.path());
+        let fresh_indexed = fresh_index.refresh();
+        assert!(fresh_index.last_refresh_stats().used_git);
+        assert_eq!(
+            fresh_indexed,
+            vec!["src/tracked.rs".to_string(), "src/untracked.rs".to_string()]
         );
 
         let add = Command::new("git")
@@ -832,7 +943,10 @@ mod tests {
         let indexed = index.refresh();
 
         assert!(index.last_refresh_stats().used_git);
-        assert_eq!(indexed, vec!["src/tracked.rs".to_string()]);
+        assert_eq!(
+            indexed,
+            vec!["src/tracked.rs".to_string(), "src/untracked.rs".to_string()]
+        );
     }
 
     #[test]
@@ -1043,7 +1157,7 @@ mod tests {
             }
 
             fn provider_name(&self) -> &str {
-                "mock"
+                "model2vec"
             }
         }
 
@@ -1083,5 +1197,112 @@ mod tests {
             .await;
         assert_eq!(second.len(), 2);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn partial_or_mismatched_embeddings_do_not_outrank_negative_cosines_or_get_some_zero() {
+        let dir = TempDir::new().unwrap();
+        // Two embedded files with negative cosine similarity (-0.8 and -0.6), zero BM25 overlap.
+        write_file(dir.path(), "src/neg_best.rs", b"pub fn alpha_fn() {}\n");
+        write_file(dir.path(), "src/neg_second.rs", b"pub fn beta_fn() {}\n");
+        // One unembedded file (simulated partial failure) with strong BM25 match.
+        write_file(
+            dir.path(),
+            "src/unembedded_bm25.rs",
+            b"pub fn lexical_target() {}\n",
+        );
+        // Two unembedded/mismatched files with zero BM25 overlap.
+        write_file(
+            dir.path(),
+            "src/unembedded_noise.rs",
+            b"pub fn gamma_fn() {}\n",
+        );
+        write_file(dir.path(), "src/dim_mismatch.rs", b"pub fn delta_fn() {}\n");
+
+        let query_vec = [1.0_f32, 0.0_f32];
+        let embed_fn = |w_decl: &str| -> Option<Vec<f32>> {
+            if w_decl.contains("neg_best.rs") {
+                Some(vec![-0.8, 0.6]) // cosine = -0.8
+            } else if w_decl.contains("neg_second.rs") {
+                Some(vec![-0.96, 0.28]) // cosine = -0.96
+            } else if w_decl.contains("dim_mismatch.rs") {
+                Some(vec![1.0, 0.0, 0.0]) // incompatible 3-d vector vs 2-d query_vec
+            } else {
+                None // partial embedding failure
+            }
+        };
+
+        // Limit = 2 -> half = 1: Top-1 BM25 (`src/unembedded_bm25.rs`) ∪ Top-1 semantic (`src/neg_best.rs`).
+        // Neither `src/unembedded_noise.rs` nor `src/dim_mismatch.rs` may steal the semantic slot with `0.0 > -0.8`!
+        let mut index = WorktreeIndex::new(dir.path());
+        let shortlist = index.shortlist("lexical_target", Some(&query_vec), Some(&embed_fn), 2);
+        assert_eq!(shortlist.len(), 2);
+
+        let bm25_winner = shortlist
+            .iter()
+            .find(|c| c.rel_path == "src/unembedded_bm25.rs")
+            .expect("unembedded BM25 winner must remain eligible via idx_bm");
+        assert_eq!(bm25_winner.blink_w_decl, None);
+
+        let semantic_winner = shortlist
+            .iter()
+            .find(|c| c.rel_path == "src/neg_best.rs")
+            .expect(
+                "negative-cosine embedded file must win idx_bl over unembedded/mismatched files",
+            );
+        assert!((semantic_winner.blink_w_decl.unwrap() - (-0.8)).abs() < 1e-5);
+
+        // If ZERO files have compatible embeddings, rank_stage1 falls back cleanly to bm25_only.
+        let mut mismatch_index = WorktreeIndex::new(dir.path());
+        let only_bad_dims = |_w_decl: &str| -> Option<Vec<f32>> { Some(vec![1.0, 2.0, 3.0]) };
+        let fallback =
+            mismatch_index.shortlist("lexical_target", Some(&query_vec), Some(&only_bad_dims), 5);
+        assert_eq!(fallback.len(), 5);
+        assert!(fallback.iter().all(|c| c.blink_w_decl.is_none()));
+        assert_eq!(fallback[0].rel_path, "src/unembedded_bm25.rs");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_confined_worktree_file_rejects_escaping_symlinks_and_parent_traversal() {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDir::new().unwrap();
+        let secret_path = outside.path().join("outside_secret.rs");
+        fs::write(&secret_path, b"pub fn leaked_outside_secret() {}\n").unwrap();
+
+        let repo = TempDir::new().unwrap();
+        write_file(repo.path(), "src/inside.rs", b"pub fn safe_inside() {}\n");
+        symlink(&secret_path, repo.path().join("src/escape_link.rs")).unwrap();
+        symlink(outside.path(), repo.path().join("escaped_dir")).unwrap();
+
+        // Ordinary workspace file (even inside macOS /var -> /private/var TempDir) succeeds.
+        assert!(open_confined_worktree_file(repo.path(), "src/inside.rs").is_some());
+
+        // Leaf symlink, directory symlink, parent traversal, and absolute path all fail.
+        assert!(open_confined_worktree_file(repo.path(), "src/escape_link.rs").is_none());
+        assert!(
+            open_confined_worktree_file(repo.path(), "escaped_dir/outside_secret.rs").is_none()
+        );
+        assert!(open_confined_worktree_file(repo.path(), "../outside_secret.rs").is_none());
+        assert!(open_confined_worktree_file(repo.path(), secret_path.to_str().unwrap()).is_none());
+
+        // Even in a git repo where a symlink is tracked by git, refresh skips it without reading outside_secret.rs.
+        if Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["init", "-q"])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(["add", "src/inside.rs", "src/escape_link.rs"])
+                .status();
+            let mut index = WorktreeIndex::new(repo.path());
+            let indexed = index.refresh();
+            assert_eq!(indexed, vec!["src/inside.rs".to_string()]);
+        }
     }
 }

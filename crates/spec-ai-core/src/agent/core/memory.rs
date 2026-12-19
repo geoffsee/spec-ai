@@ -140,7 +140,20 @@ impl AgentCore {
         );
         // Fallback when embeddings are unavailable
         let limit = memory_k as i64;
-        let messages = self.persistence.list_messages(&self.session_id, limit)?;
+        let mut messages = self.persistence.list_messages(&self.session_id, limit)?;
+        if self.profile.enable_graph && self.profile.graph_memory {
+            let mut recent_seen: HashSet<i64> = messages.iter().map(|m| m.id).collect();
+            let mut recent_graph = Vec::new();
+            self.expand_recent_graph_messages(
+                &messages,
+                &mut recent_seen,
+                graph_depth,
+                &mut recent_graph,
+            )?;
+            messages.extend(recent_graph);
+            self.append_lexical_repo_graph(query, graph_depth, &mut messages)
+                .await?;
+        }
 
         let stats = if memory_k > 0 {
             Some(MemoryRecallStats {
@@ -166,6 +179,8 @@ impl AgentCore {
         let (embedding, embedding_attempted) = embedding_state;
         let (mut context, mut seen_ids) = context_state;
         if memory_k == 0 || query.trim().is_empty() {
+            self.append_lexical_repo_graph(query, graph_depth, &mut context)
+                .await?;
             return Ok(RecallResult {
                 messages: context,
                 stats: None,
@@ -185,6 +200,8 @@ impl AgentCore {
             Ok(embeddings) => embeddings,
             Err(err) => {
                 warn!("Failed to embed recall query: {}", err);
+                self.append_lexical_repo_graph(query, graph_depth, &mut context)
+                    .await?;
                 return Ok(RecallResult {
                     messages: context,
                     stats: None,
@@ -193,6 +210,8 @@ impl AgentCore {
         };
         let Some(query_embedding) = embeddings.pop().filter(|embedding| !embedding.is_empty())
         else {
+            self.append_lexical_repo_graph(query, graph_depth, &mut context)
+                .await?;
             return Ok(RecallResult {
                 messages: context,
                 stats: Some(MemoryRecallStats {
@@ -360,67 +379,164 @@ impl AgentCore {
             })
             .collect();
 
-        let mut lines = Vec::new();
-        let mut candidates_total = 0usize;
-
         // Stage 1 -> Stage 2 worktree pipeline when a workspace root is available.
-        if let Some(workspace_root) = self.workspace_root() {
-            let (worktree_lines, worktree_total) = self
-                .collect_worktree_graph_lines(
-                    &workspace_root,
-                    query,
-                    query_embedding,
-                    &mentioned_paths,
-                    salience_on,
-                )
-                .await;
-            candidates_total = worktree_total;
-            lines = worktree_lines;
+        let (worktree_ranked, worktree_total) = if let Some(workspace_root) = self.workspace_root()
+        {
+            self.collect_worktree_candidates(
+                &workspace_root,
+                query,
+                query_embedding,
+                &mentioned_paths,
+            )
+            .await
+        } else {
+            (Vec::new(), 0)
+        };
+        let has_worktree = !worktree_ranked.is_empty();
+
+        let mut worktree_file_keys = HashSet::with_capacity(worktree_ranked.len() * 2);
+        let mut worktree_rel_paths = HashSet::with_capacity(worktree_ranked.len() * 2);
+        for cand in &worktree_ranked {
+            worktree_file_keys.insert(cand.canonical_key.clone());
+            worktree_file_keys.insert(cand.canonical_key.to_ascii_lowercase());
+            worktree_rel_paths.insert(cand.rel_path.clone());
+            worktree_rel_paths.insert(cand.rel_path.to_ascii_lowercase());
         }
 
-        // Fallback to project.db hubs when workspace root is unavailable or worktree is empty.
-        if lines.is_empty() {
-            let mut candidates: HashMap<String, (crate::persistence::GraphNode, usize, f32, bool)> =
-                HashMap::new();
-            self.collect_project_entity_candidates(&query_keys, &mut candidates);
-            self.collect_semantic_neighbor_candidates(
-                semantic_context,
-                graph_depth,
-                &query_keys,
-                &mut candidates,
-            );
-            candidates_total = candidates.len();
+        // Always collect and score project.db entity + semantic-neighbor candidates so
+        // semantic-neighbor Fact/Concept/Entity nodes and non-duplicate File/Symbol hubs
+        // compete fairly alongside Stage-2 worktree candidates for the 6 [Repo Graph] slots.
+        let mut db_candidates: HashMap<String, DbCandidateEntry> = HashMap::new();
+        self.collect_project_entity_candidates(&query_keys, &mut db_candidates);
+        self.collect_semantic_neighbor_candidates(
+            semantic_context,
+            graph_depth,
+            &query_keys,
+            &mut db_candidates,
+        );
 
-            let db_inputs: Vec<(String, crate::persistence::GraphNode, bool)> = candidates
-                .into_iter()
-                .map(|(key, (node, _hop, _weight, matched))| (key, node, matched))
-                .collect();
+        let db_inputs: Vec<salience_rerank::DbCandidateInput> = db_candidates
+            .into_iter()
+            .map(|(key, entry)| salience_rerank::DbCandidateInput {
+                key,
+                node: entry.node,
+                matched: entry.matched,
+                from_semantic_neighbor: entry.from_semantic_neighbor,
+                hop: entry.hop,
+                edge_weight: entry.weight,
+            })
+            .collect();
 
-            let scored = {
-                let head = self
-                    .graph_salience
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                salience_rerank::score_fallback_db_candidates(query, db_inputs, &head)
-            };
-
-            let mut recalled_map = self
-                .recalled_graph_hubs
+        let db_scored = if db_inputs.is_empty() {
+            Vec::new()
+        } else {
+            let head = self
+                .graph_salience
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for (score, matched, key, neighbor, feats) in scored {
-                if lines.len() >= 6 {
-                    break;
-                }
-                if neighbor.label != "File" && !matched && score < 0.55 {
-                    continue;
-                }
-                if salience_on {
-                    recalled_map.insert(key, feats);
-                }
-                lines.push(format_compact_hub_line(&neighbor, &self.session_id));
+            salience_rerank::score_db_candidates(query, db_inputs, &head)
+        };
+
+        let db_file_nodes = if has_worktree {
+            self.load_db_file_node_map()
+        } else {
+            HashMap::new()
+        };
+
+        struct MergedHubCandidate {
+            score: f32,
+            key: String,
+            features: [f32; crate::neocortex::SALIENCE_DIM],
+            line: String,
+        }
+
+        let mut primary_pool: Vec<MergedHubCandidate> =
+            Vec::with_capacity(worktree_ranked.len() + 8);
+        let mut backfill_pool: Vec<MergedHubCandidate> = Vec::new();
+
+        for cand in worktree_ranked {
+            let line = db_file_nodes.get(&cand.rel_path).map_or_else(
+                || format_worktree_hub_line(&cand),
+                |db_node| {
+                    format_compact_hub_line_with_fallback_symbols(
+                        db_node,
+                        &self.session_id,
+                        &cand.declarations,
+                    )
+                },
+            );
+            primary_pool.push(MergedHubCandidate {
+                score: cand.score,
+                key: cand.canonical_key,
+                features: cand.features,
+                line,
+            });
+        }
+
+        let mut non_dup_db_total = 0usize;
+        for db_cand in db_scored {
+            let is_dup_worktree_file = db_cand.node.label == "File" && {
+                let norm_name = db_cand
+                    .node
+                    .properties
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|n| n.replace('\\', "/").trim_start_matches("./").to_string());
+                worktree_file_keys.contains(&db_cand.key)
+                    || worktree_file_keys.contains(&db_cand.key.to_ascii_lowercase())
+                    || norm_name.as_deref().is_some_and(|n| {
+                        worktree_rel_paths.contains(n)
+                            || worktree_rel_paths.contains(&n.to_ascii_lowercase())
+                    })
+            };
+            if is_dup_worktree_file {
+                continue;
+            }
+            non_dup_db_total += 1;
+
+            if db_cand.node.label != "File"
+                && !db_cand.matched
+                && !db_cand.from_semantic_neighbor
+                && db_cand.score < 0.55
+            {
+                continue;
+            }
+
+            let merged = MergedHubCandidate {
+                score: db_cand.score,
+                key: db_cand.key,
+                features: db_cand.features,
+                line: format_compact_hub_line(&db_cand.node, &self.session_id),
+            };
+
+            if has_worktree
+                && !db_cand.matched
+                && !db_cand.from_semantic_neighbor
+                && !db_cand.has_lexical_hit
+            {
+                backfill_pool.push(merged);
+            } else {
+                primary_pool.push(merged);
             }
         }
+
+        let candidates_total = worktree_total + non_dup_db_total;
+
+        primary_pool.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
+        backfill_pool.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.key.cmp(&b.key)));
+
+        let mut lines = Vec::with_capacity(6);
+        let mut recalled_map = self
+            .recalled_graph_hubs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for item in primary_pool.into_iter().chain(backfill_pool).take(6) {
+            if salience_on {
+                recalled_map.insert(item.key, item.features);
+            }
+            lines.push(item.line);
+        }
+        drop(recalled_map);
 
         if !lines.is_empty() {
             let graph_content = format!(
@@ -467,6 +583,29 @@ impl AgentCore {
         Ok(())
     }
 
+    async fn append_lexical_repo_graph(
+        &self,
+        query: &str,
+        graph_depth: usize,
+        context: &mut Vec<Message>,
+    ) -> Result<()> {
+        if !self.profile.enable_graph || !self.profile.graph_memory || query.trim().is_empty() {
+            return Ok(());
+        }
+        let mut graph_expanded = Vec::new();
+        self.expand_semantic_graph_messages(query, None, &[], graph_depth, &mut graph_expanded)
+            .await?;
+        if !graph_expanded.is_empty() {
+            spec_ai_otel::instrument::record_counter(
+                "agent.memory.graph_expand",
+                graph_expanded.len() as u64,
+                &[spec_ai_otel::KeyValue::new("outcome", "expanded")],
+            );
+            context.extend(graph_expanded);
+        }
+        Ok(())
+    }
+
     async fn resolve_turn1_query_embedding(
         &self,
         query: &str,
@@ -481,18 +620,26 @@ impl AgentCore {
             return None;
         }
         let client = self.embeddings_client.as_ref()?;
+        if !worktree_index::is_local_worktree_embedding_provider(client) {
+            return None;
+        }
         let mut vecs = client.embed_batch(&[query]).await.ok()?;
         vecs.pop().filter(|v| !v.is_empty())
     }
 
-    async fn collect_worktree_graph_lines(
+    async fn collect_worktree_candidates(
         &self,
         workspace_root: &Path,
         query: &str,
         query_embedding: Option<&[f32]>,
         mentioned_paths: &HashSet<String>,
-        salience_on: bool,
-    ) -> (Vec<String>, usize) {
+    ) -> (Vec<salience_rerank::Stage2WorktreeCandidate>, usize) {
+        let local_worktree_client = self
+            .embeddings_client
+            .as_ref()
+            .filter(|c| worktree_index::is_local_worktree_embedding_provider(c));
+        let local_query_embedding = local_worktree_client.and(query_embedding);
+
         let shortlist = {
             let mut guard = self.worktree_index.lock().await;
             let needs_init = guard
@@ -506,8 +653,8 @@ impl AgentCore {
                 .expect("worktree index initialized")
                 .shortlist_with_client(
                     query,
-                    query_embedding,
-                    self.embeddings_client.as_ref(),
+                    local_query_embedding,
+                    local_worktree_client,
                     worktree_index::DEFAULT_SHORTLIST_LIMIT,
                 )
                 .await
@@ -525,8 +672,8 @@ impl AgentCore {
         let ranked = salience_rerank::rank_stage2_worktree_shortlist(
             workspace_root,
             query,
-            query_embedding,
-            self.embeddings_client.as_ref(),
+            local_query_embedding,
+            local_worktree_client,
             &shortlist,
             mentioned_paths,
             git_history.as_ref(),
@@ -534,30 +681,7 @@ impl AgentCore {
         )
         .await;
 
-        let db_file_nodes = self.load_db_file_node_map();
-        let mut recalled_map = self
-            .recalled_graph_hubs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut lines = Vec::with_capacity(6);
-        for cand in ranked.into_iter().take(6) {
-            if salience_on {
-                recalled_map.insert(cand.canonical_key.clone(), cand.features);
-            }
-            let line = db_file_nodes.get(&cand.rel_path).map_or_else(
-                || format_worktree_hub_line(&cand),
-                |db_node| {
-                    format_compact_hub_line_with_fallback_symbols(
-                        db_node,
-                        &self.session_id,
-                        &cand.declarations,
-                    )
-                },
-            );
-            lines.push(line);
-        }
-
-        (lines, candidates_total)
+        (ranked, candidates_total)
     }
 
     fn load_db_file_node_map(&self) -> HashMap<String, crate::persistence::GraphNode> {
@@ -582,7 +706,7 @@ impl AgentCore {
     fn collect_project_entity_candidates(
         &self,
         query_keys: &HashSet<String>,
-        candidates: &mut HashMap<String, (crate::persistence::GraphNode, usize, f32, bool)>,
+        candidates: &mut HashMap<String, DbCandidateEntry>,
     ) {
         // Query `File` hubs with a dedicated budget so high-volume `Command`,
         // `ErrorCode`, `URL`, or `Symbol` entities cannot evict them inside LIMIT 80.
@@ -630,7 +754,7 @@ impl AgentCore {
         semantic_context: &[Message],
         graph_depth: usize,
         query_keys: &HashSet<String>,
-        candidates: &mut HashMap<String, (crate::persistence::GraphNode, usize, f32, bool)>,
+        candidates: &mut HashMap<String, DbCandidateEntry>,
     ) {
         if semantic_context.is_empty() {
             return;
@@ -671,9 +795,22 @@ impl AgentCore {
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("node:{}", neighbor.id));
                 let matched = query_keys.contains(&key);
+                let clean_weight = if weight.is_finite() { weight } else { 0.0 };
                 candidates
                     .entry(key)
-                    .or_insert((neighbor, hop, weight, matched));
+                    .and_modify(|existing| {
+                        existing.from_semantic_neighbor = true;
+                        existing.matched |= matched;
+                        existing.hop = existing.hop.min(hop);
+                        existing.weight = existing.weight.max(clean_weight);
+                    })
+                    .or_insert(DbCandidateEntry {
+                        node: neighbor,
+                        hop,
+                        weight: clean_weight,
+                        matched,
+                        from_semantic_neighbor: true,
+                    });
             }
         }
     }
@@ -1030,10 +1167,18 @@ impl AgentCore {
     }
 }
 
+struct DbCandidateEntry {
+    node: crate::persistence::GraphNode,
+    hop: usize,
+    weight: f32,
+    matched: bool,
+    from_semantic_neighbor: bool,
+}
+
 fn insert_project_entity_candidates(
     nodes: Vec<crate::persistence::GraphNode>,
     query_keys: &HashSet<String>,
-    candidates: &mut HashMap<String, (crate::persistence::GraphNode, usize, f32, bool)>,
+    candidates: &mut HashMap<String, DbCandidateEntry>,
 ) {
     for node in nodes {
         let Some(key) = node
@@ -1049,9 +1194,13 @@ fn insert_project_entity_candidates(
             continue;
         }
         let (hop, weight) = if matched { (1, 1.0) } else { (2, 0.7) };
-        candidates
-            .entry(key)
-            .or_insert((node, hop, weight, matched));
+        candidates.entry(key).or_insert(DbCandidateEntry {
+            node,
+            hop,
+            weight,
+            matched,
+            from_semantic_neighbor: false,
+        });
     }
 }
 
@@ -1437,6 +1586,434 @@ mod compact_recall_tests {
             hub_lines[0].contains("TokenBucketLimiter"),
             "expected extracted declarations in worktree hub line, got: {}",
             hub_lines[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn turn2_plus_runs_lexical_repo_graph_without_embeddings_or_on_embed_failure_and_respects_compaction()
+     {
+        use crate::embeddings::EmbeddingsService;
+        use async_trait::async_trait;
+
+        struct FailingEmbeddingsService;
+        #[async_trait]
+        impl EmbeddingsService for FailingEmbeddingsService {
+            async fn create_embeddings(
+                &self,
+                _model: &str,
+                _inputs: Vec<String>,
+            ) -> Result<Vec<Vec<f32>>> {
+                anyhow::bail!("simulated embedding provider outage")
+            }
+
+            fn provider_name(&self) -> &str {
+                "model2vec"
+            }
+        }
+
+        struct EmptyVectorEmbeddingsService;
+        #[async_trait]
+        impl EmbeddingsService for EmptyVectorEmbeddingsService {
+            async fn create_embeddings(
+                &self,
+                _model: &str,
+                inputs: Vec<String>,
+            ) -> Result<Vec<Vec<f32>>> {
+                Ok(vec![Vec::new(); inputs.len()])
+            }
+
+            fn provider_name(&self) -> &str {
+                "model2vec"
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo_root = dir.path().join("repo");
+        std::fs::create_dir_all(repo_root.join("src")).unwrap();
+        std::fs::write(
+            repo_root.join("src/circuit_breaker.rs"),
+            "pub struct CircuitBreaker;\npub fn trip_breaker() {}\n",
+        )
+        .unwrap();
+
+        let db_path = dir.path().join("turn2_lexical.duckdb");
+        let mut agent = build_graph_test_agent(&db_path, "sess-turn2", true, true);
+        agent.set_working_dir(Some(repo_root.clone()));
+
+        // Seed Turn-1 messages so Turn-2+ takes the non-empty history paths.
+        agent
+            .store_message(MessageRole::User, "Hello on turn 1")
+            .await
+            .unwrap();
+        agent
+            .store_message(MessageRole::Assistant, "Hi there")
+            .await
+            .unwrap();
+
+        // 1. `embeddings_client == None` on Turn 2+
+        let recall_none = agent
+            .recall_memories("Inspect trip_breaker in CircuitBreaker")
+            .await
+            .unwrap();
+        assert!(
+            recall_none
+                .messages
+                .iter()
+                .any(|m| m.content.contains("[Repo Graph")
+                    && m.content.contains("src/circuit_breaker.rs")),
+            "expected Turn-2+ lexical [Repo Graph] without embeddings client, got: {:?}",
+            recall_none.messages
+        );
+
+        // 2. `embeddings_client` errors on Turn 2+
+        agent.embeddings_client = Some(EmbeddingsClient::with_service(
+            "local-fail",
+            Arc::new(FailingEmbeddingsService),
+        ));
+        let recall_err = agent
+            .recall_memories("Inspect trip_breaker in CircuitBreaker")
+            .await
+            .unwrap();
+        assert!(
+            recall_err
+                .messages
+                .iter()
+                .any(|m| m.content.contains("[Repo Graph")
+                    && m.content.contains("src/circuit_breaker.rs")),
+            "expected Turn-2+ lexical [Repo Graph] on embedding error, got: {:?}",
+            recall_err.messages
+        );
+
+        // 3. `embeddings_client` returns an empty vector on Turn 2+
+        agent.embeddings_client = Some(EmbeddingsClient::with_service(
+            "local-empty",
+            Arc::new(EmptyVectorEmbeddingsService),
+        ));
+        let recall_empty_vec = agent
+            .recall_memories("Inspect trip_breaker in CircuitBreaker")
+            .await
+            .unwrap();
+        assert!(
+            recall_empty_vec
+                .messages
+                .iter()
+                .any(|m| m.content.contains("[Repo Graph")
+                    && m.content.contains("src/circuit_breaker.rs")),
+            "expected Turn-2+ lexical [Repo Graph] on empty query embedding, got: {:?}",
+            recall_empty_vec.messages
+        );
+
+        // 4. Compaction guard preserved: once compacted, recall returns compaction summary without re-entering graph recall.
+        let compaction = crate::persistence::compactions::CompactionRecord::new(
+            "sess-turn2",
+            "Compacted summary of turn 1.",
+        );
+        agent.persistence.insert_compaction(&compaction).unwrap();
+        let recall_compacted = agent
+            .recall_memories("Inspect trip_breaker in CircuitBreaker")
+            .await
+            .unwrap();
+        assert!(
+            recall_compacted
+                .messages
+                .iter()
+                .all(|m| !m.content.contains("[Repo Graph")),
+            "compaction guard must prevent graph recall re-entry after compaction"
+        );
+    }
+
+    #[tokio::test]
+    async fn merges_worktree_shortlist_with_semantic_neighbor_facts_and_matched_db_hubs_without_duplicates()
+     {
+        use crate::embeddings::EmbeddingsService;
+        use async_trait::async_trait;
+
+        struct LocalSemanticService;
+        #[async_trait]
+        impl EmbeddingsService for LocalSemanticService {
+            async fn create_embeddings(
+                &self,
+                _model: &str,
+                inputs: Vec<String>,
+            ) -> Result<Vec<Vec<f32>>> {
+                Ok(inputs
+                    .into_iter()
+                    .map(|text| {
+                        let lower = text.to_ascii_lowercase();
+                        if lower.contains("lease") || lower.contains("fencing") {
+                            vec![1.0, 0.0]
+                        } else {
+                            vec![0.0, 1.0]
+                        }
+                    })
+                    .collect())
+            }
+
+            fn provider_name(&self) -> &str {
+                "model2vec"
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo_root = dir.path().join("repo");
+        std::fs::create_dir_all(repo_root.join("src")).unwrap();
+        for i in 0..7 {
+            std::fs::write(
+                repo_root.join(format!("src/filler_{i}.rs")),
+                format!("pub fn unrelated_filler_{i}() -> usize {{ {i} }}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            repo_root.join("src/lease_manager.rs"),
+            "pub struct LeaseManager;\npub fn renew_lease() {}\n",
+        )
+        .unwrap();
+
+        let db_path = dir.path().join("merged_graph.duckdb");
+        let prior = Persistence::new(&db_path).expect("prior persistence");
+        // Duplicate File hub that ALSO exists in the worktree -> should decorate once, never appear twice.
+        prior
+            .upsert_canonical_graph_node(
+                "sess-prior",
+                NodeType::Entity,
+                "File",
+                "file:src/lease_manager.rs",
+                &json!({
+                    "name": "src/lease_manager.rs",
+                    "type": "File",
+                    "touch_count": 6,
+                    "symbols": ["struct LeaseManager", "fn renew_lease"],
+                }),
+                None,
+            )
+            .unwrap();
+        // Explicitly matched File hub absent from the current worktree checkout.
+        prior
+            .upsert_canonical_graph_node(
+                "sess-prior",
+                NodeType::Entity,
+                "File",
+                "file:src/archived_fencing.rs",
+                &json!({
+                    "name": "src/archived_fencing.rs",
+                    "type": "File",
+                    "touch_count": 4,
+                    "symbols": ["struct ArchivedFencingToken"],
+                }),
+                None,
+            )
+            .unwrap();
+        drop(prior);
+
+        let mut agent = build_graph_test_agent(&db_path, "sess-merge", true, true);
+        agent.set_working_dir(Some(repo_root));
+        agent.embeddings_client = Some(EmbeddingsClient::with_service(
+            "blink-local",
+            Arc::new(LocalSemanticService),
+        ));
+
+        // Seed an earlier message that will be semantically recalled on Turn 2+ (outside RECENT_CONTEXT = 2),
+        // and attach a semantic-neighbor Fact node to its Message graph node.
+        let older_msg_id = agent
+            .store_message(
+                MessageRole::User,
+                "We enforce monotonic lease fencing tokens across failovers.",
+            )
+            .await
+            .unwrap();
+        let fact_node_id = agent
+            .persistence
+            .insert_graph_node(
+                "sess-merge",
+                NodeType::Fact,
+                "ArchitectureFact",
+                &json!({
+                    "name": "MonotonicFencingInvariant",
+                    "canonical_key": "fact:monotonic_fencing_invariant",
+                    "summary": "Fencing tokens increase monotonically on every lease acquisition",
+                }),
+                None,
+            )
+            .unwrap();
+        let msg_nodes = agent
+            .persistence
+            .list_project_graph_nodes(Some(NodeType::Message), Some(20))
+            .unwrap();
+        let older_msg_node = msg_nodes
+            .into_iter()
+            .find(|n| n.properties["message_id"].as_i64() == Some(older_msg_id))
+            .expect("message graph node created");
+        agent
+            .persistence
+            .insert_graph_edge(
+                "sess-merge",
+                older_msg_node.id,
+                fact_node_id,
+                EdgeType::RelatesTo,
+                Some("states_fact"),
+                None,
+                0.95,
+            )
+            .unwrap();
+
+        // Add enough recent filler messages (> graph_depth = 2 FollowsFrom hops) so
+        // `older_msg_id` is recalled via vector search into `semantic_context`.
+        for turn in 0..4 {
+            agent
+                .store_message(MessageRole::User, &format!("Unrelated recent ping {turn}"))
+                .await
+                .unwrap();
+            agent
+                .store_message(
+                    MessageRole::Assistant,
+                    &format!("Unrelated recent pong {turn}"),
+                )
+                .await
+                .unwrap();
+        }
+
+        let recalled = agent
+            .recall_memories("Check lease fencing in `src/archived_fencing.rs` and `LeaseManager`")
+            .await
+            .unwrap();
+
+        let repo_graph_msg = recalled
+            .messages
+            .iter()
+            .find(|m| m.content.contains("[Repo Graph"))
+            .expect("expected [Repo Graph] message");
+        let graph_text = &repo_graph_msg.content;
+
+        // 1. Worktree file `src/lease_manager.rs` is decorated from project.db and NOT duplicated.
+        let lease_mentions = graph_text
+            .lines()
+            .filter(|line| line.contains("src/lease_manager.rs"))
+            .count();
+        assert_eq!(
+            lease_mentions, 1,
+            "duplicate File hub must appear at most once, got:\n{graph_text}"
+        );
+        assert!(
+            graph_text.contains("touched 6x, prior session"),
+            "worktree File hub should preserve project.db decoration, got:\n{graph_text}"
+        );
+
+        // 2. Explicitly matched `src/archived_fencing.rs` (absent from checkout) is preserved!
+        assert!(
+            graph_text.contains("src/archived_fencing.rs"),
+            "explicitly matched project.db File hub absent from checkout must survive non-empty worktree shortlist, got:\n{graph_text}"
+        );
+
+        // 3. Semantic-neighbor `Fact` node `MonotonicFencingInvariant` competes and survives!
+        assert!(
+            graph_text.contains("MonotonicFencingInvariant"),
+            "semantic-neighbor Fact node must compete and survive alongside non-empty worktree shortlist, got:\n{graph_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_openai_embeddings_provider_receives_zero_worktree_file_body_calls() {
+        use crate::embeddings::EmbeddingsService;
+        use async_trait::async_trait;
+
+        struct InspectingOpenAiEmbeddings {
+            recorded_inputs: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl EmbeddingsService for InspectingOpenAiEmbeddings {
+            async fn create_embeddings(
+                &self,
+                _model: &str,
+                inputs: Vec<String>,
+            ) -> Result<Vec<Vec<f32>>> {
+                self.recorded_inputs
+                    .lock()
+                    .unwrap()
+                    .extend(inputs.iter().cloned());
+                Ok(vec![vec![1.0, 0.0]; inputs.len()])
+            }
+
+            fn provider_name(&self) -> &str {
+                "openai"
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo_root = dir.path().join("repo");
+        std::fs::create_dir_all(repo_root.join("src")).unwrap();
+        std::fs::write(
+            repo_root.join("src/vault_credentials.rs"),
+            "pub struct VaultSigner;\npub fn TOP_SECRET_WORKTREE_MARKER() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_root.join("src/other.rs"),
+            "pub fn PUBLIC_WORKTREE_HELPER() {}\n",
+        )
+        .unwrap();
+
+        let recorded_inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let remote_client = EmbeddingsClient::with_service(
+            "text-embedding-3-small",
+            Arc::new(InspectingOpenAiEmbeddings {
+                recorded_inputs: Arc::clone(&recorded_inputs),
+            }),
+        );
+
+        let db_path = dir.path().join("remote_gate.duckdb");
+        let mut agent = build_graph_test_agent(&db_path, "sess-remote-gate", true, true);
+        agent.set_working_dir(Some(repo_root));
+        agent.embeddings_client = Some(remote_client);
+
+        // Turn 1: zero remote embedding calls at all, while lexical [Repo Graph] still works locally!
+        let turn1 = agent
+            .recall_memories("Inspect VaultSigner")
+            .await
+            .expect("turn-1 recall");
+        assert_eq!(turn1.messages.len(), 1);
+        assert!(
+            turn1.messages[0]
+                .content
+                .contains("src/vault_credentials.rs")
+        );
+        assert!(
+            recorded_inputs.lock().unwrap().is_empty(),
+            "Turn-1 [Repo Graph] must make zero remote 'openai' embedding calls"
+        );
+
+        // Turn 2+: remote provider may embed conversation messages and the user query for session
+        // memory recall, but must NEVER receive any worktree file body or W_decl summary!
+        agent
+            .store_message(MessageRole::User, "Earlier conversation message")
+            .await
+            .unwrap();
+        agent
+            .store_message(MessageRole::Assistant, "Earlier assistant reply")
+            .await
+            .unwrap();
+        recorded_inputs.lock().unwrap().clear();
+
+        let turn2_query = "Explain VaultSigner usage";
+        let turn2 = agent
+            .recall_memories(turn2_query)
+            .await
+            .expect("turn-2 recall");
+        assert!(
+            turn2
+                .messages
+                .iter()
+                .any(|m| m.content.contains("[Repo Graph")
+                    && m.content.contains("src/vault_credentials.rs")),
+            "Turn-2+ [Repo Graph] should still rank worktree locally with remote embeddings configured"
+        );
+
+        let sent = recorded_inputs.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            vec![turn2_query.to_string()],
+            "remote 'openai' provider must only embed the user recall query, never worktree W_decl or W_full files: {sent:?}"
         );
     }
 }

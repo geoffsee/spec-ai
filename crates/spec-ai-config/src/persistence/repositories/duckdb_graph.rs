@@ -249,6 +249,17 @@ impl GraphRepository for DuckDBGraphRepository {
             .map(|nodes| nodes.into_iter().map(from_kg_node).collect())
     }
 
+    async fn list_project_graph_nodes_by_labels(
+        &self,
+        node_type: Option<NodeType>,
+        labels: &[&str],
+        limit: Option<i64>,
+    ) -> Result<Vec<GraphNode>> {
+        self.kg_store
+            .list_project_graph_nodes_by_labels(node_type, labels, limit)
+            .map(|nodes| nodes.into_iter().map(from_kg_node).collect())
+    }
+
     async fn traverse_project_neighbors(
         &self,
         node_id: i64,

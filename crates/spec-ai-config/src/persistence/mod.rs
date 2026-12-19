@@ -856,6 +856,32 @@ impl Persistence {
         }
     }
 
+    /// List graph nodes across all sessions in the project database filtered by labels.
+    pub fn list_project_graph_nodes_by_labels(
+        &self,
+        node_type: Option<spec_ai_knowledge_graph::NodeType>,
+        labels: &[&str],
+        limit: Option<i64>,
+    ) -> anyhow::Result<Vec<GraphNode>> {
+        let rt = tokio::runtime::Handle::try_current().ok();
+        match rt {
+            Some(handle) => block_on_handle(
+                &handle,
+                self.backend
+                    .graph_repository()
+                    .list_project_graph_nodes_by_labels(node_type, labels, limit),
+            ),
+            None => {
+                let rt = tokio::runtime::Runtime::new()?;
+                rt.block_on(
+                    self.backend
+                        .graph_repository()
+                        .list_project_graph_nodes_by_labels(node_type, labels, limit),
+                )
+            },
+        }
+    }
+
     /// Traverse project-wide neighbors returning `(node, hop_depth, edge_weight)`.
     pub fn traverse_project_neighbors(
         &self,

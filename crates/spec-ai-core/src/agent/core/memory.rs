@@ -54,11 +54,27 @@ impl AgentCore {
             .persistence
             .list_messages(&self.session_id, RECENT_CONTEXT)?;
 
-        // Optimization: Skip semantic recall for very new sessions (first interaction only)
-        // This saves embedding generation time when there's insufficient history
+        // Optimization: Skip current-session semantic message recall for very new
+        // sessions (first interaction only) to avoid redundant embedding calls when
+        // there is no current-session history yet. When graph memory is enabled,
+        // still run compact `[Repo Graph]` recall against existing `project.db` hubs
+        // so Turn-1 receives cross-session workspace knowledge.
         if self.conversation_history.is_empty() && recent_messages.is_empty() {
+            let mut messages = Vec::new();
+            if self.profile.enable_graph && self.profile.graph_memory {
+                let mut graph_expanded = Vec::new();
+                self.expand_semantic_graph_messages(query, &[], graph_depth, &mut graph_expanded)?;
+                if !graph_expanded.is_empty() {
+                    spec_ai_otel::instrument::record_counter(
+                        "agent.memory.graph_expand",
+                        graph_expanded.len() as u64,
+                        &[spec_ai_otel::KeyValue::new("outcome", "expanded")],
+                    );
+                    messages.extend(graph_expanded);
+                }
+            }
             return Ok(RecallResult {
-                messages: Vec::new(),
+                messages,
                 stats: Some(MemoryRecallStats {
                     strategy: MemoryRecallStrategy::RecentContext {
                         limit: RECENT_CONTEXT as usize,
@@ -448,29 +464,44 @@ impl AgentCore {
         query_keys: &HashSet<String>,
         candidates: &mut HashMap<String, (crate::persistence::GraphNode, usize, f32, bool)>,
     ) {
-        let Ok(project_entities) = self
-            .persistence
-            .list_project_graph_nodes(Some(NodeType::Entity), Some(80))
-        else {
-            return;
-        };
-        for node in project_entities {
-            let Some(key) = node
-                .properties
-                .get("canonical_key")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            let matched = query_keys.contains(&key);
-            if !matched && !matches!(node.label.as_str(), "File" | "Symbol") {
-                continue;
-            }
-            let (hop, weight) = if matched { (1, 1.0) } else { (2, 0.7) };
-            candidates
-                .entry(key)
-                .or_insert((node, hop, weight, matched));
+        // Query `File` hubs with a dedicated budget so high-volume `Command`,
+        // `ErrorCode`, `URL`, or `Symbol` entities cannot evict them inside LIMIT 80.
+        if let Ok(file_nodes) = self.persistence.list_project_graph_nodes_by_labels(
+            Some(NodeType::Entity),
+            &["File"],
+            Some(80),
+        ) {
+            insert_project_entity_candidates(file_nodes, query_keys, candidates);
+        }
+
+        if let Ok(symbol_nodes) = self.persistence.list_project_graph_nodes_by_labels(
+            Some(NodeType::Entity),
+            &["Symbol"],
+            Some(40),
+        ) {
+            insert_project_entity_candidates(symbol_nodes, query_keys, candidates);
+        }
+
+        // Only query non-File/Symbol entity labels when the query itself explicitly
+        // references one (e.g. an error code, command, or URL).
+        let mut extra_labels = Vec::new();
+        if query_keys.iter().any(|k| k.starts_with("errorcode:")) {
+            extra_labels.push("ErrorCode");
+        }
+        if query_keys.iter().any(|k| k.starts_with("command:")) {
+            extra_labels.push("Command");
+        }
+        if query_keys.iter().any(|k| k.starts_with("url:")) {
+            extra_labels.push("URL");
+        }
+        if !extra_labels.is_empty()
+            && let Ok(other_nodes) = self.persistence.list_project_graph_nodes_by_labels(
+                Some(NodeType::Entity),
+                &extra_labels,
+                Some(40),
+            )
+        {
+            insert_project_entity_candidates(other_nodes, query_keys, candidates);
         }
     }
 
@@ -879,6 +910,31 @@ impl AgentCore {
     }
 }
 
+fn insert_project_entity_candidates(
+    nodes: Vec<crate::persistence::GraphNode>,
+    query_keys: &HashSet<String>,
+    candidates: &mut HashMap<String, (crate::persistence::GraphNode, usize, f32, bool)>,
+) {
+    for node in nodes {
+        let Some(key) = node
+            .properties
+            .get("canonical_key")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let matched = query_keys.contains(&key);
+        if !matched && !matches!(node.label.as_str(), "File" | "Symbol") {
+            continue;
+        }
+        let (hop, weight) = if matched { (1, 1.0) } else { (2, 0.7) };
+        candidates
+            .entry(key)
+            .or_insert((node, hop, weight, matched));
+    }
+}
+
 fn build_salience_features(
     node: &crate::persistence::GraphNode,
     hop: usize,
@@ -1058,5 +1114,180 @@ mod compact_recall_tests {
         let s_file = heuristic_hub_score(&file_node, 1, 1.0, true, true, 0.5);
         let s_other = heuristic_hub_score(&other_node, 2, 0.5, false, false, 0.5);
         assert!(s_file > s_other, "expected {s_file} > {s_other}");
+    }
+
+    fn build_graph_test_agent(
+        db_path: &std::path::Path,
+        session_id: &str,
+        enable_graph: bool,
+        graph_memory: bool,
+    ) -> AgentCore {
+        let persistence = Persistence::new(db_path).expect("persistence");
+        let profile = AgentProfile {
+            prompt: Some("You are a helpful assistant.".to_string()),
+            memory_k: 5,
+            enable_graph,
+            graph_memory,
+            auto_graph: enable_graph,
+            graph_depth: 2,
+            graph_weight: 0.5,
+            ..Default::default()
+        };
+        let provider = Arc::new(crate::agent::providers::MockProvider::new("ok"));
+        let tool_registry = Arc::new(crate::tools::ToolRegistry::new());
+        let policy_engine = Arc::new(PolicyEngine::new());
+        AgentCore::new(
+            profile,
+            provider,
+            None,
+            persistence,
+            session_id.to_string(),
+            Some(session_id.to_string()),
+            tool_registry,
+            policy_engine,
+            false,
+            Vec::new(),
+        )
+    }
+
+    #[tokio::test]
+    async fn turn1_fresh_session_recalls_prior_session_repo_graph_hubs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("project.duckdb");
+
+        // Pre-populate project.db from a prior session
+        let prior = Persistence::new(&db_path).expect("prior persistence");
+        prior
+            .upsert_canonical_graph_node(
+                "sess-prior",
+                NodeType::Entity,
+                "File",
+                "file:src/policy.rs",
+                &json!({
+                    "name": "src/policy.rs",
+                    "type": "File",
+                    "line_count": 140,
+                    "symbols": ["struct PolicyEngine", "fn from_dsl"],
+                }),
+                None,
+            )
+            .expect("upsert prior file hub");
+        drop(prior);
+
+        // Fresh session with zero messages and empty conversation_history
+        let agent = build_graph_test_agent(&db_path, "sess-fresh-turn1", true, true);
+        let recalled = agent
+            .recall_memories("Inspect `src/policy.rs` and explain `PolicyEngine`")
+            .await
+            .expect("turn-1 recall");
+
+        assert_eq!(recalled.messages.len(), 1);
+        let msg = &recalled.messages[0];
+        assert_eq!(msg.role, MessageRole::System);
+        assert!(
+            msg.content.contains("[Repo Graph"),
+            "expected [Repo Graph] header, got: {}",
+            msg.content
+        );
+        assert!(
+            msg.content.contains("src/policy.rs"),
+            "expected prior session File hub in Turn-1 recall, got: {}",
+            msg.content
+        );
+        assert!(
+            msg.content.contains("prior session"),
+            "expected prior session scope marker, got: {}",
+            msg.content
+        );
+    }
+
+    #[tokio::test]
+    async fn turn1_fresh_session_returns_empty_when_project_db_has_no_hubs_or_graph_disabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("empty_project.duckdb");
+
+        // Graph enabled, but project.db has no hubs yet -> empty recall
+        let agent_empty = build_graph_test_agent(&db_path, "sess-empty", true, true);
+        let recalled_empty = agent_empty
+            .recall_memories("hello world")
+            .await
+            .expect("empty recall");
+        assert!(recalled_empty.messages.is_empty());
+
+        // Populate a File hub, then test with graph_memory disabled -> empty recall
+        agent_empty
+            .persistence
+            .upsert_canonical_graph_node(
+                "sess-prior",
+                NodeType::Entity,
+                "File",
+                "file:src/lib.rs",
+                &json!({"name": "src/lib.rs", "type": "File"}),
+                None,
+            )
+            .expect("upsert file hub");
+        drop(agent_empty);
+
+        let agent_disabled = build_graph_test_agent(&db_path, "sess-disabled", true, false);
+        let recalled_disabled = agent_disabled
+            .recall_memories("Check `src/lib.rs`")
+            .await
+            .expect("disabled recall");
+        assert!(recalled_disabled.messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn turn1_repo_graph_resists_limit_80_entity_dilution() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("dilution.duckdb");
+
+        let prior = Persistence::new(&db_path).expect("prior persistence");
+        prior
+            .upsert_canonical_graph_node(
+                "sess-prior",
+                NodeType::Entity,
+                "File",
+                "file:src/core_engine.rs",
+                &json!({
+                    "name": "src/core_engine.rs",
+                    "type": "File",
+                    "symbols": ["struct CoreEngine"],
+                }),
+                None,
+            )
+            .expect("upsert file hub");
+
+        // Insert >80 non-File entities after the File hub
+        for i in 0..95 {
+            let (label, prefix) = match i % 3 {
+                0 => ("Command", "command"),
+                1 => ("ErrorCode", "errorcode"),
+                _ => ("URL", "url"),
+            };
+            prior
+                .upsert_canonical_graph_node(
+                    "sess-noisy",
+                    NodeType::Entity,
+                    label,
+                    &format!("{prefix}:noise_{i}"),
+                    &json!({"name": format!("noise_{i}"), "type": label}),
+                    None,
+                )
+                .expect("upsert noisy entity");
+        }
+        drop(prior);
+
+        let agent = build_graph_test_agent(&db_path, "sess-fresh-after-noise", true, true);
+        let recalled = agent
+            .recall_memories("Explain the architecture")
+            .await
+            .expect("recall after dilution");
+
+        assert_eq!(recalled.messages.len(), 1);
+        assert!(
+            recalled.messages[0].content.contains("src/core_engine.rs"),
+            "expected File hub to survive >80 non-File entities, got: {}",
+            recalled.messages[0].content
+        );
     }
 }

@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.7.1](https://github.com/geoffsee/spec-ai/compare/v1.7.0...v1.7.1) (2026-12-19)
+
+
+### Features
+
+* **acp:** advertise terminal authMethods, add login command, and add ACP Registry assets ([#89](https://github.com/geoffsee/spec-ai/issues/89)) ([fee72a6](https://github.com/geoffsee/spec-ai/commit/fee72a6fc3ca41d0328307d83351fba0c0b8509f))
+* **memory,neocortex:** 2-stage [Repo Graph] W_decl shortlist, calibrated DenseHead&lt;10,2&gt;, and rg guard ([#94](https://github.com/geoffsee/spec-ai/issues/94)) ([dc97f93](https://github.com/geoffsee/spec-ai/commit/dc97f93a2b4e80eca017655417bab5b4637fba28))
+
 ## [1.7.0](https://github.com/geoffsee/spec-ai/compare/v1.6.0...v1.7.0) (2026-12-18)
 
 

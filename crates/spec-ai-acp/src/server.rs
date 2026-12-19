@@ -50,6 +50,11 @@ const PERMISSION_REJECT_ALWAYS: &str = "reject_always";
 pub struct AcpServerOptions {
     /// Application configuration used to build agent sessions and open project databases.
     pub config: AppConfig,
+    /// Optional explicit configuration file path used to launch this server.
+    ///
+    /// When set, advertised terminal `authMethods` pass `["login", "--config", "<path>"]`
+    /// so interactive authentication updates the same configuration file.
+    pub config_path: Option<PathBuf>,
     /// Optional agent profile name overriding `config.default_agent`.
     pub agent_name: Option<String>,
     /// Optional reasoning engine override (`llm` or `neocortex`).
@@ -65,6 +70,7 @@ pub struct AcpServerOptions {
 impl std::fmt::Debug for AcpServerOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AcpServerOptions")
+            .field("config_path", &self.config_path)
             .field("agent_name", &self.agent_name)
             .field("engine_override", &self.engine_override)
             .field("approval_override", &self.approval_override)
@@ -563,16 +569,24 @@ impl ServerState {
             .unwrap_or(false)
     }
 
-    fn auth_methods(client_capabilities: &v1::ClientCapabilities) -> Vec<v1::AuthMethod> {
+    fn auth_methods(
+        client_capabilities: &v1::ClientCapabilities,
+        config_path: Option<&Path>,
+    ) -> Vec<v1::AuthMethod> {
         if !Self::client_supports_terminal_auth(client_capabilities) {
             return Vec::new();
+        }
+        let mut args = vec!["login".to_string()];
+        if let Some(path) = config_path {
+            args.push("--config".to_string());
+            args.push(path.to_string_lossy().into_owned());
         }
         let mut meta = v1::Meta::new();
         meta.insert(
             "terminal-auth".to_string(),
             serde_json::json!({
                 "command": "spec-ai",
-                "args": ["login"],
+                "args": args,
                 "label": "Configure SpecAI in terminal",
             }),
         );
@@ -581,7 +595,7 @@ impl ServerState {
                 .description(
                     "Configure LLM provider, model, and API key for SpecAI in an interactive terminal session.",
                 )
-                .args(vec!["login".to_string()])
+                .args(args)
                 .meta(meta),
         )]
     }
@@ -2092,7 +2106,6 @@ impl AcpServer {
             .name("spec-ai")
             .on_receive_request(
                 async move |initialize: v1::InitializeRequest, responder, _cx| {
-                    let _ = &init_state;
                     let response = v1::InitializeResponse::new(
                         agent_client_protocol::schema::ProtocolVersion::V1,
                     )
@@ -2101,7 +2114,10 @@ impl AcpServer {
                             .title("SpecAI"),
                     )
                     .agent_capabilities(ServerState::capabilities())
-                    .auth_methods(ServerState::auth_methods(&initialize.client_capabilities));
+                    .auth_methods(ServerState::auth_methods(
+                        &initialize.client_capabilities,
+                        init_state.options.config_path.as_deref(),
+                    ));
                     responder.respond(response)
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -2390,25 +2406,45 @@ mod tests {
     fn initialize_auth_methods_advertises_terminal_auth_when_supported() {
         let mut caps_v1 = v1::ClientCapabilities::new();
         caps_v1.auth.terminal = true;
-        let methods = ServerState::auth_methods(&caps_v1);
+        let methods = ServerState::auth_methods(&caps_v1, None);
         assert_eq!(methods.len(), 1);
         let serialized = serde_json::to_value(&methods[0]).unwrap();
         assert_eq!(serialized["type"], "terminal");
         assert_eq!(serialized["id"], "spec-ai-terminal-login");
         assert_eq!(serialized["args"], serde_json::json!(["login"]));
         assert_eq!(serialized["_meta"]["terminal-auth"]["command"], "spec-ai");
+        assert_eq!(
+            serialized["_meta"]["terminal-auth"]["args"],
+            serde_json::json!(["login"])
+        );
 
         let mut meta = v1::Meta::new();
         meta.insert("terminal-auth".to_string(), serde_json::json!(true));
         let caps_meta = v1::ClientCapabilities::new().meta(meta);
-        let methods_meta = ServerState::auth_methods(&caps_meta);
+        let methods_meta = ServerState::auth_methods(&caps_meta, None);
         assert_eq!(methods_meta.len(), 1);
         assert_eq!(methods_meta[0].id().0.as_ref(), "spec-ai-terminal-login");
     }
 
     #[test]
+    fn initialize_auth_methods_forwards_explicit_config_path() {
+        let mut caps = v1::ClientCapabilities::new();
+        caps.auth.terminal = true;
+        let methods = ServerState::auth_methods(&caps, Some(Path::new("/tmp/custom-spec-ai.toml")));
+        assert_eq!(methods.len(), 1);
+        let serialized = serde_json::to_value(&methods[0]).unwrap();
+        let expected_args = serde_json::json!(["login", "--config", "/tmp/custom-spec-ai.toml"]);
+        assert_eq!(serialized["args"], expected_args);
+        assert_eq!(serialized["_meta"]["terminal-auth"]["args"], expected_args);
+    }
+
+    #[test]
     fn initialize_auth_methods_omits_terminal_auth_when_unsupported() {
         let caps = v1::ClientCapabilities::new();
-        assert!(ServerState::auth_methods(&caps).is_empty());
+        assert!(ServerState::auth_methods(&caps, None).is_empty());
+        assert!(
+            ServerState::auth_methods(&caps, Some(Path::new("/tmp/custom-spec-ai.toml")))
+                .is_empty()
+        );
     }
 }

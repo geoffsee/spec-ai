@@ -8,12 +8,44 @@ use spec_ai_core::agent::EngineType;
 
 const DEFAULT_CONFIG_FILENAME: &str = "spec-ai.config.toml";
 
-fn default_user_config_path() -> Result<PathBuf> {
+fn resolve_login_config_path_in(
+    explicit: Option<PathBuf>,
+    cwd: &Path,
+    home_dir: Option<&Path>,
+    env_config_path: Option<&Path>,
+) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path);
+    }
+    let local = cwd.join(DEFAULT_CONFIG_FILENAME);
+    if local.is_file() {
+        return Ok(local);
+    }
+    let home_config = home_dir.map(|home| home.join(".spec-ai").join(DEFAULT_CONFIG_FILENAME));
+    if let Some(ref home) = home_config
+        && home.is_file()
+    {
+        return Ok(home.clone());
+    }
+    if let Some(env_path) = env_config_path
+        && env_path.is_file()
+    {
+        return Ok(env_path.to_path_buf());
+    }
+    home_config.ok_or_else(|| anyhow!("Could not determine home directory for spec-ai config"))
+}
+
+fn resolve_login_config_path(config_path: Option<PathBuf>) -> Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow!("Could not determine home directory for spec-ai config"))?;
-    Ok(home.join(".spec-ai").join(DEFAULT_CONFIG_FILENAME))
+        .map(PathBuf::from);
+    let env_config = std::env::var("CONFIG_PATH").ok().map(PathBuf::from);
+    resolve_login_config_path_in(
+        config_path,
+        Path::new(""),
+        home.as_deref(),
+        env_config.as_deref(),
+    )
 }
 
 fn default_model_for_provider(provider: &str) -> &'static str {
@@ -43,7 +75,9 @@ fn prompt_with_default<R: BufRead, W: Write>(
     write!(writer, "{label} [{default}]: ")?;
     writer.flush()?;
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    if reader.read_line(&mut line)? == 0 {
+        return Err(anyhow!("Unexpected end of input while reading {label}"));
+    }
     let trimmed = line.trim();
     if trimmed.is_empty() {
         Ok(default.to_string())
@@ -72,10 +106,7 @@ fn write_config_file(path: &Path, content: &str) -> Result<()> {
 /// Interactive terminal setup invoked by `spec-ai login`, `spec-ai acp login`,
 /// or an ACP client's terminal authentication flow.
 pub fn login(config_path: Option<PathBuf>) -> Result<()> {
-    let target = match config_path {
-        Some(path) => path,
-        None => default_user_config_path()?,
-    };
+    let target = resolve_login_config_path(config_path)?;
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();
@@ -142,7 +173,12 @@ fn run_login_with_io<R: BufRead, W: Write>(
     };
 
     let base_url = if provider == "openai" {
-        let default_base = config.model.base_url.as_deref().unwrap_or("default");
+        let default_base = config
+            .model
+            .base_url
+            .as_deref()
+            .filter(|_| provider == config.model.provider)
+            .unwrap_or("default");
         let base_input = prompt_with_default(
             reader,
             writer,
@@ -154,6 +190,8 @@ fn run_login_with_io<R: BufRead, W: Write>(
         } else {
             Some(base_input)
         }
+    } else if provider == config.model.provider {
+        config.model.base_url.clone()
     } else {
         None
     };
@@ -184,8 +222,8 @@ pub async fn serve(
     // Ensure interactive tools never read stdin or write to stdout while ACP owns stdio.
     spec_ai_core::tools::builtin::set_frontend_owns_terminal(true);
 
-    let config = if let Some(path) = config_path {
-        AppConfig::load_from_file(&path)?
+    let config = if let Some(ref path) = config_path {
+        AppConfig::load_from_file(path)?
     } else {
         AppConfig::load()?
     };
@@ -211,6 +249,7 @@ pub async fn serve(
 
     let server = AcpServer::new(AcpServerOptions {
         config,
+        config_path,
         agent_name,
         engine_override,
         approval_override,
@@ -265,5 +304,125 @@ mod tests {
         );
         assert_eq!(loaded.model.api_key_source, None);
         assert_eq!(loaded.model.base_url, None);
+    }
+
+    #[test]
+    fn login_config_path_resolution_matches_app_config_load_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        let home = dir.path().join("home");
+        let env_cfg = dir.path().join("env").join("custom.toml");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(home.join(".spec-ai")).unwrap();
+        std::fs::create_dir_all(env_cfg.parent().unwrap()).unwrap();
+
+        let expected_home = home.join(".spec-ai").join(DEFAULT_CONFIG_FILENAME);
+        let expected_local = cwd.join(DEFAULT_CONFIG_FILENAME);
+
+        // 1. When no config exists anywhere, falls back to ~/.spec-ai/spec-ai.config.toml.
+        let resolved =
+            resolve_login_config_path_in(None, &cwd, Some(&home), Some(&env_cfg)).unwrap();
+        assert_eq!(resolved, expected_home);
+
+        // 2. When only CONFIG_PATH exists on disk, updates CONFIG_PATH.
+        std::fs::write(&env_cfg, "[model]\nprovider = \"ollama\"\n").unwrap();
+        let resolved =
+            resolve_login_config_path_in(None, &cwd, Some(&home), Some(&env_cfg)).unwrap();
+        assert_eq!(resolved, env_cfg);
+
+        // 3. Home config (~/.spec-ai/spec-ai.config.toml) takes precedence over CONFIG_PATH.
+        std::fs::write(&expected_home, "[model]\nprovider = \"anthropic\"\n").unwrap();
+        let resolved =
+            resolve_login_config_path_in(None, &cwd, Some(&home), Some(&env_cfg)).unwrap();
+        assert_eq!(resolved, expected_home);
+
+        // 4. Project-local ./spec-ai.config.toml in CWD takes precedence over home and CONFIG_PATH.
+        std::fs::write(&expected_local, "[model]\nprovider = \"openai\"\n").unwrap();
+        let resolved =
+            resolve_login_config_path_in(None, &cwd, Some(&home), Some(&env_cfg)).unwrap();
+        assert_eq!(resolved, expected_local);
+
+        // 5. Explicit --config <path> always wins even when the file does not exist yet.
+        let explicit = dir.path().join("explicit.toml");
+        let resolved =
+            resolve_login_config_path_in(Some(explicit.clone()), &cwd, Some(&home), Some(&env_cfg))
+                .unwrap();
+        assert_eq!(resolved, explicit);
+    }
+
+    #[test]
+    fn login_rejects_eof_on_stdin_without_writing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh_path = dir.path().join("fresh.toml");
+        let mut empty_reader = Cursor::new(&b""[..]);
+        let mut out = Vec::new();
+
+        let err = run_login_with_io(&fresh_path, &mut empty_reader, &mut out).unwrap_err();
+        assert!(
+            err.to_string().contains("Unexpected end of input"),
+            "unexpected error: {err}"
+        );
+        assert!(!fresh_path.exists());
+
+        // Mid-flow EOF must also abort without overwriting an existing config file.
+        let existing_path = dir.path().join("existing.toml");
+        let original = "[model]\nprovider = \"anthropic\"\nmodel_name = \"claude-sonnet-4-5\"\n";
+        std::fs::write(&existing_path, original).unwrap();
+
+        let mut partial_reader = Cursor::new(&b"openai\n"[..]);
+        let mut out = Vec::new();
+        let err = run_login_with_io(&existing_path, &mut partial_reader, &mut out).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Unexpected end of input while reading Model name"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(std::fs::read_to_string(&existing_path).unwrap(), original);
+    }
+
+    #[test]
+    fn login_preserves_custom_base_url_for_same_non_openai_provider_and_clears_on_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spec-ai.config.toml");
+        std::fs::write(
+            &path,
+            "[model]\nprovider = \"ollama\"\nmodel_name = \"qwen2.5-coder:7b\"\nbase_url = \"http://192.168.1.50:11434\"\n",
+        )
+        .unwrap();
+
+        // Re-running login while keeping the same non-OpenAI provider preserves custom base_url.
+        let keep_provider_input = b"\nqwen2.5-coder:14b\n\n";
+        let mut reader = Cursor::new(&keep_provider_input[..]);
+        let mut out = Vec::new();
+        run_login_with_io(&path, &mut reader, &mut out).unwrap();
+
+        let preserved = AppConfig::load_from_file(&path).unwrap();
+        assert_eq!(preserved.model.provider, "ollama");
+        assert_eq!(
+            preserved.model.model_name.as_deref(),
+            Some("qwen2.5-coder:14b")
+        );
+        assert_eq!(
+            preserved.model.base_url.as_deref(),
+            Some("http://192.168.1.50:11434")
+        );
+
+        // Switching to a different non-OpenAI provider clears the old provider's base_url.
+        let switch_provider_input = b"anthropic\n\nenv:ANTHROPIC_API_KEY\n";
+        let mut reader = Cursor::new(&switch_provider_input[..]);
+        let mut out = Vec::new();
+        run_login_with_io(&path, &mut reader, &mut out).unwrap();
+
+        let switched = AppConfig::load_from_file(&path).unwrap();
+        assert_eq!(switched.model.provider, "anthropic");
+        assert_eq!(
+            switched.model.model_name.as_deref(),
+            Some("claude-sonnet-4-5")
+        );
+        assert_eq!(
+            switched.model.api_key_source.as_deref(),
+            Some("env:ANTHROPIC_API_KEY")
+        );
+        assert_eq!(switched.model.base_url, None);
     }
 }

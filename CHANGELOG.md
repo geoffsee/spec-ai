@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.7.2](https://github.com/geoffsee/spec-ai/compare/v1.7.1...v1.7.2) (2026-12-20)
+
+
+### Bug Fixes
+
+* **tui:** remove compile-time CARGO_MANIFEST_DIR config fallback ([#99](https://github.com/geoffsee/spec-ai/issues/99)) ([85ca18d](https://github.com/geoffsee/spec-ai/commit/85ca18d8be42ecba517f369e5c4194639430ba2f)), closes [#98](https://github.com/geoffsee/spec-ai/issues/98)
+
 ## [1.7.1](https://github.com/geoffsee/spec-ai/compare/v1.7.0...v1.7.1) (2026-12-19)
 
 

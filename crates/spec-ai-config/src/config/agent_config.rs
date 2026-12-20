@@ -180,7 +180,9 @@ impl AppConfig {
                 );
 
                 // Create parent directories if needed
-                if let Some(parent) = path.parent() {
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
                     std::fs::create_dir_all(parent)
                         .context(format!("Failed to create directory {}", parent.display()))?;
                 }
@@ -1850,5 +1852,36 @@ embeddings_model = "text-embedding-3-small"
             ..Default::default()
         };
         assert!(empty_model.validate().is_err());
+    }
+
+    #[test]
+    fn load_from_file_creates_default_for_bare_relative_filename() {
+        const CHILD_ENV: &str = "SPEC_AI_BARE_CONFIG_LOAD_SUBPROCESS";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let bare = std::path::Path::new("bare-relative-config.toml");
+            let loaded = AppConfig::load_from_file(bare).unwrap();
+            assert!(!loaded.model.provider.is_empty());
+            assert!(bare.is_file());
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config::agent_config::embeddings_config_tests::load_from_file_creates_default_for_bare_relative_filename",
+                "--nocapture",
+            ])
+            .current_dir(dir.path())
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(dir.path().join("bare-relative-config.toml").is_file());
     }
 }

@@ -744,24 +744,44 @@ fn rebuilds_session(command: &Command) -> bool {
     )
 }
 
+fn resolve_tui_config_path(
+    config_path: Option<PathBuf>,
+    env_override: Option<&str>,
+) -> Option<PathBuf> {
+    config_path.or_else(|| {
+        env_override
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
 fn initialize_cli_state(
     config_path: Option<PathBuf>,
     engine: Option<EngineType>,
     resume: Option<String>,
 ) -> Result<CliState> {
-    // The resume hint repeats only a config the user chose explicitly.
-    let explicit = config_path.clone();
-    // Prefer explicit path, then env override, then crate-local config.
-    let chosen = config_path
-        .or_else(|| std::env::var("SPEC_AI_TUI_CONFIG").ok().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("spec-ai.config.toml"));
+    let env_override = std::env::var("SPEC_AI_TUI_CONFIG").ok();
+    initialize_cli_state_with_env(config_path, env_override.as_deref(), engine, resume, None)
+}
+
+fn initialize_cli_state_with_env(
+    config_path: Option<PathBuf>,
+    env_override: Option<&str>,
+    engine: Option<EngineType>,
+    resume: Option<String>,
+    project_dir: Option<PathBuf>,
+) -> Result<CliState> {
+    // Prefer explicit --config path, then SPEC_AI_TUI_CONFIG override, then
+    // delegate None to AppConfig::load() standard config discovery.
+    let chosen = resolve_tui_config_path(config_path, env_override);
 
     let options = StartOptions {
         resume,
-        project_dir: None,
-        config_path: explicit,
+        project_dir,
+        config_path: chosen.clone(),
     };
-    CliState::initialize_with_options(Some(chosen), engine, options)
+    CliState::initialize_with_options(chosen, engine, options)
         .map_err(|e| anyhow::anyhow!("{}", spec_ai_core::cli::describe_startup_error(&e)))
 }
 
@@ -1361,6 +1381,200 @@ denied_tools = {denied_tools}
             },
             _ => panic!("expected submit"),
         }
+    }
+
+    #[test]
+    fn resolve_tui_config_path_never_falls_back_to_manifest_dir() {
+        assert_eq!(resolve_tui_config_path(None, None), None);
+        assert_eq!(resolve_tui_config_path(None, Some("")), None);
+        assert_eq!(resolve_tui_config_path(None, Some("   ")), None);
+
+        let from_env = resolve_tui_config_path(None, Some(" /tmp/env-tui.toml "));
+        assert_eq!(from_env, Some(PathBuf::from("/tmp/env-tui.toml")));
+
+        let explicit = PathBuf::from("/tmp/explicit-tui.toml");
+        let resolved = resolve_tui_config_path(Some(explicit.clone()), Some("/tmp/env-tui.toml"));
+        assert_eq!(resolved, Some(explicit));
+    }
+
+    #[test]
+    fn initialize_cli_state_respects_explicit_and_env_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(project_dir.join(".git")).unwrap();
+
+        let env_cfg = dir.path().join("env-config.toml");
+        let explicit_cfg = dir.path().join("explicit-config.toml");
+        for (path, agent_name, db_name) in [
+            (&env_cfg, "env_agent", "env.duckdb"),
+            (&explicit_cfg, "explicit_agent", "explicit.duckdb"),
+        ] {
+            std::fs::write(
+                path,
+                format!(
+                    r#"default_agent = "{agent_name}"
+[database]
+path = {:?}
+[model]
+provider = "mock"
+[audio]
+provider = "mock"
+[agents.{agent_name}]
+enable_graph = false
+cortex_mode = "off"
+"#,
+                    dir.path().join(db_name).to_str().unwrap(),
+                ),
+            )
+            .unwrap();
+        }
+
+        let mut from_env = initialize_cli_state_with_env(
+            None,
+            Some(env_cfg.to_str().unwrap()),
+            None,
+            None,
+            Some(project_dir.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            from_env.registry.active_name().as_deref(),
+            Some("env_agent")
+        );
+        let canonical_env = env_cfg.canonicalize().unwrap();
+        let env_summary = from_env.exit_summary();
+        assert!(
+            env_summary.contains(&canonical_env.display().to_string()),
+            "expected canonical env config in summary: {env_summary}"
+        );
+        drop(from_env);
+
+        let mut from_explicit = initialize_cli_state_with_env(
+            Some(explicit_cfg.clone()),
+            Some(env_cfg.to_str().unwrap()),
+            None,
+            None,
+            Some(project_dir),
+        )
+        .unwrap();
+        assert_eq!(
+            from_explicit.registry.active_name().as_deref(),
+            Some("explicit_agent")
+        );
+        let canonical_explicit = explicit_cfg.canonicalize().unwrap();
+        let explicit_summary = from_explicit.exit_summary();
+        assert!(
+            explicit_summary.contains(&canonical_explicit.display().to_string()),
+            "expected canonical explicit config in summary: {explicit_summary}"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_tui_startup_discovers_home_and_cwd_configs() {
+        const CHILD_MODE_ENV: &str = "SPEC_AI_TUI_DISCOVERY_SUBPROCESS";
+
+        if let Ok(expected_agent) = std::env::var(CHILD_MODE_ENV) {
+            let mut handle = spawn_backend(None, None, None, None).unwrap();
+            match next_backend_event(&mut handle).await {
+                BackendEvent::Initialized { agent, .. } => {
+                    assert_eq!(agent.as_deref(), Some(expected_agent.as_str()));
+                },
+                BackendEvent::Error { context, message } => {
+                    panic!("startup failed in '{context}': {message}");
+                },
+                other => panic!("unexpected startup event: {other:?}"),
+            }
+            let (done, wait) = tokio::sync::oneshot::channel();
+            handle
+                .request_tx
+                .send(BackendRequest::Shutdown { done })
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), wait)
+                .await
+                .unwrap()
+                .unwrap();
+            let summary = handle
+                .exit_summary
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("exit summary recorded");
+            assert!(
+                !summary.contains("--config"),
+                "default startup should not pin an explicit --config in resume hint: {summary}"
+            );
+            assert!(
+                !summary.contains(env!("CARGO_MANIFEST_DIR")),
+                "resume hint leaked CARGO_MANIFEST_DIR: {summary}"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("workspace");
+        std::fs::create_dir_all(home.join(".spec-ai")).unwrap();
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
+
+        let write_cfg = |path: &std::path::Path, agent_name: &str, db_name: &str| {
+            std::fs::write(
+                path,
+                format!(
+                    r#"default_agent = "{agent_name}"
+[database]
+path = {:?}
+[model]
+provider = "mock"
+[audio]
+provider = "mock"
+[agents.{agent_name}]
+enable_graph = false
+cortex_mode = "off"
+"#,
+                    dir.path().join(db_name).to_str().unwrap(),
+                ),
+            )
+            .unwrap();
+        };
+
+        // 1. With no ./spec-ai.config.toml in CWD, discovers ~/.spec-ai/spec-ai.config.toml.
+        let home_cfg = home.join(".spec-ai").join("spec-ai.config.toml");
+        write_cfg(&home_cfg, "home_agent", "home_sessions.duckdb");
+
+        let exe = std::env::current_exe().unwrap();
+        let run_child = |expected_agent: &str| {
+            let output = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "backend::tests::default_tui_startup_discovers_home_and_cwd_configs",
+                    "--nocapture",
+                ])
+                .current_dir(&cwd)
+                .env("HOME", &home)
+                .env("USERPROFILE", &home)
+                .env("OTEL_SDK_DISABLED", "true")
+                .env(CHILD_MODE_ENV, expected_agent)
+                .env_remove("SPEC_AI_TUI_CONFIG")
+                .env_remove("CONFIG_PATH")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child failed for {expected_agent}:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        };
+
+        run_child("home_agent");
+
+        // 2. Project-local ./spec-ai.config.toml in CWD takes precedence over HOME.
+        write_cfg(
+            &cwd.join("spec-ai.config.toml"),
+            "cwd_agent",
+            "cwd_sessions.duckdb",
+        );
+        run_child("cwd_agent");
     }
 }
 

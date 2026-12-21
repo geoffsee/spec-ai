@@ -98,7 +98,7 @@ pub fn create_provider(config: &ModelConfig) -> Result<Arc<dyn ModelProvider>> {
         #[cfg(feature = "ollama")]
         ProviderKind::Ollama => {
             // Create Ollama provider with optional custom base URL
-            let mut provider = if let Ok(base_url) = std::env::var("OLLAMA_BASE_URL") {
+            let mut provider = if let Some(base_url) = resolve_ollama_endpoint() {
                 OllamaProvider::with_base_url(base_url)
             } else {
                 OllamaProvider::new()
@@ -137,7 +137,7 @@ pub fn create_provider(config: &ModelConfig) -> Result<Arc<dyn ModelProvider>> {
                 anyhow!("LM Studio provider requires a model_name to be specified")
             })?;
 
-            let provider = if let Ok(endpoint) = std::env::var("LMSTUDIO_ENDPOINT") {
+            let provider = if let Some(endpoint) = resolve_lmstudio_endpoint() {
                 LMStudioProvider::with_endpoint(endpoint, model_name)
             } else {
                 LMStudioProvider::new(model_name)
@@ -235,12 +235,21 @@ pub async fn discover_provider_models(config: &ModelConfig) -> Vec<String> {
                         .filter(|s| !s.trim().is_empty())
                 });
 
-            let api_key = config
-                .api_key_source
-                .as_deref()
-                .and_then(|source| resolve_api_key(source).ok())
-                .or_else(|| load_api_key_from_env("OPENAI_API_KEY").ok())
-                .filter(|key| !key.trim().is_empty());
+            let api_key = match config.api_key_source.as_deref() {
+                Some(source) => match resolve_api_key(source) {
+                    Ok(key) if !key.trim().is_empty() => Some(key),
+                    _ => {
+                        return if api_base.is_none() {
+                            static_provider_models(config)
+                        } else {
+                            Vec::new()
+                        };
+                    },
+                },
+                None => load_api_key_from_env("OPENAI_API_KEY")
+                    .ok()
+                    .filter(|key| !key.trim().is_empty()),
+            };
 
             let url = api_base
                 .as_deref()
@@ -265,16 +274,8 @@ pub async fn discover_provider_models(config: &ModelConfig) -> Vec<String> {
         },
         #[cfg(feature = "lmstudio")]
         ProviderKind::LMStudio => {
-            let endpoint = config
-                .base_url
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    std::env::var("LMSTUDIO_ENDPOINT")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                })
-                .unwrap_or_else(|| "http://localhost:1234".to_string());
+            let endpoint =
+                resolve_lmstudio_endpoint().unwrap_or_else(|| "http://localhost:1234".to_string());
             let url = lmstudio_models_url(&endpoint);
             if let Some(models) =
                 fetch_openai_compatible_models(&url, None, std::time::Duration::from_secs(1)).await
@@ -285,16 +286,8 @@ pub async fn discover_provider_models(config: &ModelConfig) -> Vec<String> {
         },
         #[cfg(feature = "ollama")]
         ProviderKind::Ollama => {
-            let endpoint = config
-                .base_url
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    std::env::var("OLLAMA_BASE_URL")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                })
-                .unwrap_or_else(|| "http://localhost:11434".to_string());
+            let endpoint =
+                resolve_ollama_endpoint().unwrap_or_else(|| "http://localhost:11434".to_string());
             let url = ollama_models_url(&endpoint);
             if let Some(models) = fetch_ollama_models(&url, std::time::Duration::from_secs(1)).await
             {
@@ -304,6 +297,20 @@ pub async fn discover_provider_models(config: &ModelConfig) -> Vec<String> {
         },
         _ => static_provider_models(config),
     }
+}
+
+#[cfg(feature = "lmstudio")]
+fn resolve_lmstudio_endpoint() -> Option<String> {
+    std::env::var("LMSTUDIO_ENDPOINT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+
+#[cfg(feature = "ollama")]
+fn resolve_ollama_endpoint() -> Option<String> {
+    std::env::var("OLLAMA_BASE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
 }
 
 fn static_provider_models(config: &ModelConfig) -> Vec<String> {
@@ -597,6 +604,40 @@ mod tests {
         assert!(
             models.is_empty(),
             "custom base_url failure must not return hardcoded OpenAI gpt-5 models: {models:?}"
+        );
+    }
+
+    #[cfg(feature = "openai")]
+    #[tokio::test]
+    async fn discover_provider_models_does_not_fallback_to_openai_api_key_when_explicit_source_fails()
+     {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let accepted_flag = accepted.clone();
+        let server = tokio::spawn(async move {
+            if let Ok(Ok((_socket, _))) =
+                tokio::time::timeout(std::time::Duration::from_millis(250), listener.accept()).await
+            {
+                accepted_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let config = ModelConfig {
+            provider: "openai".to_string(),
+            model_name: Some("openai/gpt-oss-120b".to_string()),
+            base_url: Some(format!("http://{addr}/openai/v1")),
+            api_key_source: Some("env:SPEC_AI_TEST_MISSING_EXPLICIT_CREDENTIAL".to_string()),
+            ..ModelConfig::default()
+        };
+
+        let models = discover_provider_models(&config).await;
+        server.await.unwrap();
+
+        assert!(models.is_empty());
+        assert!(
+            !accepted.load(std::sync::atomic::Ordering::SeqCst),
+            "discovery must not contact custom endpoint when explicit api_key_source fails"
         );
     }
 }

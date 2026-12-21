@@ -893,6 +893,12 @@ fn spawn_model_discovery(
 ) {
     let ticket = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let model_config = effective_model_config(cli_state);
+    // Immediately replace any previous provider's cached model IDs with a
+    // configured-only list while live discovery runs in the background.
+    let immediate_models = merge_discovered_and_configured_models(Vec::new(), &model_config);
+    let _ = event_tx.send(BackendEvent::AvailableModels {
+        models: immediate_models,
+    });
     let event_tx = event_tx.clone();
     let generation = generation.clone();
     tokio::spawn(async move {
@@ -1007,7 +1013,7 @@ mod tests {
                     );
                 },
                 BackendEvent::CommandResult { .. } => break,
-                BackendEvent::Preferences { .. } => {},
+                BackendEvent::Preferences { .. } | BackendEvent::AvailableModels { .. } => {},
                 event => panic!("unexpected command event: {event:?}"),
             }
         }
@@ -1887,6 +1893,7 @@ provider = "off"
             if let Ok(Some(BackendEvent::AvailableModels { models })) =
                 tokio::time::timeout(std::time::Duration::from_secs(5), handle.event_rx.recv())
                     .await
+                && models.iter().any(|id| id == "llama-3.3-70b-versatile")
             {
                 discovered = Some(models);
                 break;
@@ -1913,10 +1920,17 @@ provider = "off"
         let mut switched_models = None;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         while tokio::time::Instant::now() < deadline {
-            if let Ok(Some(BackendEvent::AvailableModels { models })) =
+            let Ok(Some(BackendEvent::AvailableModels { models })) =
                 tokio::time::timeout(std::time::Duration::from_secs(5), handle.event_rx.recv())
                     .await
-            {
+            else {
+                continue;
+            };
+            assert!(
+                !models.iter().any(|id| id == "llama-3.3-70b-versatile"),
+                "stale previous-provider model leaked after /provider switch: {models:?}"
+            );
+            if models.iter().any(|id| id == "mock-model") {
                 switched_models = Some(models);
                 break;
             }

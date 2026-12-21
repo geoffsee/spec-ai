@@ -810,3 +810,62 @@ async fn malformed_project_files_surface_warnings_without_breaking_startup() {
     let skills = cli.handle_line("/skills").await.unwrap().unwrap();
     assert!(skills.contains("Warning:") && skills.contains("SKILL.md"));
 }
+
+#[tokio::test]
+async fn mcp_connect_failure_records_startup_notice_and_mcp_status() {
+    let fx = fixture();
+    let mut config = mock_config(&fx.catalog);
+    config.mcp.enabled = true;
+    config.mcp.servers.insert(
+        "missing_bin".into(),
+        spec_ai_config::config::McpServerConfig {
+            command: "spec-ai-nonexistent-mcp-binary-for-test".into(),
+            timeout_secs: 2,
+            ..Default::default()
+        },
+    );
+    config.mcp.servers.insert(
+        "missing_secret".into(),
+        spec_ai_config::config::McpServerConfig {
+            command: "python3".into(),
+            env: [(
+                "API_KEY".into(),
+                "env:SPEC_AI_TEST_SUPER_SECRET_ENV_NAME".into(),
+            )]
+            .into_iter()
+            .collect(),
+            timeout_secs: 2,
+            ..Default::default()
+        },
+    );
+    let options = StartOptions {
+        project_dir: Some(fx.project.clone()),
+        ..StartOptions::default()
+    };
+    let mut cli = CliState::open(config, None, options).unwrap();
+    cli.load_mcp().await.unwrap();
+
+    let notice = cli.take_startup_notice().unwrap();
+    assert!(
+        notice.contains("Warning: Failed to connect to MCP server 'missing_bin'"),
+        "expected missing_bin warning in startup notice: {notice}"
+    );
+    assert!(
+        notice.contains("Warning: Failed to connect to MCP server 'missing_secret'"),
+        "expected missing_secret warning in startup notice: {notice}"
+    );
+    assert!(
+        !notice.contains("SPEC_AI_TEST_SUPER_SECRET_ENV_NAME"),
+        "startup notice must not leak env var name: {notice}"
+    );
+
+    let mcp_status = cli.handle_line("/mcp").await.unwrap().unwrap();
+    assert!(
+        mcp_status.contains("missing_bin") && mcp_status.contains("failed ("),
+        "expected failed status in /mcp output: {mcp_status}"
+    );
+    assert!(
+        !mcp_status.contains("SPEC_AI_TEST_SUPER_SECRET_ENV_NAME"),
+        "/mcp output must not leak env var name: {mcp_status}"
+    );
+}

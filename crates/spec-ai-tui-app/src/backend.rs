@@ -1576,6 +1576,151 @@ cortex_mode = "off"
         );
         run_child("cwd_agent");
     }
+
+    async fn run_mcp_failure_child_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let crash_script = dir.path().join("crash_mcp.py");
+        std::fs::write(
+            &crash_script,
+            "import sys\nsys.stderr.write('\\x1b[31mTUI_MCP_STDERR_LEAK\\x1b[0m\\nTraceback\\n')\nsys.stderr.flush()\nsys.exit(1)\n",
+        )
+        .unwrap();
+
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"default_agent = "test"
+[database]
+path = {database:?}
+[model]
+provider = "mock"
+[audio]
+provider = "mock"
+[mcp]
+enabled = true
+[mcp.servers.broken_mcp]
+command = "python3"
+args = ["-u", {script:?}]
+timeout_secs = 2
+[agents.test]
+enable_graph = false
+cortex_mode = "off"
+"#,
+                database = dir.path().join("state.duckdb").to_str().unwrap(),
+                script = crash_script.to_str().unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let mut handle = spawn_backend(Some(config_path), None, None, None).unwrap();
+        let (ui_tx, ui_rx) = unbounded_channel();
+        let mut app_state = crate::state::AppState::new(ui_rx);
+
+        let mut saw_initialized = false;
+        let mut saw_warning = false;
+        for _ in 0..8 {
+            let event = next_backend_event(&mut handle).await;
+            saw_initialized |= matches!(event, BackendEvent::Initialized { .. });
+            saw_warning |= matches!(
+                event,
+                BackendEvent::JobControlResult { ref text }
+                    if text.contains("Warning: Failed to connect to MCP server 'broken_mcp'")
+            );
+            ui_tx.send(event).unwrap();
+            app_state.drain_backend_events();
+            if saw_initialized && saw_warning {
+                break;
+            }
+        }
+        assert!(saw_initialized, "expected BackendEvent::Initialized");
+        assert!(
+            saw_warning,
+            "expected MCP startup warning via BackendEvent::JobControlResult"
+        );
+        assert!(
+            app_state.messages.iter().any(|msg| {
+                msg.role == crate::models::ChatRole::System
+                    && msg
+                        .content
+                        .contains("Warning: Failed to connect to MCP server 'broken_mcp'")
+            }),
+            "expected System warning message in AppState: {:?}",
+            app_state
+                .messages
+                .iter()
+                .map(|m| (&m.role, &m.content))
+                .collect::<Vec<_>>()
+        );
+
+        handle
+            .request_tx
+            .send(BackendRequest::Submit {
+                input: "/mcp".into(),
+                images: Vec::new(),
+            })
+            .unwrap();
+        let mcp_output = loop {
+            match next_backend_event(&mut handle).await {
+                BackendEvent::CommandResult { response, .. } => {
+                    break response.unwrap_or_default();
+                },
+                BackendEvent::Preferences { .. } | BackendEvent::GoalUpdate { .. } => {},
+                other => panic!("unexpected event for /mcp: {other:?}"),
+            }
+        };
+        assert!(
+            mcp_output.contains("broken_mcp") && mcp_output.contains("failed ("),
+            "expected failed status in /mcp output: {mcp_output}"
+        );
+
+        let (done, wait) = tokio::sync::oneshot::channel();
+        handle
+            .request_tx
+            .send(BackendRequest::Shutdown { done })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), wait)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_connect_failure_surfaces_system_warning_and_isolates_child_stderr() {
+        const CHILD_ENV: &str = "SPEC_AI_TUI_MCP_FAILURE_CHILD";
+
+        if std::env::var(CHILD_ENV).is_ok() {
+            run_mcp_failure_child_test().await;
+            return;
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "backend::tests::mcp_connect_failure_surfaces_system_warning_and_isolates_child_stderr",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env("OTEL_SDK_DISABLED", "true")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            stderr
+        );
+        assert!(
+            !stderr.contains("TUI_MCP_STDERR_LEAK") && !stderr.contains("Traceback"),
+            "MCP child stderr leaked during TUI backend startup: {stderr:?}"
+        );
+        assert!(
+            stderr.is_empty(),
+            "expected zero bytes on parent stderr during TUI backend startup, got: {stderr:?}"
+        );
+    }
 }
 
 /// UI05: bounded command-kind label for request metrics.

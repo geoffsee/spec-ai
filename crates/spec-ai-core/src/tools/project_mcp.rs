@@ -105,6 +105,11 @@ impl McpResolution {
 
     /// Human-readable listing for `/mcp`.
     pub fn render(&self) -> String {
+        self.render_with_failures(&BTreeMap::new())
+    }
+
+    /// Human-readable listing for `/mcp`, annotating servers that failed to connect.
+    pub fn render_with_failures(&self, failures: &BTreeMap<String, String>) -> String {
         let mut out = String::new();
         if self.entries.is_empty() {
             out.push_str("No MCP servers configured.\n");
@@ -116,11 +121,17 @@ impl McpResolution {
                 } else {
                     "stdio"
                 };
+                let state = match (&entry.state, failures.get(&entry.name)) {
+                    (McpServerState::Enabled, Some(reason)) => {
+                        format!("failed ({reason})")
+                    },
+                    (state, _) => state.label().to_string(),
+                };
                 out.push_str(&format!(
                     "  {}  [{}]  {}  {}\n",
                     entry.name,
                     entry.source.as_str(),
-                    entry.state.label(),
+                    state,
                     command
                 ));
             }

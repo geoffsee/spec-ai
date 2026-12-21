@@ -470,7 +470,9 @@ impl ToolRegistry {
                 spec_ai_otel::Outcome::Error
             });
             if let Err(e) = connect_result {
-                tracing::error!("Failed to connect to MCP server '{}': {}", name, e);
+                let reason = mcp::sanitize_connect_error(name, &e);
+                tracing::error!("Failed to connect to MCP server '{}': {}", name, reason);
+                manager.record_failure(name, reason);
             }
         }
 
@@ -494,7 +496,11 @@ impl ToolRegistry {
                     }));
                 }
             }
+        }
+        if !manager.is_empty() || manager.has_failures() {
             *self.mcp.lock().unwrap() = Some(manager);
+        } else {
+            *self.mcp.lock().unwrap() = None;
         }
         Ok(())
     }

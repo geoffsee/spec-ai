@@ -155,9 +155,11 @@ impl McpConnection {
                     cmd.env(name, &resolved);
                     secrets.push(resolved);
                 }
-                // Avoid forwarding arbitrary child stderr (which may contain secrets).
-                cmd.stderr(std::process::Stdio::null());
-                let transport = TokioChildProcess::new(cmd)
+                // Isolate child stderr via the builder; TokioChildProcess::new()
+                // defaults stderr to Stdio::inherit() and overwrites cmd.stderr().
+                let (transport, _) = TokioChildProcess::builder(cmd)
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
                     .map_err(|_| anyhow!("could not start stdio MCP process"))?;
                 *self.secrets.lock().await = secrets;
                 ().serve(transport)
@@ -446,9 +448,73 @@ impl Tool for McpToolAdapter {
     }
 }
 
+const MAX_CONNECT_FAILURE_REASON_CHARS: usize = 200;
+
+fn consume_ansi_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    match chars.next() {
+        Some('[') => {
+            let _ = chars.find(|c| ('@'..='~').contains(c));
+        },
+        Some(']') => {
+            while let Some(next) = chars.next() {
+                if next == '\x07' {
+                    break;
+                }
+                if next == '\x1b' && chars.peek() == Some(&'\\') {
+                    chars.next();
+                    break;
+                }
+            }
+        },
+        Some(_) | None => {},
+    }
+}
+
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            consume_ansi_escape(&mut chars);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Produce a single-line, terminal-safe summary of an MCP startup connection failure.
+pub fn sanitize_connect_error(server: &str, err: &anyhow::Error) -> String {
+    let raw = err.to_string();
+    let stripped = strip_ansi_escapes(&raw);
+    let prefix = format!("MCP server '{server}' is unavailable: ");
+    let body = stripped.strip_prefix(&prefix).unwrap_or(&stripped);
+    let collapsed = body
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.is_empty() {
+        return "connection failed".to_string();
+    }
+    let mut chars = collapsed.chars();
+    let truncated: String = chars
+        .by_ref()
+        .take(MAX_CONNECT_FAILURE_REASON_CHARS)
+        .collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
+}
+
 #[derive(Default)]
 pub struct McpManager {
     connections: BTreeMap<String, Arc<McpConnection>>,
+    failures: BTreeMap<String, String>,
 }
 
 impl McpManager {
@@ -467,8 +533,26 @@ impl McpManager {
         let _ = connection.peer().await?;
         let tools = connection.pages("tools/list", "tools").await?;
         *connection.tools.lock().await = serde_json::from_value(Value::Array(tools))?;
+        self.failures.remove(name);
         self.connections.insert(name.to_string(), connection);
         Ok(())
+    }
+    pub fn record_failure(&mut self, name: impl Into<String>, reason: impl Into<String>) {
+        self.failures.insert(name.into(), reason.into());
+    }
+    pub fn failures(&self) -> &BTreeMap<String, String> {
+        &self.failures
+    }
+    pub fn has_failures(&self) -> bool {
+        !self.failures.is_empty()
+    }
+    pub fn startup_warnings(&self) -> Vec<String> {
+        self.failures
+            .iter()
+            .map(|(name, reason)| {
+                format!("Warning: Failed to connect to MCP server '{name}': {reason}")
+            })
+            .collect()
     }
     pub async fn list_tools(&self) -> Vec<McpToolAdapter> {
         let mut adapters = Vec::new();

@@ -485,3 +485,114 @@ async fn stdio_process_call_and_shutdown() {
     manager.shutdown().await;
     assert!(manager.connections["stdio"].service.lock().await.is_none());
 }
+
+const NOISY_STDIO_FIXTURE: &str = r#"
+import sys,json
+sys.stderr.write("\x1b[31mSTDIO_MCP_STARTUP_STDERR_LEAK\x1b[0m\nline two\n")
+sys.stderr.flush()
+for line in sys.stdin:
+    r=json.loads(line)
+    if "id" not in r: continue
+    m=r["method"]
+    if m=="initialize":
+        result={"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"noisy","version":"1"}}
+    elif m=="tools/list":
+        result={"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}
+    elif m=="tools/call":
+        sys.stderr.write("STDIO_MCP_TOOL_CALL_STDERR_LEAK\n")
+        sys.stderr.flush()
+        result={"content":[{"type":"text","text":"noisy ok"}]}
+    else: result={}
+    print(json.dumps({"jsonrpc":"2.0","id":r["id"],"result":result}),flush=True)
+"#;
+
+const CRASHING_STDIO_FIXTURE: &str = r#"
+import sys
+sys.stderr.write("Traceback (most recent call last):\n  STDIO_MCP_CRASH_STDERR_LEAK\n")
+sys.stderr.flush()
+sys.exit(1)
+"#;
+
+#[tokio::test]
+async fn stdio_child_stderr_is_isolated_from_parent_stderr() {
+    const CHILD_ENV: &str = "SPEC_AI_MCP_STDERR_ISOLATION_CHILD";
+    if std::env::var(CHILD_ENV).is_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let noisy_path = dir.path().join("noisy.py");
+        let crash_path = dir.path().join("crash.py");
+        std::fs::write(&noisy_path, NOISY_STDIO_FIXTURE).unwrap();
+        std::fs::write(&crash_path, CRASHING_STDIO_FIXTURE).unwrap();
+
+        let noisy_cfg = McpServerConfig {
+            command: "python3".into(),
+            args: vec!["-u".into(), noisy_path.to_string_lossy().into()],
+            timeout_secs: 3,
+            ..Default::default()
+        };
+        let mut manager = McpManager::new();
+        manager.connect("noisy", &noisy_cfg).await.unwrap();
+        let tools = manager.list_tools().await;
+        assert_eq!(
+            tools[0].execute(json!({})).await.unwrap().output,
+            "noisy ok"
+        );
+        manager.shutdown().await;
+
+        let crash_cfg = McpServerConfig {
+            command: "python3".into(),
+            args: vec!["-u".into(), crash_path.to_string_lossy().into()],
+            timeout_secs: 3,
+            ..Default::default()
+        };
+        assert!(manager.connect("crashing", &crash_cfg).await.is_err());
+        return;
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    let output = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "tools::mcp::tests::stdio_child_stderr_is_isolated_from_parent_stderr",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .env("OTEL_SDK_DISABLED", "true")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "child test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr
+    );
+    assert!(
+        !stderr.contains("STDIO_MCP_STARTUP_STDERR_LEAK")
+            && !stderr.contains("STDIO_MCP_TOOL_CALL_STDERR_LEAK")
+            && !stderr.contains("STDIO_MCP_CRASH_STDERR_LEAK"),
+        "stdio MCP child stderr leaked to parent stderr: {stderr:?}"
+    );
+    assert!(
+        stderr.is_empty(),
+        "expected zero bytes on parent stderr, got: {stderr:?}"
+    );
+}
+
+#[test]
+fn sanitize_connect_error_strips_ansi_control_chars_and_prefix() {
+    let err = anyhow!(
+        "MCP server 'broken' is unavailable: \x1b[31mstdio\x1b[0m\n\tinitialization\r\nfailed"
+    );
+    assert_eq!(
+        sanitize_connect_error("broken", &err),
+        "stdio initialization failed"
+    );
+
+    let long = anyhow!("x".repeat(300));
+    let sanitized = sanitize_connect_error("broken", &long);
+    assert!(sanitized.ends_with("..."));
+    assert_eq!(
+        sanitized.chars().count(),
+        MAX_CONNECT_FAILURE_REASON_CHARS + 3
+    );
+}

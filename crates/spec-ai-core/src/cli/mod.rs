@@ -973,9 +973,22 @@ impl CliState {
         Ok(state)
     }
 
-    /// A one-time message describing a resumed session, shown at startup.
+    /// A one-time message describing a resumed session or startup warnings, shown at startup.
     pub fn take_startup_notice(&mut self) -> Option<String> {
         self.startup_notice.take()
+    }
+
+    fn append_startup_notice(&mut self, notice: String) {
+        if notice.is_empty() {
+            return;
+        }
+        match &mut self.startup_notice {
+            Some(existing) if !existing.is_empty() => {
+                existing.push('\n');
+                existing.push_str(&notice);
+            },
+            slot => *slot = Some(notice),
+        }
     }
 
     /// Record a clean exit for the current session and return the message
@@ -1291,7 +1304,14 @@ impl CliState {
         if let Some(notice) = resolution.startup_notice() {
             tracing::warn!("{notice}");
         }
-        self.agent.load_mcp(&resolution.launch).await
+        self.agent.load_mcp(&resolution.launch).await?;
+        if let Some(manager) = self.agent.mcp_manager() {
+            let warnings = manager.startup_warnings();
+            if !warnings.is_empty() {
+                self.append_startup_notice(warnings.join("\n"));
+            }
+        }
+        Ok(())
     }
 
     /// What a goal controller needs to build its own agent for this session.
@@ -1704,7 +1724,14 @@ impl CliState {
                 self.agent.set_plan_mode(false);
                 Ok(Some("Plan mode off.".into()))
             },
-            Command::Mcp => Ok(Some(self.mcp_resolution().render())),
+            Command::Mcp => {
+                let resolution = self.mcp_resolution();
+                let rendered = match self.agent.mcp_manager() {
+                    Some(manager) => resolution.render_with_failures(manager.failures()),
+                    None => resolution.render(),
+                };
+                Ok(Some(rendered))
+            },
             Command::McpInspect {
                 operation,
                 server,

@@ -27,6 +27,7 @@ pub struct AppState {
     pub plan_mode_active: bool,
     pub active_agent: Option<String>,
     pub active_model: Option<String>,
+    pub available_models: Option<Vec<String>>,
     pub effort: Option<spec_ai_core::config::Effort>,
     pub osc52: spec_ai_core::config::Osc52Mode,
     pub token_usage: Option<TokenUsage>,
@@ -62,6 +63,7 @@ impl AppState {
             plan_mode_active: false,
             active_agent: None,
             active_model: None,
+            available_models: None,
             effort: None,
             osc52: Default::default(),
             token_usage: None,
@@ -89,6 +91,9 @@ impl AppState {
             BackendEvent::Preferences { effort, osc52 } => {
                 self.effort = effort;
                 self.osc52 = osc52;
+            },
+            BackendEvent::AvailableModels { models } => {
+                self.available_models = Some(models);
             },
             BackendEvent::ApprovalRequested { request } => {
                 self.status = format!(

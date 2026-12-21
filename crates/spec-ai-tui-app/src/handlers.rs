@@ -417,11 +417,17 @@ fn split_slash_query(query: &str) -> (&str, &str) {
 }
 
 fn completion_commands_for_model(state: &AppState) -> Vec<SlashCommand> {
-    let provider = active_provider_label(state.active_model.as_deref());
-    let (_, model_name) = parse_provider_model(state.active_model.as_deref());
-    let model_hint = model_name.unwrap_or_else(|| "default-model".to_string());
+    let models = match &state.available_models {
+        Some(models) => models.clone(),
+        None => {
+            let provider = active_provider_label(state.active_model.as_deref());
+            let (_, model_name) = parse_provider_model(state.active_model.as_deref());
+            let model_hint = model_name.unwrap_or_else(|| "default-model".to_string());
+            list_provider_models(&provider, model_hint.as_str())
+        },
+    };
 
-    list_provider_models(&provider, model_hint.as_str())
+    models
         .into_iter()
         .map(|model_name| {
             SlashCommand::new(
@@ -445,12 +451,6 @@ fn completion_commands_for_provider() -> Vec<SlashCommand> {
 }
 
 fn list_provider_models(provider: &str, model_name: &str) -> Vec<String> {
-    if provider.eq_ignore_ascii_case("lmstudio") {
-        if let Some(models) = list_lmstudio_models_from_endpoint() {
-            return models;
-        }
-    }
-
     let config = ModelConfig {
         provider: provider.to_string(),
         model_name: Some(model_name.to_string()),
@@ -461,130 +461,6 @@ fn list_provider_models(provider: &str, model_name: &str) -> Vec<String> {
     create_provider(&config)
         .map(|provider| provider.metadata().supported_models)
         .unwrap_or_default()
-}
-
-fn list_lmstudio_models_from_endpoint() -> Option<Vec<String>> {
-    let endpoint =
-        std::env::var("LMSTUDIO_ENDPOINT").unwrap_or_else(|_| "http://localhost:1234".to_string());
-    let url = lmstudio_models_url(&endpoint);
-
-    let response = fetch_lmstudio_json(&url)?;
-
-    let mut models: Vec<String> = response
-        .get("data")?
-        .as_array()?
-        .iter()
-        .filter_map(|model| {
-            model
-                .get("id")
-                .and_then(|id| id.as_str())
-                .map(str::to_string)
-        })
-        .collect();
-
-    let mut seen = std::collections::HashSet::new();
-    models.retain(|model| seen.insert(model.clone()));
-
-    if models.is_empty() {
-        None
-    } else {
-        Some(models)
-    }
-}
-
-fn lmstudio_models_url(endpoint: &str) -> String {
-    let base = endpoint.trim().trim_end_matches('/');
-
-    if base.ends_with("/v1/models") {
-        base.to_string()
-    } else if base.ends_with("/v1") {
-        format!("{base}/models")
-    } else {
-        format!("{base}/v1/models")
-    }
-}
-
-fn fetch_lmstudio_json(url: &str) -> Option<serde_json::Value> {
-    let (host, port, path) = parse_http_url(url)?;
-    let addrs = std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port)).ok()?;
-    let timeout = std::time::Duration::from_millis(500);
-    let mut stream = None;
-    for addr in addrs {
-        if let Ok(candidate) = std::net::TcpStream::connect_timeout(&addr, timeout) {
-            stream = Some(candidate);
-            break;
-        }
-    }
-    let mut stream = stream?;
-
-    stream.set_read_timeout(Some(timeout)).ok()?;
-    stream.set_write_timeout(Some(timeout)).ok()?;
-
-    let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
-    );
-    std::io::Write::write_all(&mut stream, request.as_bytes()).ok()?;
-
-    let mut raw = String::new();
-    std::io::Read::read_to_string(&mut stream, &mut raw).ok()?;
-
-    let status = raw.lines().next()?;
-    let status_code = status.split_whitespace().nth(1)?.parse::<u16>().ok()?;
-    if !(200..300).contains(&status_code) {
-        return None;
-    }
-
-    let (headers, body) = raw.split_once("\r\n\r\n")?;
-    let body = if headers
-        .lines()
-        .any(|line| line.eq_ignore_ascii_case("transfer-encoding: chunked"))
-    {
-        decode_chunked_body(body)?
-    } else {
-        body.to_string()
-    };
-
-    serde_json::from_str(&body).ok()
-}
-
-fn parse_http_url(url: &str) -> Option<(String, u16, String)> {
-    let rest = url.trim().strip_prefix("http://")?;
-    let (authority, path) = rest
-        .split_once('/')
-        .map(|(authority, path)| (authority, format!("/{path}")))
-        .unwrap_or_else(|| (rest, "/".to_string()));
-    let (host, port) = authority
-        .rsplit_once(':')
-        .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
-        .unwrap_or((authority, 80));
-
-    if host.is_empty() {
-        None
-    } else {
-        Some((host.to_string(), port, path))
-    }
-}
-
-fn decode_chunked_body(body: &str) -> Option<String> {
-    let mut decoded = String::new();
-    let mut rest = body;
-
-    loop {
-        let (size_line, after_size) = rest.split_once("\r\n")?;
-        let size_hex = size_line.split(';').next()?.trim();
-        let size = usize::from_str_radix(size_hex, 16).ok()?;
-
-        if size == 0 {
-            return Some(decoded);
-        }
-
-        if after_size.len() < size + 2 {
-            return None;
-        }
-
-        decoded.push_str(after_size.get(..size)?);
-        rest = after_size.get(size + 2..)?;
-    }
 }
 
 fn parse_provider_model(active_model: Option<&str>) -> (Option<String>, Option<String>) {
@@ -749,6 +625,35 @@ mod tests {
         let cmd = selected_slash_command(&state);
         assert!(cmd.is_some());
         assert_eq!(cmd.unwrap().name, "model mock-model");
+    }
+
+    #[test]
+    fn slash_menu_model_completion_prefers_backend_discovered_models() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = AppState::new(rx);
+        state.active_model = Some("openai/gpt-oss-120b".to_string());
+        tx.send(crate::backend::BackendEvent::AvailableModels {
+            models: vec![
+                "llama-3.3-70b-versatile".to_string(),
+                "openai/gpt-oss-120b".to_string(),
+            ],
+        })
+        .unwrap();
+        state.drain_backend_events();
+        state.editor.show_slash_menu = true;
+        state.editor.slash_query = "model".to_string();
+
+        let names: Vec<String> = slash_menu_commands(&state)
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "model llama-3.3-70b-versatile".to_string(),
+                "model openai/gpt-oss-120b".to_string(),
+            ]
+        );
     }
 
     #[test]

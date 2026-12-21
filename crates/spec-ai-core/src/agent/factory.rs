@@ -205,6 +205,221 @@ pub fn load_api_key_from_file(path: &str) -> Result<String> {
         .map(|s| s.trim().to_string())
 }
 
+/// Discover available models for the configured provider asynchronously.
+///
+/// For OpenAI-compatible endpoints (including custom `base_url`s such as Groq),
+/// LM Studio, and Ollama, queries the provider's live model-listing endpoint
+/// with a short timeout. Falls back to static provider metadata only when live
+/// discovery is unavailable and no custom OpenAI `base_url` is configured (so
+/// OpenAI-compatible third-party endpoints do not show hardcoded OpenAI models).
+pub async fn discover_provider_models(config: &ModelConfig) -> Vec<String> {
+    let Some(provider_kind) = ProviderKind::from_str(&config.provider) else {
+        return Vec::new();
+    };
+
+    match provider_kind {
+        #[cfg(feature = "openai")]
+        ProviderKind::OpenAI => {
+            let api_base = config
+                .base_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("OPENAI_API_BASE")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
+                    std::env::var("OPENAI_BASE_URL")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+
+            let api_key = config
+                .api_key_source
+                .as_deref()
+                .and_then(|source| resolve_api_key(source).ok())
+                .or_else(|| load_api_key_from_env("OPENAI_API_KEY").ok())
+                .filter(|key| !key.trim().is_empty());
+
+            let url = api_base
+                .as_deref()
+                .map(openai_models_url)
+                .unwrap_or_else(|| "https://api.openai.com/v1/models".to_string());
+
+            if let Some(models) = fetch_openai_compatible_models(
+                &url,
+                api_key.as_deref(),
+                std::time::Duration::from_secs(3),
+            )
+            .await
+            {
+                return models;
+            }
+
+            if api_base.is_none() {
+                static_provider_models(config)
+            } else {
+                Vec::new()
+            }
+        },
+        #[cfg(feature = "lmstudio")]
+        ProviderKind::LMStudio => {
+            let endpoint = config
+                .base_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("LMSTUDIO_ENDPOINT")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_else(|| "http://localhost:1234".to_string());
+            let url = lmstudio_models_url(&endpoint);
+            if let Some(models) =
+                fetch_openai_compatible_models(&url, None, std::time::Duration::from_secs(1)).await
+            {
+                return models;
+            }
+            static_provider_models(config)
+        },
+        #[cfg(feature = "ollama")]
+        ProviderKind::Ollama => {
+            let endpoint = config
+                .base_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("OLLAMA_BASE_URL")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_else(|| "http://localhost:11434".to_string());
+            let url = ollama_models_url(&endpoint);
+            if let Some(models) = fetch_ollama_models(&url, std::time::Duration::from_secs(1)).await
+            {
+                return models;
+            }
+            static_provider_models(config)
+        },
+        _ => static_provider_models(config),
+    }
+}
+
+fn static_provider_models(config: &ModelConfig) -> Vec<String> {
+    let probe = ModelConfig {
+        provider: config.provider.clone(),
+        model_name: config
+            .model_name
+            .clone()
+            .or_else(|| Some("default-model".to_string())),
+        api_key_source: Some("spec-ai-model-discovery".to_string()),
+        ..ModelConfig::default()
+    };
+    create_provider(&probe)
+        .map(|provider| provider.metadata().supported_models)
+        .unwrap_or_default()
+}
+
+#[cfg(feature = "openai")]
+fn openai_models_url(base: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    if trimmed.ends_with("/models") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/models")
+    }
+}
+
+#[cfg(feature = "lmstudio")]
+fn lmstudio_models_url(endpoint: &str) -> String {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    if trimmed.ends_with("/v1/models") {
+        trimmed.to_string()
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/models")
+    } else {
+        format!("{trimmed}/v1/models")
+    }
+}
+
+#[cfg(feature = "ollama")]
+fn ollama_models_url(endpoint: &str) -> String {
+    let trimmed = endpoint.trim().trim_end_matches('/');
+    if trimmed.ends_with("/api/tags") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/api/tags")
+    }
+}
+
+#[cfg(any(feature = "openai", feature = "lmstudio"))]
+async fn fetch_openai_compatible_models(
+    url: &str,
+    api_key: Option<&str>,
+    timeout: std::time::Duration,
+) -> Option<Vec<String>> {
+    let client = reqwest::Client::builder().timeout(timeout).build().ok()?;
+    let mut request = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/json");
+    if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let payload: serde_json::Value = response.json().await.ok()?;
+    let mut models: Vec<String> = payload
+        .get("data")?
+        .as_array()?
+        .iter()
+        .filter_map(|item| item.get("id").and_then(|id| id.as_str()))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect();
+    models.sort();
+    models.dedup();
+    if models.is_empty() {
+        None
+    } else {
+        Some(models)
+    }
+}
+
+#[cfg(feature = "ollama")]
+async fn fetch_ollama_models(url: &str, timeout: std::time::Duration) -> Option<Vec<String>> {
+    let client = reqwest::Client::builder().timeout(timeout).build().ok()?;
+    let response = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let payload: serde_json::Value = response.json().await.ok()?;
+    let mut models: Vec<String> = payload
+        .get("models")?
+        .as_array()?
+        .iter()
+        .filter_map(|item| item.get("name").and_then(|name| name.as_str()))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    models.sort();
+    models.dedup();
+    if models.is_empty() {
+        None
+    } else {
+        Some(models)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,5 +507,96 @@ mod tests {
 
         let key = load_api_key_from_file(file_path.to_str().unwrap()).unwrap();
         assert_eq!(key, "api-key-with-spaces");
+    }
+
+    #[cfg(feature = "openai")]
+    #[test]
+    fn test_openai_models_url_normalization() {
+        assert_eq!(
+            openai_models_url("https://api.groq.com/openai/v1"),
+            "https://api.groq.com/openai/v1/models"
+        );
+        assert_eq!(
+            openai_models_url("https://api.groq.com/openai/v1/"),
+            "https://api.groq.com/openai/v1/models"
+        );
+        assert_eq!(
+            openai_models_url("https://api.groq.com/openai/v1/models"),
+            "https://api.groq.com/openai/v1/models"
+        );
+    }
+
+    #[cfg(feature = "openai")]
+    #[tokio::test]
+    async fn discover_provider_models_queries_custom_openai_base_url_with_auth() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"data":[{"id":"openai/gpt-oss-120b"},{"id":"llama-3.3-70b-versatile"},{"id":"openai/gpt-oss-120b"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+
+        let config = ModelConfig {
+            provider: "openai".to_string(),
+            model_name: Some("openai/gpt-oss-120b".to_string()),
+            base_url: Some(format!("http://{addr}/openai/v1")),
+            api_key_source: Some("test-groq-token".to_string()),
+            ..ModelConfig::default()
+        };
+
+        let models = discover_provider_models(&config).await;
+        let received_request = server.await.unwrap();
+
+        assert!(
+            received_request.starts_with("GET /openai/v1/models HTTP/1.1"),
+            "unexpected request line: {received_request}"
+        );
+        assert!(
+            received_request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-groq-token"),
+            "missing bearer auth header in request: {received_request}"
+        );
+        assert_eq!(
+            models,
+            vec![
+                "llama-3.3-70b-versatile".to_string(),
+                "openai/gpt-oss-120b".to_string(),
+            ]
+        );
+    }
+
+    #[cfg(feature = "openai")]
+    #[tokio::test]
+    async fn discover_provider_models_does_not_fallback_to_gpt5_on_unreachable_custom_base_url() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let config = ModelConfig {
+            provider: "openai".to_string(),
+            model_name: Some("openai/gpt-oss-120b".to_string()),
+            base_url: Some(format!("http://{addr}/openai/v1")),
+            api_key_source: Some("test-token".to_string()),
+            ..ModelConfig::default()
+        };
+
+        let models = discover_provider_models(&config).await;
+        assert!(
+            models.is_empty(),
+            "custom base_url failure must not return hardcoded OpenAI gpt-5 models: {models:?}"
+        );
     }
 }

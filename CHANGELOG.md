@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.8.2](https://github.com/geoffsee/spec-ai/compare/v1.8.1...v1.8.2) (2026-12-21)
+
+
+### Features
+
+* **memory:** lazily backfill memory_vectors for pre-upgrade and switched embedding models ([#109](https://github.com/geoffsee/spec-ai/issues/109)) ([9e532fb](https://github.com/geoffsee/spec-ai/commit/9e532fb6276932cbebd0f5ac075a19cce524de2e)), closes [#104](https://github.com/geoffsee/spec-ai/issues/104)
+
+
+### Bug Fixes
+
+* **mcp,tui:** isolate stdio MCP child stderr and surface startup warnings ([#110](https://github.com/geoffsee/spec-ai/issues/110)) ([976e014](https://github.com/geoffsee/spec-ai/commit/976e014d501c3743a2a925fc64ca78376ad54685))
+
 ## [1.8.1](https://github.com/geoffsee/spec-ai/compare/v1.8.0...v1.8.1) (2026-12-21)
 
 

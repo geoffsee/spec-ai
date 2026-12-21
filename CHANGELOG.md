@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.8.1](https://github.com/geoffsee/spec-ai/compare/v1.8.0...v1.8.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **release:** fix containerized fetch-cloud ownership and spec-ai-cloud lockfile build ([#107](https://github.com/geoffsee/spec-ai/issues/107)) ([ada1dbe](https://github.com/geoffsee/spec-ai/commit/ada1dbeb4870224d543066a713db9638869d4079))
+
 ## [1.8.0](https://github.com/geoffsee/spec-ai/compare/v1.7.2...v1.8.0) (2026-12-21)
 
 

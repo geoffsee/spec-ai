@@ -20,7 +20,7 @@ pub use core::AgentCore;
 pub use engine::{
     AgentCoreEngine, AgentEngine, AgentEngineFactory, EngineType, NeocortexAgentEngine,
 };
-pub use factory::create_provider;
+pub use factory::{create_provider, discover_provider_models};
 pub use model::{
     GenerationConfig, ImageAttachment, ModelProvider, ModelResponse, ProviderKind, ProviderMetadata,
 };

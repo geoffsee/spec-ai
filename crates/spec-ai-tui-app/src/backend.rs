@@ -67,6 +67,10 @@ pub enum BackendEvent {
         effort: Option<spec_ai_core::config::Effort>,
         osc52: spec_ai_core::config::Osc52Mode,
     },
+    /// Asynchronously discovered/configured model IDs for `/model` autocomplete.
+    AvailableModels {
+        models: Vec<String>,
+    },
     Initialized {
         agent: Option<String>,
         active_model: Option<String>,
@@ -208,6 +212,8 @@ async fn run_backend_loop(
         effort: cli_state.agent.effort(),
         osc52: cli_state.config.ui.osc52,
     });
+    let model_discovery_gen = std::sync::Arc::new(std::sync::Mutex::new(0u64));
+    spawn_model_discovery(&cli_state, event_tx, &model_discovery_gen);
     if let Some(text) = cli_state.take_startup_notice() {
         let _ = event_tx.send(BackendEvent::JobControlResult { text });
     }
@@ -489,6 +495,15 @@ async fn run_backend_loop(
                         effort: cli_state.agent.effort(),
                         osc52: cli_state.config.ui.osc52,
                     });
+                    if matches!(
+                        command,
+                        Command::Provider(Some(_))
+                            | Command::SwitchAgent(_)
+                            | Command::Model(Some(_))
+                    ) || rebuilds_session(&command)
+                    {
+                        spawn_model_discovery(&cli_state, event_tx, &model_discovery_gen);
+                    }
                     let _ = event_tx.send(BackendEvent::CommandResult {
                         agent,
                         active_model,
@@ -826,6 +841,82 @@ fn default_model_for_provider(provider: &str) -> Option<&'static str> {
     }
 }
 
+fn effective_model_config(cli_state: &CliState) -> spec_ai_core::config::ModelConfig {
+    let mut model_config = cli_state.config.model.clone();
+    if let Some(profile) = cli_state
+        .registry
+        .active_name()
+        .and_then(|name| cli_state.registry.get(&name))
+    {
+        if let Some(provider) = profile.model_provider {
+            model_config.provider = provider;
+        }
+        if let Some(model_name) = profile.model_name {
+            model_config.model_name = Some(model_name);
+        }
+    }
+    model_config
+}
+
+fn merge_discovered_and_configured_models(
+    discovered: Vec<String>,
+    config: &spec_ai_core::config::ModelConfig,
+) -> Vec<String> {
+    let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push_unique = |candidate: &str| {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            models.push(trimmed.to_string());
+        }
+    };
+
+    for model in discovered {
+        push_unique(&model);
+    }
+    if let Some(active) = config.model_name.as_deref() {
+        push_unique(active);
+    }
+    if let Some(code_model) = config.code_model.as_deref() {
+        push_unique(code_model);
+    }
+    for route_model in config.effort_routes.values() {
+        push_unique(route_model);
+    }
+    models
+}
+
+fn spawn_model_discovery(
+    cli_state: &CliState,
+    event_tx: &UnboundedSender<BackendEvent>,
+    generation: &std::sync::Arc<std::sync::Mutex<u64>>,
+) {
+    let model_config = effective_model_config(cli_state);
+    // Immediately replace any previous provider's cached model IDs with a
+    // configured-only list while live discovery runs in the background.
+    // Holding the short-lived generation mutex across the non-blocking channel
+    // send guarantees older discovery tasks cannot interleave a stale send.
+    let immediate_models = merge_discovered_and_configured_models(Vec::new(), &model_config);
+    let ticket = {
+        let mut guard = generation.lock().unwrap();
+        *guard += 1;
+        let _ = event_tx.send(BackendEvent::AvailableModels {
+            models: immediate_models,
+        });
+        *guard
+    };
+    let event_tx = event_tx.clone();
+    let generation = generation.clone();
+    tokio::spawn(async move {
+        let discovered = spec_ai_core::agent::discover_provider_models(&model_config).await;
+        let models = merge_discovered_and_configured_models(discovered, &model_config);
+        let guard = generation.lock().unwrap();
+        if *guard == ticket {
+            let _ = event_tx.send(BackendEvent::AvailableModels { models });
+        }
+    });
+}
+
 fn status_message_for_cli_state(cli_state: &CliState, command: &Command) -> String {
     match command {
         Command::Provider(None) => {
@@ -929,7 +1020,7 @@ mod tests {
                     );
                 },
                 BackendEvent::CommandResult { .. } => break,
-                BackendEvent::Preferences { .. } => {},
+                BackendEvent::Preferences { .. } | BackendEvent::AvailableModels { .. } => {},
                 event => panic!("unexpected command event: {event:?}"),
             }
         }
@@ -1665,7 +1756,9 @@ cortex_mode = "off"
                 BackendEvent::CommandResult { response, .. } => {
                     break response.unwrap_or_default();
                 },
-                BackendEvent::Preferences { .. } | BackendEvent::GoalUpdate { .. } => {},
+                BackendEvent::Preferences { .. }
+                | BackendEvent::GoalUpdate { .. }
+                | BackendEvent::AvailableModels { .. } => {},
                 other => panic!("unexpected event for /mcp: {other:?}"),
             }
         };
@@ -1720,6 +1813,147 @@ cortex_mode = "off"
             stderr.is_empty(),
             "expected zero bytes on parent stderr during TUI backend startup, got: {stderr:?}"
         );
+    }
+
+    #[test]
+    fn merge_discovered_and_configured_models_deduplicates_and_includes_routes() {
+        let mut config = spec_ai_core::config::ModelConfig {
+            provider: "openai".to_string(),
+            model_name: Some("openai/gpt-oss-120b".to_string()),
+            code_model: Some("qwen/qwen3-32b".to_string()),
+            ..Default::default()
+        };
+        config.effort_routes.insert(
+            spec_ai_core::config::Effort::High,
+            "llama-3.3-70b-versatile".to_string(),
+        );
+
+        let merged = merge_discovered_and_configured_models(
+            vec![
+                "llama-3.3-70b-versatile".to_string(),
+                "openai/gpt-oss-120b".to_string(),
+            ],
+            &config,
+        );
+        assert_eq!(
+            merged,
+            vec![
+                "llama-3.3-70b-versatile".to_string(),
+                "openai/gpt-oss-120b".to_string(),
+                "qwen/qwen3-32b".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn backend_discovers_models_from_custom_base_url_and_refreshes_on_provider_switch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let body =
+                r#"{"data":[{"id":"llama-3.3-70b-versatile"},{"id":"openai/gpt-oss-120b"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.duckdb");
+        let config_path = dir.path().join("spec-ai.config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"[database]
+path = "{}"
+
+[model]
+provider = "openai"
+model_name = "openai/gpt-oss-120b"
+base_url = "http://{}/openai/v1"
+api_key_source = "test-groq-key"
+
+[mcp]
+enabled = false
+
+[embeddings]
+provider = "off"
+"#,
+                db_path.display(),
+                addr
+            ),
+        )
+        .unwrap();
+
+        let mut handle = spawn_backend(Some(config_path), None, None, None).unwrap();
+
+        let mut discovered = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(BackendEvent::AvailableModels { models })) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), handle.event_rx.recv())
+                    .await
+                && models.iter().any(|id| id == "llama-3.3-70b-versatile")
+            {
+                discovered = Some(models);
+                break;
+            }
+        }
+        server.await.unwrap();
+
+        assert_eq!(
+            discovered,
+            Some(vec![
+                "llama-3.3-70b-versatile".to_string(),
+                "openai/gpt-oss-120b".to_string(),
+            ])
+        );
+
+        handle
+            .request_tx
+            .send(BackendRequest::Submit {
+                input: "/provider mock".to_string(),
+                images: Vec::new(),
+            })
+            .unwrap();
+
+        let mut switched_models = None;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            let Ok(Some(BackendEvent::AvailableModels { models })) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), handle.event_rx.recv())
+                    .await
+            else {
+                continue;
+            };
+            assert!(
+                !models.iter().any(|id| id == "llama-3.3-70b-versatile"),
+                "stale previous-provider model leaked after /provider switch: {models:?}"
+            );
+            if models.iter().any(|id| id == "mock-model") {
+                switched_models = Some(models);
+                break;
+            }
+        }
+        assert!(
+            switched_models
+                .as_deref()
+                .is_some_and(|m| m.iter().any(|id| id == "mock-model")),
+            "expected /provider mock to refresh available models, got: {switched_models:?}"
+        );
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let _ = handle
+            .request_tx
+            .send(BackendRequest::Shutdown { done: done_tx });
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), done_rx).await;
     }
 }
 

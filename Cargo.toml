@@ -14,6 +14,7 @@ members = [
     "crates/spec-ai-plugin",
     "crates/spec-ai-collective",
     "crates/spec-ai-tui",
+    "crates/spec-ai-tui-bridge",
     "crates/spec-ai-tui-app",
     "crates/spec-ai-knowledge-graph",
     "crates/spec-ai-graph-sync",
@@ -82,6 +83,9 @@ blake3 = "1.8.5"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
+dioxus-core = "0.7"
+ratatui = "0.30"
+unicode-width = "0.2"
 directories = "5"
 dirs-next = "2"
 duckdb = { version = "1", default-features = false }
@@ -148,6 +152,7 @@ spec-ai-knowledge-graph = { path = "crates/spec-ai-knowledge-graph" }
 spec-ai-plugin = { path = "crates/spec-ai-plugin" }
 spec-ai-policy = { path = "crates/spec-ai-policy" }
 spec-ai-tui = { path = "crates/spec-ai-tui" }
+spec-ai-tui-bridge = { path = "crates/spec-ai-tui-bridge" }
 spec-ai-tui-app = { path = "crates/spec-ai-tui-app" }
 spec-ai-cli = { path = "crates/spec-ai-cli" }
 spec-ai-otel = { path = "crates/spec-ai-otel" }

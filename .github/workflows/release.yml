@@ -186,7 +186,9 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           set -euo pipefail
-          cargo build --locked --release --manifest-path crates/spec-ai-cloud/Cargo.toml --features bundled --target-dir target
+          # crates/spec-ai-cloud is a separate private submodule whose Cargo.lock
+          # depends on local workspace path crates bumped by release-please.
+          cargo build --release --manifest-path crates/spec-ai-cloud/Cargo.toml --features bundled --target-dir target
           cargo build --locked --release -p spec-ai-otel-relay -p spec-ai-monitor
           # The official binary must carry the cloud extension.
           target/release/spec-ai auth --help >/dev/null
@@ -264,7 +266,9 @@ jobs:
         run: |
           set -euo pipefail
           export ORT_STRATEGY=download
-          cargo build --locked --release --manifest-path crates/spec-ai-cloud/Cargo.toml --features bundled --target-dir target
+          # crates/spec-ai-cloud is a separate private submodule whose Cargo.lock
+          # depends on local workspace path crates bumped by release-please.
+          cargo build --release --manifest-path crates/spec-ai-cloud/Cargo.toml --features bundled --target-dir target
           cargo build --locked --release -p spec-ai-otel-relay -p spec-ai-monitor
           # The official binary must carry the cloud extension.
           target/release/spec-ai auth --help >/dev/null
@@ -332,7 +336,9 @@ jobs:
         run: |
           set -euo pipefail
           export ORT_STRATEGY=download
-          cargo build --locked --release --manifest-path crates/spec-ai-cloud/Cargo.toml --features bundled --target-dir target
+          # crates/spec-ai-cloud is a separate private submodule whose Cargo.lock
+          # depends on local workspace path crates bumped by release-please.
+          cargo build --release --manifest-path crates/spec-ai-cloud/Cargo.toml --features bundled --target-dir target
           cargo build --locked --release -p spec-ai-otel-relay -p spec-ai-monitor
           # The official binary must carry the cloud extension.
           target/release/spec-ai auth --help >/dev/null

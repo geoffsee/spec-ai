@@ -1,5 +1,8 @@
 use super::*;
 
+const LAZY_BACKFILL_LIMIT: usize = 200;
+const LAZY_BACKFILL_BATCH_SIZE: usize = 64;
+
 impl AgentCore {
     #[cfg(test)]
     pub(super) async fn recall_memories(&self, query: &str) -> Result<RecallResult> {
@@ -224,6 +227,8 @@ impl AgentCore {
             });
         };
         let embedding_model = format!("{}:{}", client.provider_name(), client.model());
+        self.backfill_missing_memory_vectors(client, &embedding_model)
+            .await;
         let recalled = self.persistence.recall_top_k_for_model(
             &self.session_id,
             &query_embedding,
@@ -336,6 +341,115 @@ impl AgentCore {
                 matches,
             }),
         })
+    }
+
+    async fn backfill_missing_memory_vectors(
+        &self,
+        client: &EmbeddingsClient,
+        embedding_model: &str,
+    ) {
+        self.backfill_missing_memory_vectors_with_limit(
+            client,
+            embedding_model,
+            LAZY_BACKFILL_LIMIT,
+        )
+        .await;
+    }
+
+    async fn backfill_missing_memory_vectors_with_limit(
+        &self,
+        client: &EmbeddingsClient,
+        embedding_model: &str,
+        limit: usize,
+    ) {
+        if limit == 0 {
+            return;
+        }
+        let mut missing = match self.persistence.list_messages_missing_embedding_for_model(
+            &self.session_id,
+            embedding_model,
+            limit,
+        ) {
+            Ok(messages) => messages,
+            Err(err) => {
+                warn!(
+                    session_id = %self.session_id,
+                    embedding_model,
+                    "Failed to list messages missing memory vectors: {}",
+                    err
+                );
+                return;
+            },
+        };
+        missing.retain(|m| !m.content.trim().is_empty());
+        if missing.is_empty() {
+            return;
+        }
+
+        let backfill_timer = Instant::now();
+        let mut backfilled = 0usize;
+        for chunk in missing.chunks(LAZY_BACKFILL_BATCH_SIZE) {
+            let inputs: Vec<&str> = chunk.iter().map(|m| m.content.as_str()).collect();
+            let embeddings = match client.embed_batch(&inputs).await {
+                Ok(embeddings) => embeddings,
+                Err(err) => {
+                    warn!(
+                        session_id = %self.session_id,
+                        embedding_model,
+                        batch_len = chunk.len(),
+                        "Failed to batch-embed messages during lazy memory backfill: {}",
+                        err
+                    );
+                    break;
+                },
+            };
+
+            if embeddings.len() != chunk.len() {
+                warn!(
+                    session_id = %self.session_id,
+                    embedding_model,
+                    expected = chunk.len(),
+                    actual = embeddings.len(),
+                    "Embedding batch count mismatch during lazy memory backfill"
+                );
+            }
+
+            for (message, embedding) in chunk.iter().zip(embeddings) {
+                if embedding.is_empty() {
+                    continue;
+                }
+                match self.persistence.insert_memory_vector_for_model(
+                    &self.session_id,
+                    Some(message.id),
+                    &embedding,
+                    Some(embedding_model),
+                ) {
+                    Ok(_) => {
+                        backfilled += 1;
+                    },
+                    Err(err) => {
+                        warn!(
+                            session_id = %self.session_id,
+                            message_id = message.id,
+                            embedding_model,
+                            "Failed to persist backfilled memory vector: {}",
+                            err
+                        );
+                    },
+                }
+            }
+        }
+
+        self.log_timing("recall_memories.backfill_vectors", backfill_timer);
+        if backfilled > 0 {
+            debug!(
+                session_id = %self.session_id,
+                embedding_model,
+                backfilled,
+                candidates = missing.len(),
+                "Lazily backfilled memory vectors for active embedding model"
+            );
+        }
     }
 
     async fn expand_semantic_graph_messages(
@@ -2022,5 +2136,345 @@ mod compact_recall_tests {
             vec![turn2_query.to_string()],
             "remote 'openai' provider must only embed the user recall query, never worktree W_decl or W_full files: {sent:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn lazy_backfill_reembeds_null_and_cross_model_messages_preserving_fk_rows() {
+        use crate::embeddings::EmbeddingsService;
+        use async_trait::async_trait;
+
+        struct TrackingEmbeddings {
+            recorded_inputs: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl EmbeddingsService for TrackingEmbeddings {
+            async fn create_embeddings(
+                &self,
+                _model: &str,
+                inputs: Vec<String>,
+            ) -> Result<Vec<Vec<f32>>> {
+                self.recorded_inputs
+                    .lock()
+                    .unwrap()
+                    .extend(inputs.iter().cloned());
+                Ok(inputs
+                    .into_iter()
+                    .map(|text| {
+                        let lower = text.to_ascii_lowercase();
+                        if lower.contains("quartz") {
+                            vec![1.0, 0.0]
+                        } else if lower.contains("basalt") {
+                            vec![0.8, 0.2]
+                        } else {
+                            vec![0.0, 1.0]
+                        }
+                    })
+                    .collect())
+            }
+
+            fn provider_name(&self) -> &str {
+                "model2vec"
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("lazy_backfill.duckdb");
+        let mut agent = build_graph_test_agent(&db_path, "sess-backfill", false, false);
+        let recorded_inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        agent.embeddings_client = Some(EmbeddingsClient::with_service(
+            "blink-local",
+            Arc::new(TrackingEmbeddings {
+                recorded_inputs: Arc::clone(&recorded_inputs),
+            }),
+        ));
+        let active_model = "model2vec:blink-local";
+
+        // 1. Pre-upgrade message with NULL embedding_model and a graph_nodes FK referencing it.
+        let legacy_msg_id = agent
+            .persistence
+            .insert_message(
+                "sess-backfill",
+                MessageRole::User,
+                "Quartz scheduler runs every hour.",
+            )
+            .unwrap();
+        let legacy_vec_id = agent
+            .persistence
+            .insert_memory_vector("sess-backfill", Some(legacy_msg_id), &[0.25, 0.25, 0.25])
+            .unwrap();
+        let fk_node_id = agent
+            .persistence
+            .insert_graph_node(
+                "sess-backfill",
+                NodeType::Message,
+                "UserMessage",
+                &json!({"message_id": legacy_msg_id}),
+                Some(legacy_vec_id),
+            )
+            .unwrap();
+
+        // 2. Cross-model message tagged with an older OpenAI model.
+        let cross_msg_id = agent
+            .persistence
+            .insert_message(
+                "sess-backfill",
+                MessageRole::Assistant,
+                "Basalt cache invalidation policy.",
+            )
+            .unwrap();
+        let cross_vec_id = agent
+            .persistence
+            .insert_memory_vector_for_model(
+                "sess-backfill",
+                Some(cross_msg_id),
+                &[0.1, 0.2, 0.3, 0.4],
+                Some("openai:text-embedding-3-small"),
+            )
+            .unwrap();
+
+        // 3. Message already embedded for the active model (should not be re-embedded).
+        let already_msg_id = agent
+            .persistence
+            .insert_message(
+                "sess-backfill",
+                MessageRole::User,
+                "Already embedded under active model.",
+            )
+            .unwrap();
+        agent
+            .persistence
+            .insert_memory_vector_for_model(
+                "sess-backfill",
+                Some(already_msg_id),
+                &[0.0, 1.0],
+                Some(active_model),
+            )
+            .unwrap();
+
+        // 4. Empty/whitespace message (should be ignored by backfill).
+        agent
+            .persistence
+            .insert_message("sess-backfill", MessageRole::User, "   \n\t  ")
+            .unwrap();
+
+        // 5. Recent filler messages so legacy_msg_id and cross_msg_id are outside RECENT_CONTEXT=2.
+        for i in 0..3 {
+            let filler_id = agent
+                .persistence
+                .insert_message(
+                    "sess-backfill",
+                    MessageRole::User,
+                    &format!("Recent unrelated ping {i}"),
+                )
+                .unwrap();
+            agent
+                .persistence
+                .insert_memory_vector_for_model(
+                    "sess-backfill",
+                    Some(filler_id),
+                    &[0.0, 1.0],
+                    Some(active_model),
+                )
+                .unwrap();
+        }
+
+        // First recall triggers lazy backfill for legacy + cross-model messages and recalls them.
+        let recalled = agent
+            .recall_memories("Tell me about quartz and basalt")
+            .await
+            .unwrap();
+        let recalled_ids: Vec<i64> = recalled.messages.iter().map(|m| m.id).collect();
+        assert!(
+            recalled_ids.contains(&legacy_msg_id),
+            "expected pre-upgrade NULL-model message to be backfilled and recalled, got: {recalled_ids:?}"
+        );
+        assert!(
+            recalled_ids.contains(&cross_msg_id),
+            "expected cross-model message to be backfilled and recalled, got: {recalled_ids:?}"
+        );
+
+        let first_inputs = recorded_inputs.lock().unwrap().clone();
+        assert!(
+            first_inputs
+                .iter()
+                .any(|s| s == "Quartz scheduler runs every hour.")
+        );
+        assert!(
+            first_inputs
+                .iter()
+                .any(|s| s == "Basalt cache invalidation policy.")
+        );
+        assert!(
+            !first_inputs
+                .iter()
+                .any(|s| s == "Already embedded under active model."),
+            "already-embedded message should not be re-embedded: {first_inputs:?}"
+        );
+
+        // Old FK-referenced memory_vectors rows and cross-model rows must be preserved.
+        let fk_node = agent
+            .persistence
+            .get_graph_node(fk_node_id)
+            .unwrap()
+            .expect("FK-referenced graph node must remain intact");
+        assert_eq!(fk_node.embedding_id, Some(legacy_vec_id));
+
+        let cross_scoped = agent
+            .persistence
+            .recall_top_k_for_model(
+                "sess-backfill",
+                &[0.1, 0.2, 0.3, 0.4],
+                5,
+                Some("openai:text-embedding-3-small"),
+            )
+            .unwrap();
+        assert_eq!(cross_scoped.len(), 1);
+        assert_eq!(cross_scoped[0].0.id, cross_vec_id);
+
+        // Second recall should perform zero backfill embedding calls (only the query).
+        recorded_inputs.lock().unwrap().clear();
+        let _recalled_again = agent.recall_memories("quartz follow up").await.unwrap();
+        let second_inputs = recorded_inputs.lock().unwrap().clone();
+        assert_eq!(second_inputs, vec!["quartz follow up".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn lazy_backfill_handles_embed_error_gracefully_and_never_scores_incompatible_vectors() {
+        use crate::embeddings::EmbeddingsService;
+        use async_trait::async_trait;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FailOnBackfillEmbeddings {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl EmbeddingsService for FailOnBackfillEmbeddings {
+            async fn create_embeddings(
+                &self,
+                _model: &str,
+                inputs: Vec<String>,
+            ) -> Result<Vec<Vec<f32>>> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    // First call is the query embedding.
+                    Ok(vec![vec![1.0, 0.0]; inputs.len()])
+                } else {
+                    anyhow::bail!("simulated backfill provider outage")
+                }
+            }
+
+            fn provider_name(&self) -> &str {
+                "model2vec"
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("backfill_err.duckdb");
+        let mut agent = build_graph_test_agent(&db_path, "sess-err", false, false);
+        agent.embeddings_client = Some(EmbeddingsClient::with_service(
+            "blink-local",
+            Arc::new(FailOnBackfillEmbeddings {
+                calls: AtomicUsize::new(0),
+            }),
+        ));
+
+        // Seed an older message with a NULL-model vector matching [1.0, 0.0] and a cross-model
+        // vector also matching [1.0, 0.0], plus 2 recent filler messages so neither is in RECENT_CONTEXT.
+        let legacy_msg_id = agent
+            .persistence
+            .insert_message("sess-err", MessageRole::User, "Legacy secret note")
+            .unwrap();
+        agent
+            .persistence
+            .insert_memory_vector("sess-err", Some(legacy_msg_id), &[1.0, 0.0])
+            .unwrap();
+        let cross_msg_id = agent
+            .persistence
+            .insert_message("sess-err", MessageRole::User, "Cross-model secret note")
+            .unwrap();
+        agent
+            .persistence
+            .insert_memory_vector_for_model(
+                "sess-err",
+                Some(cross_msg_id),
+                &[1.0, 0.0],
+                Some("openai:text-embedding-3-small"),
+            )
+            .unwrap();
+        for i in 0..2 {
+            let filler_id = agent
+                .persistence
+                .insert_message("sess-err", MessageRole::User, &format!("Recent filler {i}"))
+                .unwrap();
+            agent
+                .persistence
+                .insert_memory_vector_for_model(
+                    "sess-err",
+                    Some(filler_id),
+                    &[0.0, 1.0],
+                    Some("model2vec:blink-local"),
+                )
+                .unwrap();
+        }
+
+        // Backfill fails, but recall must succeed and must NOT score NULL-model or cross-model vectors.
+        let recalled = agent
+            .recall_memories("Legacy secret note")
+            .await
+            .expect("recall must not fail when lazy backfill fails");
+        let recalled_ids: Vec<i64> = recalled.messages.iter().map(|m| m.id).collect();
+        assert!(!recalled_ids.contains(&legacy_msg_id));
+        assert!(!recalled_ids.contains(&cross_msg_id));
+    }
+
+    #[tokio::test]
+    async fn lazy_backfill_respects_per_call_limit() {
+        use crate::embeddings::EmbeddingsService;
+        use async_trait::async_trait;
+
+        struct ConstantEmbeddings;
+        #[async_trait]
+        impl EmbeddingsService for ConstantEmbeddings {
+            async fn create_embeddings(
+                &self,
+                _model: &str,
+                inputs: Vec<String>,
+            ) -> Result<Vec<Vec<f32>>> {
+                Ok(vec![vec![1.0, 0.0]; inputs.len()])
+            }
+
+            fn provider_name(&self) -> &str {
+                "model2vec"
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("backfill_limit.duckdb");
+        let agent = build_graph_test_agent(&db_path, "sess-limit", false, false);
+        let client = EmbeddingsClient::with_service("blink-local", Arc::new(ConstantEmbeddings));
+        let active_model = "model2vec:blink-local";
+
+        let mut msg_ids = Vec::new();
+        for i in 0..5 {
+            msg_ids.push(
+                agent
+                    .persistence
+                    .insert_message("sess-limit", MessageRole::User, &format!("Message {i}"))
+                    .unwrap(),
+            );
+        }
+
+        // First bounded pass backfills only the 2 most recent messages.
+        agent
+            .backfill_missing_memory_vectors_with_limit(&client, active_model, 2)
+            .await;
+        let remaining = agent
+            .persistence
+            .list_messages_missing_embedding_for_model("sess-limit", active_model, 10)
+            .unwrap();
+        let remaining_ids: Vec<i64> = remaining.iter().map(|m| m.id).collect();
+        assert_eq!(remaining_ids, vec![msg_ids[2], msg_ids[1], msg_ids[0]]);
     }
 }

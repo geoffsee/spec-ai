@@ -22,7 +22,8 @@ runs:
           echo "::error::SPEC_AI_CLOUD_TOKEN is not set; refusing to build a release without spec-ai-cloud" >&2
           exit 1
         fi
-        sha=$(git ls-tree HEAD crates/spec-ai-cloud | awk '$2 == "commit" { print $3 }')
+        # Containerized jobs (e.g. build-linux-x86_64) run as root over a host-owned checkout.
+        sha=$(git -c "safe.directory=$(pwd)" ls-tree HEAD crates/spec-ai-cloud | awk '$2 == "commit" { print $3 }')
         if [ -z "${sha}" ]; then
           echo "::error::crates/spec-ai-cloud is not a gitlink in this checkout" >&2
           exit 1

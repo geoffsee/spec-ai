@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.8.0](https://github.com/geoffsee/spec-ai/compare/v1.7.2...v1.8.0) (2026-12-21)
+
+
+### Features
+
+* **cloud:** optional hosted-cloud hooks and private spec-ai-cloud submodule ([#103](https://github.com/geoffsee/spec-ai/issues/103)) ([2f3b2b7](https://github.com/geoffsee/spec-ai/commit/2f3b2b705d0b41a7cfad0e20997cf4acf5b2c1e6))
+* **tui:** port spec-ai-tui-app to vendored Dioxus/Ratatui ViewNode bridge ([#102](https://github.com/geoffsee/spec-ai/issues/102)) ([f327abe](https://github.com/geoffsee/spec-ai/commit/f327abebf12c440948ddfdfd8a5fc52b34905ffe))
+
 ## [1.7.2](https://github.com/geoffsee/spec-ai/compare/v1.7.1...v1.7.2) (2026-12-20)
 
 

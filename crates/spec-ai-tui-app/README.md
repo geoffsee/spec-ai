@@ -1,25 +1,27 @@
 # spec-ai-tui-app
 
-Interactive terminal UI application for spec-ai built on spec-ai-tui.
-
-## Overview
-
-This crate provides a full-featured terminal application for interacting with spec-ai agents. It uses the `spec-ai-tui` framework for rendering and the `spec-ai-core` runtime for agent execution.
-
-- **Chat Interface**: Interactive conversation with AI agents
-- **Backend Integration**: Async communication with spec-ai-core
-- **State Management**: Elm-inspired application state handling
-- **Event Handling**: Keyboard and terminal event processing
+Interactive terminal UI application for `spec-ai` built on the 3-layer Dioxus `VirtualDom` -> `ViewNode` -> `Ratatui` bridge (`spec-ai-tui-bridge`, vendored and extended from `geoffsee/muxox`).
 
 ## Architecture
 
 ```
+Layer 1 (Dioxus VirtualDom):  ui::tui_root() reads AppState + ViewportSize
+                                    │
+                                    ▼
+Layer 2 (View Model):         spec_ai_tui_bridge::ViewNode declarative tree
+                                    │
+                                    ▼
+Layer 3 (Ratatui Renderer):   spec_ai_tui_bridge::render_view(&mut ratatui::Frame, ...)
+```
+
+```
 spec-ai-tui-app
-├── backend.rs    # Async backend for agent communication
-├── handlers.rs   # Event handlers for user input
-├── models.rs     # Data models for UI state
-├── state.rs      # Application state management
-└── ui.rs         # UI rendering logic
+├── backend.rs    # Async backend bridging CliState / spec-ai-core via mpsc channels
+├── handlers.rs   # Keyboard, paste, slash-command, and clipboard event handlers
+├── lib.rs        # LocalSet + DioxusTuiBridge + ratatui::Terminal reactive event loop
+├── models.rs     # Data models for chat messages and tool activities
+├── state.rs      # Application state and BackendEvent reducer
+└── ui.rs         # Headless Dioxus root component producing ViewNode trees
 ```
 
 ## Running
@@ -41,18 +43,5 @@ Or with an explicit config path:
 use spec_ai_tui_app::run_tui;
 use std::path::PathBuf;
 
-run_tui(Some(PathBuf::from("~/.config/spec-ai/config.toml"))).await?;
+run_tui(Some(PathBuf::from("~/.spec-ai/spec-ai.config.toml"))).await?;
 ```
-
-## Dependencies
-
-- `spec-ai-core` - Agent runtime and tool execution
-- `spec-ai-tui` - TUI framework for rendering
-- `tokio` - Async runtime
-- `chrono` - Timestamp handling
-
-## Usage
-
-This crate is typically invoked through `spec-ai-cli` rather than used directly.
-
-For end-user documentation, see the main [spec-ai README](../../README.md).

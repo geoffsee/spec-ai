@@ -310,15 +310,27 @@ impl Persistence {
 
     // ---------- Memory Vectors ----------
 
-    /// Insert a memory vector and return its ID.
+    /// Insert a memory vector without a model tag and return its ID.
     pub fn insert_memory_vector(
         &self,
         session_id: &str,
         message_id: Option<i64>,
         embedding: &[f32],
     ) -> anyhow::Result<i64> {
+        self.insert_memory_vector_for_model(session_id, message_id, embedding, None)
+    }
+
+    /// Insert a memory vector tagged with the producing embedding model identifier and return its ID.
+    pub fn insert_memory_vector_for_model(
+        &self,
+        session_id: &str,
+        message_id: Option<i64>,
+        embedding: &[f32],
+        embedding_model: Option<&str>,
+    ) -> anyhow::Result<i64> {
         let started = std::time::Instant::now();
-        let result = self.insert_memory_vector_impl(session_id, message_id, embedding);
+        let result =
+            self.insert_memory_vector_impl(session_id, message_id, embedding, embedding_model);
         spec_ai_otel::instrument::record_histogram(
             "db.memory",
             started.elapsed().as_secs_f64() * 1000.0,
@@ -332,22 +344,27 @@ impl Persistence {
         session_id: &str,
         message_id: Option<i64>,
         embedding: &[f32],
+        embedding_model: Option<&str>,
     ) -> anyhow::Result<i64> {
         let rt = tokio::runtime::Handle::try_current().ok();
         match rt {
             Some(handle) => block_on_handle(
                 &handle,
-                self.backend
-                    .memory_repository()
-                    .insert_memory_vector(session_id, message_id, embedding),
+                self.backend.memory_repository().insert_memory_vector(
+                    session_id,
+                    message_id,
+                    embedding,
+                    embedding_model,
+                ),
             ),
             None => {
                 let rt = tokio::runtime::Runtime::new()?;
-                rt.block_on(
-                    self.backend
-                        .memory_repository()
-                        .insert_memory_vector(session_id, message_id, embedding),
-                )
+                rt.block_on(self.backend.memory_repository().insert_memory_vector(
+                    session_id,
+                    message_id,
+                    embedding,
+                    embedding_model,
+                ))
             },
         }
     }
@@ -359,8 +376,19 @@ impl Persistence {
         query_embedding: &[f32],
         k: usize,
     ) -> anyhow::Result<Vec<(MemoryVector, f32)>> {
+        self.recall_top_k_for_model(session_id, query_embedding, k, None)
+    }
+
+    /// Recall top-k memory vectors scoped to `embedding_model` (preventing cross-model comparisons).
+    pub fn recall_top_k_for_model(
+        &self,
+        session_id: &str,
+        query_embedding: &[f32],
+        k: usize,
+        embedding_model: Option<&str>,
+    ) -> anyhow::Result<Vec<(MemoryVector, f32)>> {
         let started = std::time::Instant::now();
-        let result = self.recall_top_k_impl(session_id, query_embedding, k);
+        let result = self.recall_top_k_impl(session_id, query_embedding, k, embedding_model);
         spec_ai_otel::instrument::record_histogram(
             "db.memory",
             started.elapsed().as_secs_f64() * 1000.0,
@@ -374,14 +402,18 @@ impl Persistence {
         session_id: &str,
         query_embedding: &[f32],
         k: usize,
+        embedding_model: Option<&str>,
     ) -> anyhow::Result<Vec<(MemoryVector, f32)>> {
         let rt = tokio::runtime::Handle::try_current().ok();
         match rt {
             Some(handle) => block_on_handle(
                 &handle,
-                self.backend
-                    .memory_repository()
-                    .recall_top_k(session_id, query_embedding, k),
+                self.backend.memory_repository().recall_top_k(
+                    session_id,
+                    query_embedding,
+                    k,
+                    embedding_model,
+                ),
             ),
             None => {
                 let rt = tokio::runtime::Runtime::new()?;
@@ -389,6 +421,7 @@ impl Persistence {
                     session_id,
                     query_embedding,
                     k,
+                    embedding_model,
                 ))
             },
         }
@@ -1932,6 +1965,31 @@ mod tests {
 
         let recalled = persistence.recall_top_k("test-session", &[0.1, 0.2, 0.3], 5)?;
         assert_eq!(recalled.len(), 1);
+
+        // Model-scoped recall excludes legacy untagged (NULL) vectors and vectors
+        // produced by a different embedding model.
+        let openai_vec = persistence.insert_memory_vector_for_model(
+            "test-session",
+            Some(msg_id),
+            &[1.0, 0.0, 0.0],
+            Some("openai:text-embedding-3-small"),
+        )?;
+        let blink_vec = persistence.insert_memory_vector_for_model(
+            "test-session",
+            Some(msg_id),
+            &[0.0, 1.0, 0.0],
+            Some("model2vec:minishlab/blink-code-16M"),
+        )?;
+        let scoped = persistence.recall_top_k_for_model(
+            "test-session",
+            &[1.0, 0.0, 0.0],
+            5,
+            Some("model2vec:minishlab/blink-code-16M"),
+        )?;
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].0.id, blink_vec);
+        assert_ne!(scoped[0].0.id, mem_id);
+        assert_ne!(scoped[0].0.id, openai_vec);
 
         // Test session listing
         let sessions = persistence.list_sessions()?;

@@ -1,0 +1,17 @@
+[package]
+name = "spec-ai-tui-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Headless Dioxus VirtualDom to Ratatui ViewNode rendering bridge (vendored and extended from muxox/tui-bridge)"
+
+[dependencies]
+anyhow = { workspace = true }
+crossterm = { workspace = true }
+dioxus-core = { workspace = true }
+ratatui = { workspace = true }
+unicode-width = { workspace = true }
+
+[lints]
+workspace = true

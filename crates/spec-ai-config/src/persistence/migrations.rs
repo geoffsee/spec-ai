@@ -108,6 +108,11 @@ const MIGRATIONS: &[Migration] = &[
         filename: "0020_add_model_usage_cached_tokens.sql",
         sql: include_str!("migrations/0020_add_model_usage_cached_tokens.sql"),
     },
+    Migration {
+        version: 21,
+        filename: "0021_add_memory_vectors_embedding_model.sql",
+        sql: include_str!("migrations/0021_add_memory_vectors_embedding_model.sql"),
+    },
 ];
 
 pub fn run(conn: &Connection) -> Result<()> {

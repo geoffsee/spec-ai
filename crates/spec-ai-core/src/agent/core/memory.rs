@@ -365,7 +365,7 @@ impl AgentCore {
         if limit == 0 {
             return;
         }
-        let missing = match self.persistence.list_messages_missing_embedding_for_model(
+        let mut missing = match self.persistence.list_messages_missing_embedding_for_model(
             &self.session_id,
             embedding_model,
             limit,
@@ -381,6 +381,7 @@ impl AgentCore {
                 return;
             },
         };
+        missing.retain(|m| !m.content.trim().is_empty());
         if missing.is_empty() {
             return;
         }

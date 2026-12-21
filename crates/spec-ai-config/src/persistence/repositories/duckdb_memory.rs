@@ -94,7 +94,7 @@ impl MemoryRepository for DuckDBMemoryRepository {
             "SELECT m.id, m.session_id, m.role, m.content, CAST(m.created_at AS TEXT) as created_at
              FROM messages m
              WHERE m.session_id = ?
-               AND LENGTH(TRIM(m.content, ' ' || CHR(9) || CHR(10) || CHR(13))) > 0
+               AND regexp_matches(m.content, '[^\\s\\x0b\\x0c\\x{0085}\\p{Z}]')
                AND NOT EXISTS (
                    SELECT 1
                    FROM memory_vectors mv

@@ -2076,9 +2076,12 @@ mod tests {
             Some(old_model),
         )?;
 
-        // 3. Empty and whitespace-only messages -> should be excluded.
+        // 3. Empty and whitespace-only messages (including control & Unicode whitespace) -> excluded.
         let _m_empty = persistence.insert_message("sess-a", MessageRole::User, "")?;
         let _m_ws = persistence.insert_message("sess-a", MessageRole::User, " \t\n\r ")?;
+        let _m_ctrl_ws = persistence.insert_message("sess-a", MessageRole::User, "\x0b\x0c")?;
+        let _m_unicode_ws =
+            persistence.insert_message("sess-a", MessageRole::User, "\u{00A0}\u{2003}\u{3000}")?;
 
         // 4. Already embedded for active_model (even if it also has a NULL row or duplicate active rows) -> excluded.
         let m_done = persistence.insert_message("sess-a", MessageRole::User, "already embedded")?;
@@ -2096,9 +2099,12 @@ mod tests {
             Some(active_model),
         )?;
 
-        // 5. Unembedded message (no memory_vectors row at all) -> should be returned first (most recent).
-        let m_unembedded =
-            persistence.insert_message("sess-a", MessageRole::User, "fresh unembedded")?;
+        // 5. Unembedded non-whitespace Unicode message (no memory_vectors row at all) -> returned first (most recent).
+        let m_unembedded = persistence.insert_message(
+            "sess-a",
+            MessageRole::User,
+            "\u{00A0}日本語\u{2003}fresh unembedded",
+        )?;
 
         // 6. Message in another session -> excluded.
         let _m_other =

@@ -212,7 +212,7 @@ async fn run_backend_loop(
         effort: cli_state.agent.effort(),
         osc52: cli_state.config.ui.osc52,
     });
-    let model_discovery_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let model_discovery_gen = std::sync::Arc::new(std::sync::Mutex::new(0u64));
     spawn_model_discovery(&cli_state, event_tx, &model_discovery_gen);
     if let Some(text) = cli_state.take_startup_notice() {
         let _ = event_tx.send(BackendEvent::JobControlResult { text });
@@ -889,22 +889,29 @@ fn merge_discovered_and_configured_models(
 fn spawn_model_discovery(
     cli_state: &CliState,
     event_tx: &UnboundedSender<BackendEvent>,
-    generation: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    generation: &std::sync::Arc<std::sync::Mutex<u64>>,
 ) {
-    let ticket = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let model_config = effective_model_config(cli_state);
     // Immediately replace any previous provider's cached model IDs with a
     // configured-only list while live discovery runs in the background.
+    // Holding the short-lived generation mutex across the non-blocking channel
+    // send guarantees older discovery tasks cannot interleave a stale send.
     let immediate_models = merge_discovered_and_configured_models(Vec::new(), &model_config);
-    let _ = event_tx.send(BackendEvent::AvailableModels {
-        models: immediate_models,
-    });
+    let ticket = {
+        let mut guard = generation.lock().unwrap();
+        *guard += 1;
+        let _ = event_tx.send(BackendEvent::AvailableModels {
+            models: immediate_models,
+        });
+        *guard
+    };
     let event_tx = event_tx.clone();
     let generation = generation.clone();
     tokio::spawn(async move {
         let discovered = spec_ai_core::agent::discover_provider_models(&model_config).await;
         let models = merge_discovered_and_configured_models(discovered, &model_config);
-        if generation.load(std::sync::atomic::Ordering::SeqCst) == ticket {
+        let guard = generation.lock().unwrap();
+        if *guard == ticket {
             let _ = event_tx.send(BackendEvent::AvailableModels { models });
         }
     });

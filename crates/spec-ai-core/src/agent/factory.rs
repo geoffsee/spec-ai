@@ -236,15 +236,23 @@ pub async fn discover_provider_models(config: &ModelConfig) -> Vec<String> {
                 });
 
             let api_key = match config.api_key_source.as_deref() {
-                Some(source) => match resolve_api_key(source) {
-                    Ok(key) if !key.trim().is_empty() => Some(key),
-                    _ => {
-                        return if api_base.is_none() {
-                            static_provider_models(config)
-                        } else {
-                            Vec::new()
-                        };
-                    },
+                Some(source) => {
+                    let source = source.to_string();
+                    let resolved = tokio::task::spawn_blocking(move || resolve_api_key(&source))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .filter(|key| !key.trim().is_empty());
+                    match resolved {
+                        Some(key) => Some(key),
+                        None => {
+                            return if api_base.is_none() {
+                                static_provider_models(config)
+                            } else {
+                                Vec::new()
+                            };
+                        },
+                    }
                 },
                 None => load_api_key_from_env("OPENAI_API_KEY")
                     .ok()

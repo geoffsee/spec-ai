@@ -427,6 +427,54 @@ impl Persistence {
         }
     }
 
+    /// List up to `limit` recent non-empty messages in `session_id` that do not yet have a
+    /// `memory_vectors` row tagged with `embedding_model`, ordered most recent first.
+    pub fn list_messages_missing_embedding_for_model(
+        &self,
+        session_id: &str,
+        embedding_model: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<Message>> {
+        let started = std::time::Instant::now();
+        let result =
+            self.list_messages_missing_embedding_for_model_impl(session_id, embedding_model, limit);
+        spec_ai_otel::instrument::record_histogram(
+            "db.memory",
+            started.elapsed().as_secs_f64() * 1000.0,
+            &db_attrs("list_missing_embeddings", &result),
+        );
+        result
+    }
+
+    fn list_messages_missing_embedding_for_model_impl(
+        &self,
+        session_id: &str,
+        embedding_model: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<Message>> {
+        let rt = tokio::runtime::Handle::try_current().ok();
+        match rt {
+            Some(handle) => block_on_handle(
+                &handle,
+                self.backend
+                    .memory_repository()
+                    .list_messages_missing_embedding_for_model(session_id, embedding_model, limit),
+            ),
+            None => {
+                let rt = tokio::runtime::Runtime::new()?;
+                rt.block_on(
+                    self.backend
+                        .memory_repository()
+                        .list_messages_missing_embedding_for_model(
+                            session_id,
+                            embedding_model,
+                            limit,
+                        ),
+                )
+            },
+        }
+    }
+
     /// List known session IDs ordered by most recent activity.
     pub fn list_sessions(&self) -> anyhow::Result<Vec<String>> {
         let rt = tokio::runtime::Handle::try_current().ok();
@@ -2003,6 +2051,94 @@ mod tests {
 
         // Test checkpoint
         persistence.checkpoint()?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn list_messages_missing_embedding_for_model_filters_and_orders_recent_first()
+    -> anyhow::Result<()> {
+        let persistence = Persistence::new(":memory:")?;
+        let active_model = "model2vec:minishlab/blink-code-16M";
+        let old_model = "openai:text-embedding-3-small";
+
+        // 1. Pre-upgrade message with NULL embedding_model -> should be returned.
+        let m_null = persistence.insert_message("sess-a", MessageRole::User, "pre-upgrade note")?;
+        persistence.insert_memory_vector("sess-a", Some(m_null), &[0.1, 0.2])?;
+
+        // 2. Cross-model message with old_model -> should be returned.
+        let m_cross =
+            persistence.insert_message("sess-a", MessageRole::Assistant, "old model reply")?;
+        persistence.insert_memory_vector_for_model(
+            "sess-a",
+            Some(m_cross),
+            &[0.3, 0.4],
+            Some(old_model),
+        )?;
+
+        // 3. Empty and whitespace-only messages -> should be excluded.
+        let _m_empty = persistence.insert_message("sess-a", MessageRole::User, "")?;
+        let _m_ws = persistence.insert_message("sess-a", MessageRole::User, " \t\n\r ")?;
+
+        // 4. Already embedded for active_model (even if it also has a NULL row or duplicate active rows) -> excluded.
+        let m_done = persistence.insert_message("sess-a", MessageRole::User, "already embedded")?;
+        persistence.insert_memory_vector("sess-a", Some(m_done), &[0.5, 0.6])?;
+        persistence.insert_memory_vector_for_model(
+            "sess-a",
+            Some(m_done),
+            &[0.7, 0.8],
+            Some(active_model),
+        )?;
+        persistence.insert_memory_vector_for_model(
+            "sess-a",
+            Some(m_done),
+            &[0.7, 0.8],
+            Some(active_model),
+        )?;
+
+        // 5. Unembedded message (no memory_vectors row at all) -> should be returned first (most recent).
+        let m_unembedded =
+            persistence.insert_message("sess-a", MessageRole::User, "fresh unembedded")?;
+
+        // 6. Message in another session -> excluded.
+        let _m_other =
+            persistence.insert_message("sess-b", MessageRole::User, "other session message")?;
+
+        // Full query returns most recent first and excludes empty, already-embedded, and other sessions.
+        let missing =
+            persistence.list_messages_missing_embedding_for_model("sess-a", active_model, 10)?;
+        let ids: Vec<i64> = missing.iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![m_unembedded, m_cross, m_null]);
+
+        // Limit bound prioritizes most recent messages.
+        let limited =
+            persistence.list_messages_missing_embedding_for_model("sess-a", active_model, 2)?;
+        let limited_ids: Vec<i64> = limited.iter().map(|m| m.id).collect();
+        assert_eq!(limited_ids, vec![m_unembedded, m_cross]);
+
+        // Zero limit and empty model return empty results cleanly.
+        assert!(
+            persistence
+                .list_messages_missing_embedding_for_model("sess-a", active_model, 0)?
+                .is_empty()
+        );
+        assert!(
+            persistence
+                .list_messages_missing_embedding_for_model("sess-a", "   ", 10)?
+                .is_empty()
+        );
+
+        // Once backfilled under active_model, the message is no longer returned.
+        persistence.insert_memory_vector_for_model(
+            "sess-a",
+            Some(m_null),
+            &[0.9, 0.1],
+            Some(active_model),
+        )?;
+        let remaining =
+            persistence.list_messages_missing_embedding_for_model("sess-a", active_model, 10)?;
+        let remaining_ids: Vec<i64> = remaining.iter().map(|m| m.id).collect();
+        assert_eq!(remaining_ids, vec![m_unembedded, m_cross]);
 
         Ok(())
     }

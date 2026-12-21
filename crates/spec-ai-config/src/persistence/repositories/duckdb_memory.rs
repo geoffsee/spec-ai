@@ -1,6 +1,6 @@
 //! DuckDB implementation of MemoryRepository.
 
-use crate::persistence::models::MemoryVector;
+use crate::persistence::models::{MemoryVector, Message};
 use crate::persistence::repositories::memory::MemoryRepository;
 use crate::persistence::storage_adaptors::query::{FromRow, QueryExecutor, QueryExecutorExt};
 use anyhow::Result;
@@ -78,6 +78,34 @@ impl MemoryRepository for DuckDBMemoryRepository {
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         scored.truncate(k);
         Ok(scored)
+    }
+
+    async fn list_messages_missing_embedding_for_model(
+        &self,
+        session_id: &str,
+        embedding_model: &str,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        if limit == 0 || embedding_model.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.executor.query_all_row(
+            "SELECT m.id, m.session_id, m.role, m.content, CAST(m.created_at AS TEXT) as created_at
+             FROM messages m
+             WHERE m.session_id = ?
+               AND LENGTH(TRIM(m.content, ' ' || CHR(9) || CHR(10) || CHR(13))) > 0
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM memory_vectors mv
+                   WHERE mv.session_id = m.session_id
+                     AND mv.message_id = m.id
+                     AND mv.embedding_model = ?
+               )
+             ORDER BY m.id DESC
+             LIMIT ?",
+            duckdb::params![session_id, embedding_model, limit],
+        )
     }
 
     async fn list_sessions(&self) -> Result<Vec<String>> {

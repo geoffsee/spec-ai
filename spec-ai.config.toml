@@ -39,16 +39,18 @@ path = "~/.spec-ai/sessions.duckdb"
 # Optional model routes for providers without native reasoning_effort, e.g. Grok:
 # effort_routes = { low = "grok-4.7", medium = "grok-4.7", high = "grok-4.7", xhigh = "grok-4.7" }
 provider = "openai"
-model_name = "gpt-5"
-code_model = "gpt-5"     # Optional dedicated model for code-heavy tasks
-embeddings_model = "text-embedding-3-small"
+base_url = "https://api.groq.com/openai/v1"
+model_name = "openai/gpt-oss-120b"
+code_model = "openai/gpt-oss-120b"     # Optional dedicated model for code-heavy tasks
+api_key_source = "env:GROQ_API_KEY"
 
-# API key source (optional)
-# Examples: "env:OPENAI_API_KEY", "file:~/.secrets/api_key"
-# api_key_source = "env:OPENAI_API_KEY"
+# Temperature for main model (matches Arm B benchmark config)
+temperature = 0.2
 
-# Temperature for main model
-temperature = 0.7
+# Local embeddings (Arm B benchmark default: model2vec / blink-code-16M)
+[embeddings]
+provider = "model2vec"
+model = "minishlab/blink-code-16M"
 
 # UI configuration
 [ui]
@@ -57,24 +59,25 @@ osc52 = "auto"
 # Theme: "default", "dark", "light"
 theme = "default"
 # Prompt string
-prompt = "specai (openai)> "
+prompt = "specai (groq)> "
 
 # Logging configuration
 [logging]
 # Log level: "trace", "debug", "info", "warn", "error"
 level = "info"
 
-# Recursion and cost safety configuration
+# Recursion and cost safety configuration (Arm B benchmark budgets)
 [safety]
 enabled = true
-max_model_calls_per_run = 6
-max_tool_calls_per_run = 12
-max_tool_loop_iterations = 5
-max_repeated_tool_calls = 3
-max_total_tokens_per_run = 50000
-max_output_tokens_per_call = 4096
-max_prompt_bytes_per_run = 200000
-max_tool_output_bytes = 64000
+max_model_calls_per_run = 64
+max_tool_calls_per_run = 128
+max_tool_loop_iterations = 64
+max_repeated_tool_calls = 12
+max_total_tokens_per_run = 800000
+cached_token_budget_weight = 0.25
+max_output_tokens_per_call = 8192
+max_prompt_bytes_per_run = 4000000
+max_tool_output_bytes = 256000
 max_delegation_depth = 3
 
 # Tool approval configuration for eligible tools. Agent allowed_tools/denied_tools
@@ -165,27 +168,28 @@ denied_tools = [
 ]
 
 # Temperature for main model responses
-temperature = 0.7
+temperature = 0.2
 
 # Memory configuration
 memory_k = 20  # Number of messages to recall
 top_p = 0.9    # Top-p sampling for memory recall
 
-# ========== KNOWLEDGE GRAPH (DEFAULT: ENABLED) ==========
+# ========== KNOWLEDGE GRAPH & NEOCORTEX (ARM B BENCHMARK DEFAULTS) ==========
 enable_graph = true         # Build and use knowledge graph
 graph_memory = true         # Use graph for memory recall
-auto_graph = true          # Automatically extract entities and relationships
-graph_steering = true      # Let graph influence decisions
-graph_depth = 3           # Traversal depth for context
-graph_weight = 0.5        # Balance between graph and semantic (0.0-1.0)
-graph_threshold = 0.7     # Tool recommendation threshold
+auto_graph = true           # Automatically extract entities and relationships
+graph_steering = true       # Let graph influence decisions
+graph_depth = 3             # Traversal depth for context
+graph_weight = 0.5          # Balance between graph and semantic (0.0-1.0)
+graph_threshold = 0.7       # Tool recommendation threshold
+cortex_mode = "advise"
 
-# ========== MULTI-MODEL REASONING (DEFAULT: ENABLED) ==========
-fast_reasoning = true      # Use fast model for simple tasks
+# ========== MULTI-MODEL REASONING ==========
+fast_reasoning = false      # Disabled so secondary routing stays on Groq
 
-# Fast model configuration (Llama-3.2-3B)
-fast_model_provider = "openai"  # Use LM Studio local server
-fast_model_name = "gpt-5-mini"
+# Fast model configuration (optional)
+# fast_model_provider = "openai"
+# fast_model_name = "gpt-5-mini"
 fast_model_temperature = 0.3  # Lower for consistency
 
 # For cross-platform (Ollama), uncomment:
@@ -207,6 +211,16 @@ escalation_threshold = 0.6
 # Display reasoning summary to user (requires fast_reasoning = true)
 # Shows a concise summary of the model's thought process
 show_reasoning = false  # Default: false
+
+[agents.default.cortex]
+timeout_ms = 500
+route_with_cortex = true
+route_confidence = 0.65
+recall_with_novelty = true
+novelty_high = 0.5
+novelty_low = 0.2
+recall_cap = 40
+save_every_turns = 2
 
 # ========== SPECIALIZED AGENTS ==========
 

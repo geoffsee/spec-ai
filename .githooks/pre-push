@@ -5,6 +5,9 @@ set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
 
+# Clear git hook repo-path overrides so tests creating temp git repos work inside linked worktrees.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+
 # Use rustup's Cargo so rust-toolchain.toml selects the pinned toolchain.
 export PATH="${CARGO_HOME:-${HOME}/.cargo}/bin:${PATH}"
 

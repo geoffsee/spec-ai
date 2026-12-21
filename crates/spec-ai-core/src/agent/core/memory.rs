@@ -223,9 +223,13 @@ impl AgentCore {
                 }),
             });
         };
-        let recalled =
-            self.persistence
-                .recall_top_k(&self.session_id, &query_embedding, memory_k)?;
+        let embedding_model = format!("{}:{}", client.provider_name(), client.model());
+        let recalled = self.persistence.recall_top_k_for_model(
+            &self.session_id,
+            &query_embedding,
+            memory_k,
+            Some(&embedding_model),
+        )?;
 
         let mut matches = Vec::new();
         let mut semantic_context = Vec::new();
@@ -950,10 +954,13 @@ impl AgentCore {
             },
         };
         let embedding = embeddings.pop().filter(|embedding| !embedding.is_empty())?;
-        match self
-            .persistence
-            .insert_memory_vector(&self.session_id, Some(message_id), &embedding)
-        {
+        let embedding_model = format!("{}:{}", client.provider_name(), client.model());
+        match self.persistence.insert_memory_vector_for_model(
+            &self.session_id,
+            Some(message_id),
+            &embedding,
+            Some(&embedding_model),
+        ) {
             Ok(emb_id) => Some(emb_id),
             Err(err) => {
                 warn!(

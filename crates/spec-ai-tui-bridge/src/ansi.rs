@@ -35,6 +35,7 @@ pub fn ansi_to_line(s: &str) -> Line<'static> {
                 j += 1;
             }
             if j >= bytes.len() {
+                text_start = bytes.len();
                 break;
             }
             let final_byte = bytes[j] as char;

@@ -471,3 +471,110 @@ fn ansi_to_line_parses_bold_and_fg_colors() {
     assert!(line.spans[0].style.add_modifier.contains(Modifier::BOLD));
     assert_eq!(line.spans[1].content, " plain");
 }
+
+#[test]
+fn ansi_to_line_discards_dangling_csi_without_duplicating_prefix() {
+    let line = ansi_to_line("abc\x1b[3");
+    assert_eq!(line.spans.len(), 1);
+    assert_eq!(line.spans[0].content, "abc");
+}
+
+#[test]
+fn dioxus_mark_dirty_app_scope_reruns_component_without_remounting() {
+    let counter = Rc::new(Cell::new(0u32));
+    let view_out: ViewOut = Rc::new(RefCell::new(ViewNode::Empty));
+
+    let mut vdom = VirtualDom::new(counting_component)
+        .with_root_context(counter.clone())
+        .with_root_context(view_out.clone());
+
+    vdom.rebuild_in_place();
+    assert_eq!(counter.get(), 1);
+
+    vdom.mark_dirty(ScopeId::APP);
+    vdom.render_immediate(&mut NoOpMutations);
+    assert_eq!(counter.get(), 2);
+
+    vdom.mark_dirty(ScopeId::APP);
+    vdom.render_immediate(&mut NoOpMutations);
+    assert_eq!(counter.get(), 3);
+}
+
+#[test]
+fn editor_and_status_line_sanitize_control_characters() {
+    let mut term = test_terminal(50, 8);
+    let node = ViewNode::Column(ColumnNode {
+        children: vec![
+            ViewNode::EditorBox(EditorBoxNode {
+                title: "Input".into(),
+                border_style: Style::default(),
+                help_text: "help".into(),
+                prompt_prefix: "▸ ".into(),
+                placeholder: "".into(),
+                text: "a\tb\rc\x1bd".into(),
+                cursor_byte: 7,
+                selection: None,
+                focused: true,
+                slash_popup: None,
+            }),
+            ViewNode::StatusLine(StatusLineNode {
+                left: vec![StatusItem::new("err:\x1b[31mboom\r\t")],
+                center: vec![],
+                right: vec![],
+                base_style: Style::default(),
+                separator: " | ".into(),
+            }),
+        ],
+        constraints: vec![Constraint::Length(6), Constraint::Length(1)],
+    });
+    term.draw(|f| render_view(f, f.area(), &node)).unwrap();
+    for cell in &term.backend().buffer().content {
+        assert!(
+            !cell.symbol().chars().any(char::is_control),
+            "control character leaked into terminal cell: {:?}",
+            cell.symbol()
+        );
+    }
+}
+
+#[test]
+fn slash_popup_scroll_keeps_selected_item_visible_on_short_frame() {
+    let mut term = test_terminal(60, 5);
+    let items: Vec<SlashPopupItem> = (0..8)
+        .map(|i| SlashPopupItem {
+            name: format!("cmd{i}"),
+            description: format!("desc {i}"),
+        })
+        .collect();
+    let node = ViewNode::Column(ColumnNode {
+        children: vec![ViewNode::EditorBox(EditorBoxNode {
+            title: "Input".into(),
+            border_style: Style::default(),
+            help_text: "".into(),
+            prompt_prefix: "▸ ".into(),
+            placeholder: "".into(),
+            text: "/cmd".into(),
+            cursor_byte: 4,
+            selection: None,
+            focused: true,
+            slash_popup: Some(SlashPopupNode {
+                items,
+                selected: 5,
+                max_visible: 6,
+            }),
+        })],
+        constraints: vec![Constraint::Length(5)],
+    });
+    term.draw(|f| render_view(f, f.area(), &node)).unwrap();
+    let all: String = term
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        all.contains("/cmd5"),
+        "selected item /cmd5 not visible: {all}"
+    );
+}

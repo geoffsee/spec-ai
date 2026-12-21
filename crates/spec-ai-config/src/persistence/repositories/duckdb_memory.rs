@@ -9,12 +9,14 @@ use async_trait::async_trait;
 impl FromRow for MemoryVector {
     fn from_row(row: &duckdb::Row) -> Result<Self> {
         let embedding_text: String = row.get(3)?;
-        let created_at: String = row.get(4)?;
+        let embedding_model: Option<String> = row.get(4)?;
+        let created_at: String = row.get(5)?;
         Ok(Self {
             id: row.get(0)?,
             session_id: row.get(1)?,
             message_id: row.get(2)?,
             embedding: serde_json::from_str(&embedding_text).unwrap_or_default(),
+            embedding_model,
             created_at: created_at.parse().unwrap_or_else(|_| chrono::Utc::now()),
         })
     }
@@ -37,11 +39,12 @@ impl MemoryRepository for DuckDBMemoryRepository {
         session_id: &str,
         message_id: Option<i64>,
         embedding: &[f32],
+        embedding_model: Option<&str>,
     ) -> Result<i64> {
         let embedding_json = serde_json::to_string(embedding)?;
         let id: i64 = self.executor.query_row(
-            "INSERT INTO memory_vectors (session_id, message_id, embedding) VALUES (?, ?, ?) RETURNING id",
-            duckdb::params![session_id, message_id, embedding_json],
+            "INSERT INTO memory_vectors (session_id, message_id, embedding, embedding_model) VALUES (?, ?, ?, ?) RETURNING id",
+            duckdb::params![session_id, message_id, embedding_json, embedding_model],
             |row| row.get(0).map_err(anyhow::Error::from),
         )?;
         Ok(id)
@@ -52,12 +55,20 @@ impl MemoryRepository for DuckDBMemoryRepository {
         session_id: &str,
         query_embedding: &[f32],
         k: usize,
+        embedding_model: Option<&str>,
     ) -> Result<Vec<(MemoryVector, f32)>> {
-        let all_vectors: Vec<MemoryVector> = self.executor.query_all_row(
-            "SELECT id, session_id, message_id, embedding, CAST(created_at AS TEXT) as created_at
-             FROM memory_vectors WHERE session_id = ?",
-            duckdb::params![session_id],
-        )?;
+        let all_vectors: Vec<MemoryVector> = match embedding_model {
+            Some(model) => self.executor.query_all_row(
+                "SELECT id, session_id, message_id, embedding, embedding_model, CAST(created_at AS TEXT) as created_at
+                 FROM memory_vectors WHERE session_id = ? AND embedding_model = ?",
+                duckdb::params![session_id, model],
+            )?,
+            None => self.executor.query_all_row(
+                "SELECT id, session_id, message_id, embedding, embedding_model, CAST(created_at AS TEXT) as created_at
+                 FROM memory_vectors WHERE session_id = ?",
+                duckdb::params![session_id],
+            )?,
+        };
 
         let mut scored: Vec<(MemoryVector, f32)> = Vec::new();
         for vector in all_vectors {

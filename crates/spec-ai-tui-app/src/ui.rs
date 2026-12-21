@@ -223,9 +223,18 @@ fn activity_lines(
     let chunk_width = width.saturating_sub(4).max(1);
     let mut append = |text: &str, color: Color| {
         if text.contains("\x1b[") {
-            let mut spans = vec![Span::styled("  │ ", Style::default().fg(color))];
-            spans.extend(ansi_to_line(text).spans);
-            lines.push(Line::from(spans));
+            let parsed = ansi_to_line(text);
+            let wrapped_rows = wrap_styled_spans(&parsed.spans, chunk_width);
+            if wrapped_rows.is_empty() {
+                lines.push(Line::from(Span::styled("  │ ", Style::default().fg(color))));
+            } else {
+                for row_spans in wrapped_rows {
+                    let mut spans = Vec::with_capacity(row_spans.len() + 1);
+                    spans.push(Span::styled("  │ ", Style::default().fg(color)));
+                    spans.extend(row_spans);
+                    lines.push(Line::from(spans));
+                }
+            }
             return;
         }
         let chars: Vec<char> = text.chars().collect();
@@ -302,6 +311,36 @@ fn activity_lines(
         }
     }
     lines
+}
+
+fn wrap_styled_spans(spans: &[Span<'static>], max_chars: usize) -> Vec<Vec<Span<'static>>> {
+    let limit = max_chars.max(1);
+    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut current_row: Vec<Span<'static>> = Vec::new();
+    let mut row_len = 0usize;
+
+    for span in spans {
+        let mut chunk = String::new();
+        for ch in span.content.chars() {
+            if row_len == limit {
+                if !chunk.is_empty() {
+                    current_row.push(Span::styled(std::mem::take(&mut chunk), span.style));
+                }
+                rows.push(std::mem::take(&mut current_row));
+                row_len = 0;
+            }
+            chunk.push(ch);
+            row_len += 1;
+        }
+        if !chunk.is_empty() {
+            current_row.push(Span::styled(chunk, span.style));
+        }
+    }
+
+    if !current_row.is_empty() {
+        rows.push(current_row);
+    }
+    rows
 }
 
 fn cap_file_contents(value: &mut serde_json::Value) {
@@ -879,5 +918,40 @@ mod tests {
         );
         assert!(rendered.contains("Jobs · 1 live"), "{rendered}");
         assert!(rendered.contains("cargo test"), "{rendered}");
+    }
+
+    #[test]
+    fn ansi_styled_activity_result_wraps_to_available_width() {
+        let mut activity = ToolActivity::new("search", serde_json::json!({"q": "test"}));
+        let long_ansi = format!("\x1b[32m{}\x1b[0m", "A".repeat(45));
+        activity.finish(true, Some(long_ansi), None);
+
+        let lines = activity_lines(&activity, "09:47:12", true, 24);
+        // Each wrapped row has "  │ " (4 chars) + up to 20 content chars -> 3 rows for 45 A's.
+        let green_rows: Vec<String> = lines
+            .iter()
+            .filter(|line| {
+                line.spans
+                    .iter()
+                    .any(|s| s.style.fg == Some(Color::Green) && s.content.contains('A'))
+            })
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert_eq!(
+            green_rows.len(),
+            3,
+            "expected 3 wrapped ANSI rows: {green_rows:?}"
+        );
+        assert!(green_rows.iter().all(|row| row.starts_with("  │ ")));
+        let total_as: usize = green_rows
+            .iter()
+            .map(|row| row.chars().filter(|&c| c == 'A').count())
+            .sum();
+        assert_eq!(total_as, 45);
     }
 }

@@ -365,7 +365,8 @@ fn paint_editor_canvas(f: &mut Frame, area: Rect, editor: &EditorBoxNode) {
 
         if let Some(cell) = buf.cell_mut((x, y)) {
             let mut buf_char = [0u8; 4];
-            cell.set_symbol(wc.ch.encode_utf8(&mut buf_char));
+            let symbol = if wc.ch.is_control() { ' ' } else { wc.ch };
+            cell.set_symbol(symbol.encode_utf8(&mut buf_char));
             cell.set_style(style);
         }
     }
@@ -400,9 +401,10 @@ fn render_slash_popup(f: &mut Frame, input_area: Rect, anchor_x: u16, popup: &Sl
         return;
     }
 
+    let visible_rows = (menu_height as usize - 2).max(1);
     let selected = popup.selected.min(popup.items.len() - 1);
-    let scroll = if selected >= max_vis {
-        selected + 1 - max_vis
+    let scroll = if selected >= visible_rows {
+        selected + 1 - visible_rows
     } else {
         0
     };
@@ -594,7 +596,8 @@ fn write_status_segment(
         }
         if let Some(cell) = buf.cell_mut((cur_x, y)) {
             let mut b = [0u8; 4];
-            cell.set_symbol(ch.encode_utf8(&mut b));
+            let symbol = if ch.is_control() { ' ' } else { ch };
+            cell.set_symbol(symbol.encode_utf8(&mut b));
             cell.set_style(style);
         }
         cur_x += cw;

@@ -748,10 +748,13 @@ impl AgentCore {
             },
         };
         let embedding = embeddings.pop().filter(|embedding| !embedding.is_empty())?;
-        match self
-            .persistence
-            .insert_memory_vector(&self.session_id, None, &embedding)
-        {
+        let embedding_model = format!("{}:{}", client.provider_name(), client.model());
+        match self.persistence.insert_memory_vector_for_model(
+            &self.session_id,
+            None,
+            &embedding,
+            Some(&embedding_model),
+        ) {
             Ok(emb_id) => Some(emb_id),
             Err(err) => {
                 warn!("Failed to persist embedding: {}", err);

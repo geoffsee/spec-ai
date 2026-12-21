@@ -5,7 +5,7 @@
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::rc::Rc;
 
-use dioxus_core::{Element, VNode, VirtualDom};
+use dioxus_core::{Element, NoOpMutations, ScopeId, VNode, VirtualDom};
 use ratatui::Terminal;
 use ratatui::backend::Backend;
 
@@ -81,21 +81,25 @@ impl<S: 'static> DioxusTuiBridge<S> {
         self.state.borrow_mut()
     }
 
-    /// Re-run the Dioxus component tree for `(width, height)` and clone the resulting [`ViewNode`].
+    /// Re-run the mounted Dioxus root component (`ScopeId::APP`) for `(width, height)`
+    /// without remounting the root scope, and clone the resulting [`ViewNode`].
     pub fn rebuild_view(&mut self, width: u16, height: u16) -> ViewNode {
         self.viewport.set(ViewportSize { width, height });
-        self.vdom.rebuild_in_place();
+        self.vdom.mark_dirty(ScopeId::APP);
+        self.vdom.render_immediate(&mut NoOpMutations);
         self.view_out.borrow().clone()
     }
 
-    /// Re-run the Dioxus component tree for the terminal's current size and paint onto Ratatui.
+    /// Re-run the mounted Dioxus root component (`ScopeId::APP`) for the terminal's
+    /// current size and paint onto Ratatui.
     pub fn draw<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
         let size = terminal.size()?;
         self.viewport.set(ViewportSize {
             width: size.width,
             height: size.height,
         });
-        self.vdom.rebuild_in_place();
+        self.vdom.mark_dirty(ScopeId::APP);
+        self.vdom.render_immediate(&mut NoOpMutations);
         let view = self.view_out.borrow();
         terminal.draw(|frame| render_view(frame, frame.area(), &view))?;
         Ok(())

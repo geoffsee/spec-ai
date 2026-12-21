@@ -15,6 +15,8 @@ mod specs;
 mod storage;
 mod update;
 
+#[cfg(feature = "cloud")]
+pub use args::AuthCommands;
 pub use args::{
     AcpCommands, Cli, CliEngine, Commands, OneShotOutputFormat, StorageCommands, TuiMode,
 };
@@ -58,6 +60,8 @@ pub async fn run() -> Result<()> {
             })
             | Some(Commands::Login) => ("cli", "login"),
             Some(Commands::Acp { .. }) => ("acp_server", "acp_serve"),
+            #[cfg(feature = "cloud")]
+            Some(Commands::Auth { .. }) => ("cli", "auth"),
             Some(Commands::Run { .. }) => ("cli", "run"),
             Some(Commands::Server { .. }) => ("api_server", "api_serve"),
             Some(Commands::Experiment { .. }) => ("cli", "experiment"),
@@ -119,6 +123,8 @@ pub async fn run() -> Result<()> {
             ..
         })
         | Some(Commands::Login) => acp::login(cli.config),
+        #[cfg(feature = "cloud")]
+        Some(Commands::Auth { command }) => cloud_auth(command, cli.config).await,
         Some(Commands::Acp { agent, .. }) => {
             acp::serve(cli.config, agent, engine, approval_override).await
         },
@@ -402,4 +408,20 @@ mod tests {
     fn clap_debug_assertions_pass() {
         Cli::command().debug_assert();
     }
+}
+
+#[cfg(feature = "cloud")]
+async fn cloud_auth(command: AuthCommands, config: Option<std::path::PathBuf>) -> Result<()> {
+    use spec_ai_core::cloud::{CloudAuthAction, hooks};
+    let action = match command {
+        AuthCommands::Login => CloudAuthAction::Login,
+        AuthCommands::Logout => CloudAuthAction::Logout,
+        AuthCommands::Status => CloudAuthAction::Status,
+    };
+    let hooks = hooks().ok_or_else(|| {
+        anyhow::anyhow!(
+            "this build has no hosted-cloud support (the cloud extension is not linked)"
+        )
+    })?;
+    (hooks.run_auth)(action, config).await
 }

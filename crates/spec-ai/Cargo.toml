@@ -23,6 +23,7 @@ web-scraping = ["spec-ai-core/web-scraping", "spec-ai-cli?/web-scraping"]
 integration-tests = ["spec-ai-core/integration-tests", "spec-ai-cli?/integration-tests"]
 api = ["dep:spec-ai-api", "spec-ai-core/api", "spec-ai-cli?/api"]
 cli = ["dep:spec-ai-cli"]
+cloud = ["spec-ai-core/cloud", "spec-ai-cli?/cloud"]
 axum-extra = ["api"]
 
 [[bin]]

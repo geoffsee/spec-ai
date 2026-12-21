@@ -21,6 +21,8 @@ lmstudio = ["spec-ai-core/lmstudio"]
 vttrs = ["spec-ai-core/vttrs", "spec-ai-tui-app/vttrs"]
 web-scraping = ["spec-ai-core/web-scraping"]
 integration-tests = ["spec-ai-core/integration-tests"]
+# Optional hooks for a privately built hosted-cloud extension. Off by default.
+cloud = ["spec-ai-core/cloud"]
 api = ["dep:spec-ai-api", "spec-ai-core/api"]
 axum-extra = ["api"]
 

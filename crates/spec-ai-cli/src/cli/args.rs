@@ -76,6 +76,12 @@ pub enum Commands {
     },
     /// Interactively configure provider, model, and API key in ~/.spec-ai/spec-ai.config.toml
     Login,
+    /// Sign in to hosted spec-ai cloud (private builds only)
+    #[cfg(feature = "cloud")]
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommands,
+    },
     /// Run one or more spec files
     Run {
         /// Spec files or directories to run. If not provided, uses examples/spec/smoke.spec
@@ -134,6 +140,17 @@ pub enum Commands {
         #[arg(short = 'y', long)]
         yes: bool,
     },
+}
+
+#[cfg(feature = "cloud")]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Subcommand)]
+pub enum AuthCommands {
+    /// Sign in through the browser and configure the hosted provider
+    Login,
+    /// Remove stored credentials
+    Logout,
+    /// Show who is signed in
+    Status,
 }
 
 #[derive(Debug, Subcommand)]

@@ -4,6 +4,8 @@ pub mod atif;
 pub mod bootstrap_self;
 pub mod cli;
 pub mod clipboard;
+#[cfg(feature = "cloud")]
+pub mod cloud;
 pub mod embeddings;
 pub mod export;
 pub mod files;

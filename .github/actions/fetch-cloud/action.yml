@@ -1,0 +1,41 @@
+name: Fetch spec-ai-cloud
+description: >-
+  Check out the private spec-ai-cloud extension at the commit this checkout pins
+  (the crates/spec-ai-cloud gitlink), so official release binaries include
+  `spec-ai auth`. Fails when the token is missing: a release must never silently
+  ship without the extension.
+inputs:
+  token:
+    description: Fine-grained token with read-only Contents access to geoffsee/spec-ai-cloud
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch crates/spec-ai-cloud at the pinned commit
+      shell: bash
+      env:
+        CLOUD_TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+        if [ -z "${CLOUD_TOKEN}" ]; then
+          echo "::error::SPEC_AI_CLOUD_TOKEN is not set; refusing to build a release without spec-ai-cloud" >&2
+          exit 1
+        fi
+        sha=$(git ls-tree HEAD crates/spec-ai-cloud | awk '$2 == "commit" { print $3 }')
+        if [ -z "${sha}" ]; then
+          echo "::error::crates/spec-ai-cloud is not a gitlink in this checkout" >&2
+          exit 1
+        fi
+        header=$(printf 'x-access-token:%s' "${CLOUD_TOKEN}" | base64 | tr -d '\n')
+        echo "::add-mask::${header}"
+        rm -rf crates/spec-ai-cloud
+        mkdir crates/spec-ai-cloud
+        cd crates/spec-ai-cloud
+        git init -q
+        git remote add origin https://github.com/geoffsee/spec-ai-cloud.git
+        git -c "http.extraheader=AUTHORIZATION: basic ${header}" fetch -q --depth 1 origin "${sha}"
+        git checkout -q --detach FETCH_HEAD
+        # Never leave the credential in the checkout.
+        git config --unset-all http.extraheader || true
+        echo "spec-ai-cloud at $(git rev-parse --short HEAD)"

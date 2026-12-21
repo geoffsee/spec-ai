@@ -168,6 +168,10 @@ pub fn resolve_api_key(source: &str) -> Result<String> {
 }
 
 fn resolve_api_key_inner(source: &str) -> Result<String> {
+    #[cfg(feature = "cloud")]
+    if let Some(profile) = source.strip_prefix(crate::cloud::CLOUD_KEY_SOURCE_PREFIX) {
+        return crate::cloud::resolve_key_source(profile);
+    }
     if let Some(env_var) = source.strip_prefix("env:") {
         load_api_key_from_env(env_var)
     } else if let Some(path) = source.strip_prefix("file:") {

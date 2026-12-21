@@ -17,6 +17,8 @@ lmstudio = ["reqwest"]
 vttrs = ["dep:vtt-rs"]
 web-scraping = ["spider"]
 integration-tests = []
+# Optional hooks for a privately built hosted-cloud extension. Off by default.
+cloud = []
 api = ["reqwest", "spec-ai-graph-sync"]
 bundled = ["spec-ai-config/bundled", "spec-ai-a2a/bundled"]
 telemetry-zmq = ["spec-ai-otel/zmq"]

@@ -26,6 +26,8 @@ members = [
     "crates/spec-ai-sdk",
     "crates/spec-ai-lldb-mcp"
 ]
+# Private submodule with its own workspace; never part of public builds.
+exclude = ["crates/spec-ai-cloud"]
 default-members = ["crates/dev-bootstrap", "crates/spec-ai", "crates/spec-ai-otel-relay"]
 resolver = "2"
 

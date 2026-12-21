@@ -161,6 +161,11 @@ jobs:
           ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
+      - name: Fetch spec-ai-cloud
+        uses: ./.github/actions/fetch-cloud
+        with:
+          token: ${{ secrets.SPEC_AI_CLOUD_TOKEN }}
+
       - name: Cache cargo registry, sccache, and target
         uses: actions/cache@v6
         with:
@@ -181,8 +186,10 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           set -euo pipefail
-          cargo build --locked --release -p spec-ai --features bundled
+          cargo build --locked --release --manifest-path crates/spec-ai-cloud/Cargo.toml --features bundled --target-dir target
           cargo build --locked --release -p spec-ai-otel-relay -p spec-ai-monitor
+          # The official binary must carry the cloud extension.
+          target/release/spec-ai auth --help >/dev/null
           sccache --show-stats
 
       - name: Package artifact
@@ -219,6 +226,11 @@ jobs:
           ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
+      - name: Fetch spec-ai-cloud
+        uses: ./.github/actions/fetch-cloud
+        with:
+          token: ${{ secrets.SPEC_AI_CLOUD_TOKEN }}
+
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -252,8 +264,10 @@ jobs:
         run: |
           set -euo pipefail
           export ORT_STRATEGY=download
-          cargo build --locked --release -p spec-ai --features bundled
+          cargo build --locked --release --manifest-path crates/spec-ai-cloud/Cargo.toml --features bundled --target-dir target
           cargo build --locked --release -p spec-ai-otel-relay -p spec-ai-monitor
+          # The official binary must carry the cloud extension.
+          target/release/spec-ai auth --help >/dev/null
 
       - name: Package artifact
         run: |
@@ -288,6 +302,11 @@ jobs:
           ref: ${{ env.CHECKOUT_REF }}
           persist-credentials: false
 
+      - name: Fetch spec-ai-cloud
+        uses: ./.github/actions/fetch-cloud
+        with:
+          token: ${{ secrets.SPEC_AI_CLOUD_TOKEN }}
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -313,8 +332,10 @@ jobs:
         run: |
           set -euo pipefail
           export ORT_STRATEGY=download
-          cargo build --locked --release -p spec-ai --features bundled
+          cargo build --locked --release --manifest-path crates/spec-ai-cloud/Cargo.toml --features bundled --target-dir target
           cargo build --locked --release -p spec-ai-otel-relay -p spec-ai-monitor
+          # The official binary must carry the cloud extension.
+          target/release/spec-ai auth --help >/dev/null
 
       - name: Package artifact
         run: |

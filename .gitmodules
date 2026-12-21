@@ -7,3 +7,6 @@
 [submodule "autopilot-logs"]
 	path = autopilot-logs
 	url = https://github.com/geoffsee/spec-ai-autopilot-logs.git
+[submodule "crates/spec-ai-cloud"]
+	path = crates/spec-ai-cloud
+	url = https://github.com/geoffsee/spec-ai-cloud.git

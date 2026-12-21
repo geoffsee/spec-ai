@@ -333,12 +333,25 @@ impl AgentBuilder {
         let fast_provider = if profile.fast_reasoning {
             match (&profile.fast_model_provider, &profile.fast_model_name) {
                 (Some(provider_name), Some(model_name)) => {
-                    let fast_config = ModelConfig {
+                    #[allow(unused_mut)]
+                    let mut fast_config = ModelConfig {
                         provider: provider_name.clone(),
                         model_name: Some(model_name.clone()),
                         temperature: profile.fast_model_temperature,
                         ..ModelConfig::default()
                     };
+                    // A hosted-cloud main model also serves the fast model: same endpoint,
+                    // same signed-in credentials.
+                    #[cfg(feature = "cloud")]
+                    if let Some(main) = self.config.as_ref().map(|config| &config.model)
+                        && main.provider.eq_ignore_ascii_case(provider_name)
+                        && main.api_key_source.as_deref().is_some_and(|source| {
+                            source.starts_with(crate::cloud::CLOUD_KEY_SOURCE_PREFIX)
+                        })
+                    {
+                        fast_config.api_key_source = main.api_key_source.clone();
+                        fast_config.base_url = main.base_url.clone();
+                    }
                     match create_provider(&fast_config) {
                         Ok(provider) => Some(provider),
                         Err(err) => {

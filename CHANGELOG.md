@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.0](https://github.com/geoffsee/spec-ai/compare/v1.8.3...v1.9.0) (2026-12-22)
+
+
+### Features
+
+* **tui:** support trackpad and mouse-wheel scrolling in the chat pane ([#116](https://github.com/geoffsee/spec-ai/issues/116)) ([d500999](https://github.com/geoffsee/spec-ai/commit/d500999f071afb783d34f01a02ed653f27cfdfb6))
+
 ## [1.8.3](https://github.com/geoffsee/spec-ai/compare/v1.8.2...v1.8.3) (2026-12-21)
 
 

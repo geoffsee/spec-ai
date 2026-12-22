@@ -26,10 +26,36 @@ pub fn tui_root() -> Element {
     let state_ref = use_bridge_state::<AppState>();
     let viewport = use_viewport();
     let view = {
-        let state = state_ref.borrow();
-        build_view(&state, viewport.width)
+        let mut state = state_ref.borrow_mut();
+        build_view_clamped(&mut state, viewport.width, viewport.height)
     };
     emit_view(view)
+}
+
+fn build_view_clamped(state: &mut AppState, width: u16, height: u16) -> ViewNode {
+    let mut view = build_view(state, width);
+    if let ViewNode::Column(column) = &mut view {
+        let fixed_height: u16 = column
+            .constraints
+            .iter()
+            .skip(1)
+            .map(|c| match c {
+                Constraint::Length(n) => *n,
+                _ => 0,
+            })
+            .sum();
+        let chat_inner_height = height.saturating_sub(fixed_height).saturating_sub(2) as usize;
+        if let Some(ViewNode::RichPanel(panel)) = column.children.first_mut() {
+            let max_scroll = panel
+                .lines
+                .len()
+                .saturating_sub(chat_inner_height)
+                .min(u16::MAX as usize) as u16;
+            state.scroll_offset = state.scroll_offset.min(max_scroll);
+            panel.scroll_from_bottom = Some(state.scroll_offset);
+        }
+    }
+    view
 }
 
 /// Pure function building the terminal-native [`ViewNode`] tree from [`AppState`] for `width`.
@@ -953,5 +979,29 @@ mod tests {
             .map(|row| row.chars().filter(|&c| c == 'A').count())
             .sum();
         assert_eq!(total_as, 45);
+    }
+
+    #[test]
+    fn build_view_clamped_caps_scroll_offset_at_top_of_conversation() {
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = AppState::new(rx);
+        for i in 0..15 {
+            state
+                .messages
+                .push(crate::models::ChatMessage::user(format!("message {i}")));
+        }
+        state.scroll_offset = 999;
+
+        let view = build_view_clamped(&mut state, 80, 24);
+        let ViewNode::Column(col) = view else {
+            panic!("expected column view");
+        };
+        let Some(ViewNode::RichPanel(panel)) = col.children.first() else {
+            panic!("expected chat rich panel");
+        };
+        // Viewport height 24 minus input(6) + reasoning(3) + status(1) + borders(2) = 12 inner rows.
+        let expected_max = panel.lines.len().saturating_sub(12) as u16;
+        assert_eq!(state.scroll_offset, expected_max);
+        assert_eq!(panel.scroll_from_bottom, Some(expected_max));
     }
 }

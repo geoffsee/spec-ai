@@ -8,7 +8,10 @@ use anyhow::Result;
 use backend::{BackendHandle, BackendRequest, spawn_backend};
 use crossterm::{
     cursor::{Hide, Show},
-    event::{DisableBracketedPaste, EnableBracketedPaste, EventStream},
+    event::{
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        EventStream, MouseEventKind,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -24,14 +27,21 @@ use std::io::{self, Stdout};
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// RAII terminal guard that enables raw mode, alternate screen, hidden cursor, and
-/// bracketed paste, restoring the terminal on normal exit, error, or panic.
+/// RAII terminal guard that enables raw mode, alternate screen, hidden cursor,
+/// bracketed paste, and mouse capture, restoring the terminal on normal exit,
+/// error, or panic.
 struct TerminalSessionGuard;
 
 impl TerminalSessionGuard {
     fn enter(stdout: &mut Stdout) -> io::Result<Self> {
         enable_raw_mode()?;
-        if let Err(err) = execute!(stdout, EnterAlternateScreen, Hide, EnableBracketedPaste) {
+        if let Err(err) = execute!(
+            stdout,
+            EnterAlternateScreen,
+            Hide,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        ) {
             let _ = disable_raw_mode();
             return Err(err);
         }
@@ -42,7 +52,13 @@ impl TerminalSessionGuard {
 impl Drop for TerminalSessionGuard {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, DisableBracketedPaste, Show, LeaveAlternateScreen);
+        let _ = execute!(
+            stdout,
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            Show,
+            LeaveAlternateScreen
+        );
         let _ = disable_raw_mode();
     }
 }
@@ -126,6 +142,14 @@ pub async fn run_tui_with_options(
                                 ) {
                                     force_clear = true;
                                 }
+                                let is_non_scroll_mouse = matches!(
+                                    &event,
+                                    Event::Mouse(mouse)
+                                        if !matches!(
+                                            mouse.kind,
+                                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                                        )
+                                );
                                 let keep_running = {
                                     let mut st = bridge.state_mut();
                                     handle_event(event, &mut st, &request_tx)
@@ -133,7 +157,9 @@ pub async fn run_tui_with_options(
                                 if !keep_running {
                                     break;
                                 }
-                                needs_draw = true;
+                                if !is_non_scroll_mouse {
+                                    needs_draw = true;
+                                }
                             },
                             Some(Err(_)) | None => break,
                         }

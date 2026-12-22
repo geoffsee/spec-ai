@@ -2,6 +2,7 @@ use crate::backend::BackendRequest;
 use crate::models::ChatMessage;
 use crate::state::{AppState, PanelFocus};
 use anyhow::{Context, Result};
+use crossterm::event::MouseEventKind;
 use image::codecs::png::PngEncoder;
 use image::{ColorType, ImageEncoder};
 use spec_ai_core::agent::ImageAttachment;
@@ -11,6 +12,8 @@ use spec_ai_core::config::ModelConfig;
 use spec_ai_tui::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use spec_ai_tui::widget::builtin::{EditorAction, Selection, SlashCommand};
 use tokio::sync::mpsc::UnboundedSender;
+
+const MOUSE_SCROLL_LINES: u16 = 3;
 
 pub fn handle_event(
     event: Event,
@@ -81,6 +84,15 @@ pub fn handle_event(
             if let EditorAction::Handled = state.editor.handle_event(&event) {
                 sync_slash_menu_visibility(state, was_showing);
             }
+        },
+        Event::Mouse(mouse) => match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                state.scroll_offset = state.scroll_offset.saturating_add(MOUSE_SCROLL_LINES);
+            },
+            MouseEventKind::ScrollDown => {
+                state.scroll_offset = state.scroll_offset.saturating_sub(MOUSE_SCROLL_LINES);
+            },
+            _ => {},
         },
         Event::Tick => {
             on_tick(state);
@@ -905,5 +917,79 @@ mod tests {
         assert!(backend_rx.try_recv().is_err());
         assert!(state.editor.text.is_empty());
         assert!(!state.editor.show_slash_menu);
+    }
+
+    #[test]
+    fn handle_event_mouse_scroll_up_and_down_in_both_focus_modes() {
+        use crossterm::event::MouseEvent;
+
+        let backend_tx = create_backend_channel();
+        for focus in [PanelFocus::Input, PanelFocus::Chat] {
+            let mut state = create_test_state();
+            state.focus = focus;
+            assert_eq!(state.scroll_offset, 0);
+
+            let scroll_up = Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            });
+            assert!(handle_event(scroll_up.clone(), &mut state, &backend_tx));
+            assert_eq!(state.scroll_offset, MOUSE_SCROLL_LINES);
+            assert!(handle_event(scroll_up, &mut state, &backend_tx));
+            assert_eq!(state.scroll_offset, MOUSE_SCROLL_LINES * 2);
+
+            let scroll_down = Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            });
+            assert!(handle_event(scroll_down, &mut state, &backend_tx));
+            assert_eq!(state.scroll_offset, MOUSE_SCROLL_LINES);
+        }
+    }
+
+    #[test]
+    fn handle_event_mouse_scroll_down_saturates_at_zero() {
+        use crossterm::event::MouseEvent;
+
+        let backend_tx = create_backend_channel();
+        let mut state = create_test_state();
+        state.scroll_offset = 1;
+
+        let scroll_down = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(handle_event(scroll_down, &mut state, &backend_tx));
+        assert_eq!(state.scroll_offset, 0);
+    }
+
+    #[test]
+    fn handle_event_mouse_ignores_non_scroll_events() {
+        use crossterm::event::{MouseButton, MouseEvent};
+
+        let backend_tx = create_backend_channel();
+        let mut state = create_test_state();
+        state.scroll_offset = 4;
+
+        for kind in [
+            MouseEventKind::Moved,
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            let ev = Event::Mouse(MouseEvent {
+                kind,
+                column: 5,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            });
+            assert!(handle_event(ev, &mut state, &backend_tx));
+            assert_eq!(state.scroll_offset, 4);
+        }
     }
 }

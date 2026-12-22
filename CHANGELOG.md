@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.9.0](https://github.com/geoffsee/spec-ai/compare/v1.8.3...v1.9.0) (2026-12-22)
+## [1.8.4](https://github.com/geoffsee/spec-ai/compare/v1.8.3...v1.8.4) (2026-12-22)
 
 
 ### Features

@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.8.3](https://github.com/geoffsee/spec-ai/compare/v1.8.2...v1.8.3) (2026-12-21)
+
+
+### Bug Fixes
+
+* **tui:** discover /model completions asynchronously from configured provider and base_url ([#113](https://github.com/geoffsee/spec-ai/issues/113)) ([728a90e](https://github.com/geoffsee/spec-ai/commit/728a90ed8d865825cf89da85a1e29dfaaeefb0a7))
+
 ## [1.8.2](https://github.com/geoffsee/spec-ai/compare/v1.8.1...v1.8.2) (2026-12-21)
 
 

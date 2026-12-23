@@ -135,19 +135,34 @@ jobs:
           # release-please's initial bump commit has an unsynced Cargo.lock and
           # queues a pull_request CI run that will fail --locked (and, if approved
           # out of order, cancel the HEAD run via the shared PR concurrency group).
-          RUN_IDS=$(gh api "repos/${REPO}/actions/runs?head_sha=${SUPERSEDED_SHA}&event=pull_request&per_page=100" \
-            --jq '.workflow_runs[] | select(.status != "completed") | .id')
-          if [ -z "$RUN_IDS" ]; then
-            echo "No non-completed pull_request runs found for superseded commit ${SUPERSEDED_SHA}."
+          if ! RUNS_JSON=$(gh api "repos/${REPO}/actions/runs?head_sha=${SUPERSEDED_SHA}&event=pull_request&per_page=100"); then
+            echo "Warning: failed to list pull_request runs for superseded commit ${SUPERSEDED_SHA}; continuing."
             exit 0
           fi
-          while IFS= read -r run_id; do
+          STALE_RUNS=$(printf '%s' "$RUNS_JSON" \
+            | jq -r '.workflow_runs[] | select(.status != "completed" or .conclusion == "action_required") | "\(.id)\t\(.status)\t\(.conclusion // "")"')
+          if [ -z "$STALE_RUNS" ]; then
+            echo "No active or approval-required pull_request runs found for superseded commit ${SUPERSEDED_SHA}."
+            exit 0
+          fi
+          while IFS=$'\t' read -r run_id status conclusion; do
             [ -z "$run_id" ] && continue
-            echo "Cancelling stale pull_request run ${run_id} for superseded commit ${SUPERSEDED_SHA}..."
-            if ! gh api -X POST "repos/${REPO}/actions/runs/${run_id}/cancel" >/dev/null 2>&1; then
-              echo "Warning: could not cancel run ${run_id} (it may have already completed)."
+            if [ "$status" = "completed" ]; then
+              # Approval-required runs report status=completed, conclusion=action_required
+              # and cannot be cancelled via /cancel (HTTP 409); delete them instead.
+              echo "Deleting stale approval-required pull_request run ${run_id} (conclusion=${conclusion}) for superseded commit ${SUPERSEDED_SHA}..."
+              if ! gh api -X DELETE "repos/${REPO}/actions/runs/${run_id}" >/dev/null 2>&1; then
+                echo "Warning: could not delete approval-required run ${run_id}."
+              fi
+            else
+              echo "Cancelling stale pull_request run ${run_id} (status=${status}) for superseded commit ${SUPERSEDED_SHA}..."
+              if ! gh api -X POST "repos/${REPO}/actions/runs/${run_id}/cancel" >/dev/null 2>&1; then
+                if ! gh api -X DELETE "repos/${REPO}/actions/runs/${run_id}" >/dev/null 2>&1; then
+                  echo "Warning: could not cancel or delete run ${run_id}."
+                fi
+              fi
             fi
-          done <<< "$RUN_IDS"
+          done <<< "$STALE_RUNS"
 
       - name: Trigger CI on release PR
         if: steps.release-pr.outputs.pr && steps.token-mode.outputs.used_pat != 'true'

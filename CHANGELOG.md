@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.9.0](https://github.com/geoffsee/spec-ai/compare/v1.8.4...v1.9.0) (2026-12-23)
+
+
+### Features
+
+* **core:** classify and instrument acyclic and cyclic agent dataflow paths ([#122](https://github.com/geoffsee/spec-ai/issues/122)) ([adc8822](https://github.com/geoffsee/spec-ai/commit/adc882205971f2f8edff2c392de4edd5c001766f))
+* **monitor:** add themed real-time dataflow, state, and settling views ([#120](https://github.com/geoffsee/spec-ai/issues/120)) ([#123](https://github.com/geoffsee/spec-ai/issues/123)) ([ccf9304](https://github.com/geoffsee/spec-ai/commit/ccf93044e6d47bff99ab2361fbd49ab7ff53e0b3))
+* **otel:** proc-macro dataflow translation layer and trace replay ([#121](https://github.com/geoffsee/spec-ai/issues/121)) ([eb411ea](https://github.com/geoffsee/spec-ai/commit/eb411ea0b18011e14a6b0bee46e05b8df63bdc7f))
+
 ## [1.8.4](https://github.com/geoffsee/spec-ai/compare/v1.8.3...v1.8.4) (2026-12-22)
 
 

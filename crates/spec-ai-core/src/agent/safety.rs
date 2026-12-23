@@ -212,6 +212,7 @@ impl RunSafetyBudget {
         let observed = state.stats.loop_iterations;
         let configured = state.config.max_tool_loop_iterations as u64;
         if observed as u64 > configured {
+            tracing::Span::current().record("otel.status_code", "error");
             return Err(Self::set_hit(
                 &mut state,
                 "max_tool_loop_iterations",

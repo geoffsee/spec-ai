@@ -31,7 +31,8 @@ impl AgentCore {
             "worktree_index",
             "git_history_cache",
             "graph_salience",
-            "recalled_graph_hubs"
+            "recalled_graph_hubs",
+            "conversation_history"
         ],
         writes = [
             "recalled_graph_hubs",

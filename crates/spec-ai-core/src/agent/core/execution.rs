@@ -703,7 +703,13 @@ impl AgentCore {
             "project_instructions",
             "job_runtime"
         ],
-        writes = ["tool_loop_transcript", "file_read_ledger", "retry_loop_guard"],
+        writes = [
+            "tool_loop_transcript",
+            "file_read_ledger",
+            "retry_loop_guard",
+            "graph_nodes",
+            "graph_edges"
+        ],
         state = "model_loop",
         trigger = "prompt_ready"
     )]
@@ -902,6 +908,7 @@ impl AgentCore {
                         state.tool_invocations.iter().filter(|t| !t.success).count();
                     cortex_outcome.safety_stop = safety.limit_hit().is_some();
                     self.finish_cortex_turn(cortex_outcome, "main").await;
+                    tracing::Span::current().record("otel.status_code", "error");
                     return Err(error).context("Failed to generate response from model");
                 },
             };
@@ -1029,6 +1036,10 @@ impl AgentCore {
 
             // No tool calls found or response includes final answer, break
             break;
+        }
+
+        if safety_stop.is_some() || safety.limit_hit().is_some() {
+            tracing::Span::current().record("spec_ai.dataflow.truncated", "true");
         }
 
         Ok(ModelLoopOutcome {

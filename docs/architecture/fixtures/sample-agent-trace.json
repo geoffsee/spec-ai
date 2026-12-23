@@ -98,8 +98,8 @@
       "spec_ai.dataflow.kind": "boundary",
       "spec_ai.dataflow.parent": "agent.turn",
       "spec_ai.dataflow.edges": "boundary:agent.prompt.build",
-      "spec_ai.dataflow.reads": "messages,memory_vectors,context_compactions,graph_nodes,graph_edges,worktree_index,git_history_cache,graph_salience",
-      "spec_ai.dataflow.writes": "recalled_graph_hubs",
+      "spec_ai.dataflow.reads": "messages,memory_vectors,context_compactions,graph_nodes,graph_edges,worktree_index,git_history_cache,graph_salience,recalled_graph_hubs,conversation_history",
+      "spec_ai.dataflow.writes": "recalled_graph_hubs,memory_vectors,graph_salience,worktree_index,git_history_cache",
       "spec_ai.dataflow.state": "recalling",
       "spec_ai.dataflow.trigger": "turn_start"
     }
@@ -160,7 +160,7 @@
       "spec_ai.dataflow.parent": "agent.turn",
       "spec_ai.dataflow.edges": "boundary:agent.safety.loop_iteration,boundary:agent.tool.authorize,recurrent:agent.model_loop",
       "spec_ai.dataflow.reads": "tool_loop_transcript,file_read_ledger,retry_loop_guard,safety_budget,project_instructions,job_runtime",
-      "spec_ai.dataflow.writes": "tool_loop_transcript,file_read_ledger,retry_loop_guard",
+      "spec_ai.dataflow.writes": "tool_loop_transcript,file_read_ledger,retry_loop_guard,graph_nodes,graph_edges",
       "spec_ai.dataflow.state": "model_loop",
       "spec_ai.dataflow.trigger": "prompt_ready"
     }
@@ -321,7 +321,7 @@
       "spec_ai.dataflow.kind": "recurrent",
       "spec_ai.dataflow.parent": "agent.turn",
       "spec_ai.dataflow.reads": "graph_nodes,graph_edges,conversation_history",
-      "spec_ai.dataflow.writes": "messages,conversation_history",
+      "spec_ai.dataflow.writes": "graph_nodes,graph_edges",
       "spec_ai.dataflow.state": "graph_steering",
       "spec_ai.dataflow.trigger": "post_turn_commit"
     }

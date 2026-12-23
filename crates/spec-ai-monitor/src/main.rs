@@ -1,6 +1,8 @@
 mod behavior;
+mod dataflow;
 mod decode;
 mod model;
+mod theme;
 mod views;
 mod zmq_sub;
 
@@ -30,7 +32,7 @@ use topcoat::{
 
 use crate::{
     behavior::{MAX_CAPTURE_BYTES, fixture, spawn_capture_watcher, validate},
-    model::{AppState, RelayStatus, ViewerEvent},
+    model::{AppState, RelayStatus, TraceViewMode, ViewerEvent},
     views::{dashboard_view, page_shell},
     zmq_sub::spawn_subscriber,
 };
@@ -248,6 +250,51 @@ struct SelectTraceForm {
 async fn action_select_trace(cx: &Cx, Form(form): Form<SelectTraceForm>) -> Result<HtmlFragment> {
     let state = context::<AppState>(cx);
     state.select_trace(form.trace_id);
+    Ok(HtmlFragment(render_dashboard(cx, state).await?))
+}
+
+#[derive(Deserialize)]
+struct ViewForm {
+    view: String,
+}
+
+#[route(POST "/action/view")]
+async fn action_view(cx: &Cx, Form(form): Form<ViewForm>) -> Result<HtmlFragment> {
+    let state = context::<AppState>(cx);
+    if let Some(mode) = TraceViewMode::parse(&form.view) {
+        state.set_trace_view(mode);
+    }
+    Ok(HtmlFragment(render_dashboard(cx, state).await?))
+}
+
+#[derive(Deserialize)]
+struct SelectSpanForm {
+    span_id: String,
+}
+
+#[route(POST "/action/select-span")]
+async fn action_select_span(cx: &Cx, Form(form): Form<SelectSpanForm>) -> Result<HtmlFragment> {
+    let state = context::<AppState>(cx);
+    state.select_span(Some(form.span_id));
+    Ok(HtmlFragment(render_dashboard(cx, state).await?))
+}
+
+#[derive(Deserialize)]
+struct ThemeForm {
+    theme: String,
+}
+
+#[route(POST "/action/theme")]
+async fn action_theme(cx: &Cx, Form(form): Form<ThemeForm>) -> Result<HtmlFragment> {
+    let state = context::<AppState>(cx);
+    state.set_theme(&form.theme);
+    Ok(HtmlFragment(render_dashboard(cx, state).await?))
+}
+
+#[route(POST "/action/trace/load-sample")]
+async fn action_load_sample_trace(cx: &Cx) -> Result<HtmlFragment> {
+    let state = context::<AppState>(cx);
+    state.load_sample_trace();
     Ok(HtmlFragment(render_dashboard(cx, state).await?))
 }
 
@@ -582,6 +629,70 @@ mod tests {
         )
         .await;
         assert_eq!(status, 400);
+
+        // POST /action/trace/load-sample
+        let (status, _, body) = http_raw(
+            addr,
+            "POST /action/trace/load-sample HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("model.loop"));
+        assert_eq!(state.snapshot().traces.len(), 1);
+
+        // POST /action/view (linked)
+        let view_form = "view=linked";
+        let (status, _, body) = http_raw(
+            addr,
+            &format!(
+                "POST /action/view HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                view_form.len(),
+                view_form
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("<svg "));
+        assert!(body.contains("Structure — Dataflow Graph"));
+        assert!(body.contains("Memory — Persistent State Transitions"));
+        assert!(body.contains("Timing — Temporal Settling Sequence"));
+        // Default Tokyo Night theme colors in SVG and CSS vars.
+        assert!(body.contains("#9ece6a"));
+        assert!(body.contains("#bb9af7"));
+        assert!(!body.contains("#38bdf8"));
+        assert!(!body.contains("#f59e0b"));
+
+        // POST /action/theme (Dracula)
+        let theme_form = "theme=Dracula";
+        let (status, _, body) = http_raw(
+            addr,
+            &format!(
+                "POST /action/theme HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                theme_form.len(),
+                theme_form
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(state.snapshot().theme, "Dracula");
+        assert!(body.contains("#50fa7b"));
+        assert!(body.contains("#ff79c6"));
+        assert!(!body.contains("#38bdf8"));
+        assert!(!body.contains("#f59e0b"));
+
+        // POST /action/select-span
+        let span_form = "span_id=sp-05";
+        let (status, _, _) = http_raw(
+            addr,
+            &format!(
+                "POST /action/select-span HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                span_form.len(),
+                span_form
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(state.snapshot().selected_span_id.as_deref(), Some("sp-05"));
 
         // POST /action/clear
         let (status, _, _) = http_raw(

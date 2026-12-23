@@ -108,12 +108,49 @@ pub enum ViewerEvent {
     BehaviorCapture(Box<BehaviorCapture>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceViewMode {
+    #[default]
+    Waterfall,
+    Dataflow,
+    StateMachine,
+    Sequence,
+    Linked,
+}
+
+impl TraceViewMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "waterfall" => Some(Self::Waterfall),
+            "dataflow" => Some(Self::Dataflow),
+            "state" | "state_machine" | "statemachine" => Some(Self::StateMachine),
+            "sequence" | "settling" => Some(Self::Sequence),
+            "linked" => Some(Self::Linked),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Waterfall => "waterfall",
+            Self::Dataflow => "dataflow",
+            Self::StateMachine => "state",
+            Self::Sequence => "sequence",
+            Self::Linked => "linked",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ViewerSnapshot {
     pub status: RelayStatus,
     pub running: bool,
     pub service_filter: String,
     pub selected_trace: Option<String>,
+    pub trace_view: TraceViewMode,
+    pub selected_span_id: Option<String>,
+    pub theme: String,
     pub traces: Vec<Trace>,
     pub logs: Vec<LogEntry>,
     pub metrics: Vec<Metric>,
@@ -132,6 +169,9 @@ struct InnerState {
     running: bool,
     service_filter: String,
     selected_trace: Option<String>,
+    trace_view: TraceViewMode,
+    selected_span_id: Option<String>,
+    theme: String,
     traces: Vec<Trace>,
     logs: Vec<LogEntry>,
     metrics: Vec<Metric>,
@@ -168,6 +208,9 @@ impl AppState {
                 running: true,
                 service_filter: "all".to_string(),
                 selected_trace: None,
+                trace_view: TraceViewMode::Waterfall,
+                selected_span_id: None,
+                theme: "Tokyo Night".to_string(),
                 traces: Vec::new(),
                 logs: Vec::new(),
                 metrics: Vec::new(),
@@ -228,6 +271,9 @@ impl AppState {
             running: g.running,
             service_filter: g.service_filter.clone(),
             selected_trace: g.selected_trace.clone(),
+            trace_view: g.trace_view,
+            selected_span_id: g.selected_span_id.clone(),
+            theme: g.theme.clone(),
             traces: g.traces.clone(),
             logs: g.logs.clone(),
             metrics: g.metrics.clone(),
@@ -358,6 +404,7 @@ impl AppState {
         g.logs.clear();
         g.metrics.clear();
         g.selected_trace = None;
+        g.selected_span_id = None;
         g.service_filter = "all".to_string();
         drop(g);
         self.notify_html();
@@ -381,7 +428,47 @@ impl AppState {
         } else {
             Some(trace_id)
         };
+        g.selected_span_id = None;
         drop(g);
+        self.notify_html();
+    }
+
+    pub fn set_trace_view(&self, view: TraceViewMode) {
+        let mut g = self.inner.lock().unwrap();
+        g.trace_view = view;
+        drop(g);
+        self.notify_html();
+    }
+
+    pub fn select_span(&self, span_id: Option<String>) {
+        let mut g = self.inner.lock().unwrap();
+        g.selected_span_id = span_id.filter(|s| !s.is_empty());
+        drop(g);
+        self.notify_html();
+    }
+
+    pub fn set_theme(&self, name: &str) {
+        if let Some(theme) = crate::theme::Theme::by_name(name) {
+            let mut g = self.inner.lock().unwrap();
+            g.theme = theme.name.to_string();
+            drop(g);
+            self.notify_html();
+        }
+    }
+
+    pub fn load_sample_trace(&self) {
+        let spans = crate::dataflow::sample_agent_trace();
+        let sample_id = crate::dataflow::SAMPLE_TRACE_ID.to_string();
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.traces = merge_traces(&g.traces, &spans);
+            g.selected_trace = Some(sample_id);
+            g.selected_span_id = spans.first().map(|s| s.id.clone());
+            if g.service_filter != "all" && g.service_filter != "spec-ai" {
+                g.service_filter = "all".to_string();
+            }
+        }
+        let _ = self.json_tx.send(ViewerEvent::Traces(spans));
         self.notify_html();
     }
 
@@ -635,5 +722,46 @@ mod tests {
         assert!(after.metrics.is_empty());
         assert_eq!(after.service_filter, "all");
         assert!(after.selected_trace.is_none());
+        assert!(after.selected_span_id.is_none());
+    }
+
+    #[test]
+    fn app_state_view_switching_and_load_sample_trace() {
+        let state = AppState::new("tcp://127.0.0.1:47111".to_string());
+        assert_eq!(state.snapshot().trace_view, TraceViewMode::Waterfall);
+
+        state.load_sample_trace();
+        let snap = state.snapshot();
+        assert_eq!(snap.traces.len(), 1);
+        assert_eq!(
+            snap.selected_trace.as_deref(),
+            Some(crate::dataflow::SAMPLE_TRACE_ID)
+        );
+        assert_eq!(snap.selected_span_id.as_deref(), Some("sp-01"));
+
+        for (raw, expected) in [
+            ("dataflow", TraceViewMode::Dataflow),
+            ("state", TraceViewMode::StateMachine),
+            ("sequence", TraceViewMode::Sequence),
+            ("linked", TraceViewMode::Linked),
+            ("waterfall", TraceViewMode::Waterfall),
+        ] {
+            let parsed = TraceViewMode::parse(raw).unwrap();
+            assert_eq!(parsed, expected);
+            state.set_trace_view(parsed);
+            assert_eq!(state.snapshot().trace_view, expected);
+        }
+
+        state.select_span(Some("sp-05".to_string()));
+        assert_eq!(state.snapshot().selected_span_id.as_deref(), Some("sp-05"));
+
+        state.select_span(Some(String::new()));
+        assert!(state.snapshot().selected_span_id.is_none());
+
+        assert_eq!(state.snapshot().theme, "Tokyo Night");
+        state.set_theme("dracula");
+        assert_eq!(state.snapshot().theme, "Dracula");
+        state.set_theme("does-not-exist");
+        assert_eq!(state.snapshot().theme, "Dracula");
     }
 }

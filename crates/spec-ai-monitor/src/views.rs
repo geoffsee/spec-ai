@@ -10,41 +10,58 @@ use topcoat::{
 
 use crate::{
     behavior::{BehaviorCapture, compare},
-    model::{Metric, Span, Trace, ViewerSnapshot},
+    dataflow::{
+        GraphSummary, render_dataflow_svg, render_settling_sequence_svg,
+        render_state_transition_svg, trace_to_dataflow_graph,
+    },
+    model::{Metric, Span, Trace, TraceViewMode, ViewerSnapshot},
+    theme::Theme,
 };
 
 const STYLES: &str = r#"
-:root{color-scheme:dark;--bg:#0b1020;--panel:#131a2c;--muted:#8b93a7;--text:#e7ecf7;--accent:#7c9cff;--green:#3ddc84;--amber:#f5a524;--red:#ff5c5c;--line:#24304f;}
+:root{color-scheme:dark;}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:14px/1.4 system-ui,sans-serif}
+body{margin:0;background:var(--bg-primary);color:var(--fg-primary);font:14px/1.4 system-ui,sans-serif}
 .app{min-height:100vh;display:grid;grid-template-rows:auto auto 1fr;gap:12px;padding:16px}
 header{display:flex;align-items:center;justify-content:space-between;gap:12px}
 h1{margin:0;font-size:18px}
 .toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-button,input[type=number]{background:var(--panel);color:var(--text);border:1px solid var(--line);padding:6px 10px;border-radius:8px}
-button{cursor:pointer}
+button,input[type=number],select{background:var(--bg-secondary);color:var(--fg-primary);border:1px solid var(--border);padding:6px 10px;border-radius:8px}
+button,select{cursor:pointer}
 button:disabled{opacity:.45;cursor:not-allowed}
-button.active{background:var(--accent);color:#0b1020;border-color:var(--accent)}
+button.active{background:var(--purple);color:var(--bg-primary);border-color:var(--purple)}
 .grid{display:grid;grid-template-columns:260px 1fr;gap:12px;min-height:0}
-.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px;overflow:auto}
-.trace{display:block;width:100%;text-align:left;margin:6px 0;padding:8px;border-radius:8px;border:1px solid var(--line);background:#0e1526;color:var(--text)}
-.trace.selected{border-color:var(--accent)}
-.span-row{display:grid;grid-template-columns:180px 1fr 80px;align-items:center;gap:8px;margin:4px 0}
-.bar-wrap{height:10px;background:#0e1526;border-radius:6px;overflow:hidden}
-.bar{height:100%;background:var(--accent)}
+.panel{background:var(--bg-secondary);border:1px solid var(--border);border-radius:12px;padding:12px;overflow:auto}
+.trace{display:block;width:100%;text-align:left;margin:6px 0;padding:8px;border-radius:8px;border:1px solid var(--border);background:var(--bg-tertiary);color:var(--fg-primary)}
+.trace.selected{border-color:var(--purple);background:var(--selection)}
+.span-row{display:grid;grid-template-columns:180px 1fr 80px;align-items:center;gap:8px;width:100%;margin:4px 0;padding:3px 6px;border-radius:6px;border:1px solid transparent;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.span-row.selected{border-color:var(--purple);background:var(--bg-tertiary)}
+.view-tabs{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}
+.summary-badges{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 12px}
+.badge-ff{border-color:var(--green);color:var(--green)}
+.badge-rec{border-color:var(--magenta);color:var(--magenta)}
+.badge-bnd{border-color:var(--cyan);color:var(--cyan)}
+.svg-frame{margin:8px 0;overflow-x:auto}
+.linked-grid{display:grid;gap:12px;margin-top:8px}
+.span-pills{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.span-pill{font-family:ui-monospace,monospace;font-size:11px;padding:3px 8px;border-radius:999px;border:1px solid var(--border);background:var(--bg-tertiary);color:var(--fg-primary)}
+.span-pill.active{background:var(--purple);color:var(--bg-primary);border-color:var(--purple)}
+.inspector{background:var(--bg-tertiary);border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin:8px 0;font-size:12px}
+.bar-wrap{display:block;height:10px;background:var(--bg-tertiary);border-radius:6px;overflow:hidden}
+.bar{display:block;height:100%;background:var(--purple)}
 .metrics{display:grid;gap:8px}
 .metric{display:grid;grid-template-columns:minmax(140px,1fr) minmax(100px,1fr) minmax(140px,auto);align-items:center;gap:8px;overflow-wrap:anywhere}
 .logs{font-family:ui-monospace,monospace;font-size:12px}
-.log{padding:4px 0;border-bottom:1px solid #1b2640}
-.stat{display:flex;gap:16px;flex-wrap:wrap;margin-top:8px;color:var(--muted)}
-.badge{padding:2px 6px;border-radius:6px;background:#0e1526;border:1px solid var(--line);font-size:11px}
+.log{padding:4px 0;border-bottom:1px solid var(--border)}
+.stat{display:flex;gap:16px;flex-wrap:wrap;margin-top:8px;color:var(--fg-secondary)}
+.badge{padding:2px 6px;border-radius:6px;background:var(--bg-tertiary);border:1px solid var(--border);font-size:11px}
 table{width:100%;border-collapse:collapse;font-size:12px;margin-top:8px}
-th,td{text-align:left;padding:4px 6px;border-bottom:1px solid #1b2640}
-pre{background:#0e1526;padding:8px;border-radius:8px;overflow:auto;font-size:12px}
-.muted{color:var(--muted)}
+th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--border)}
+pre{background:var(--bg-tertiary);padding:8px;border-radius:8px;overflow:auto;font-size:12px}
+.muted{color:var(--fg-muted)}
 .small{font-size:12px}
 .ok{color:var(--green)}
-.warn{color:var(--amber)}
+.warn{color:var(--yellow)}
 .err{color:var(--red)}
 @media(max-width:800px){header{align-items:flex-start;flex-direction:column}.grid{grid-template-columns:180px minmax(0,1fr)}.metric{grid-template-columns:1fr}.span-row{grid-template-columns:100px 1fr 60px}}
 @media(max-width:500px){.grid{grid-template-columns:1fr}}
@@ -53,13 +70,45 @@ pre{background:#0e1526;padding:8px;border-radius:8px;overflow:auto;font-size:12p
 const CLIENT_SCRIPT: &str = r#"
 (() => {
   const root = document.getElementById('dashboard');
+  function replaceDashboard(html) {
+    const active = document.activeElement;
+    let restore = null;
+    if (active && root.contains(active)) {
+      if (active.hasAttribute('data-post')) {
+        restore = {
+          kind: 'post',
+          url: active.getAttribute('data-post'),
+          body: active.getAttribute('data-body') || '',
+        };
+      } else if (active.hasAttribute('data-theme-select')) {
+        restore = { kind: 'theme' };
+      }
+    }
+    root.innerHTML = html;
+    if (restore) {
+      let target = null;
+      if (restore.kind === 'theme') {
+        target = root.querySelector('select[data-theme-select]');
+      } else {
+        for (const el of root.querySelectorAll('[data-post]')) {
+          if (el.getAttribute('data-post') === restore.url && (el.getAttribute('data-body') || '') === restore.body) {
+            target = el;
+            break;
+          }
+        }
+      }
+      if (target && typeof target.focus === 'function') {
+        target.focus({ preventScroll: true });
+      }
+    }
+  }
   let es;
   function connect() {
     es = new EventSource('/stream');
     es.addEventListener('dashboard', (ev) => {
       const focused = document.activeElement;
-      if (focused && (focused.tagName === 'INPUT' || focused.tagName === 'TEXTAREA')) return;
-      root.innerHTML = ev.data;
+      if (focused && (focused.tagName === 'INPUT' || focused.tagName === 'TEXTAREA' || focused.tagName === 'SELECT')) return;
+      replaceDashboard(ev.data);
     });
     es.onerror = () => {
       const badge = document.getElementById('relay-badge');
@@ -81,11 +130,25 @@ const CLIENT_SCRIPT: &str = r#"
     });
     if (res.ok) {
       const html = await res.text();
-      if (html) root.innerHTML = html;
+      if (html) replaceDashboard(html);
     }
   });
 
   document.addEventListener('change', async (ev) => {
+    const themeSelect = ev.target.closest('select[data-theme-select]');
+    if (themeSelect) {
+      const res = await fetch('/action/theme', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'theme=' + encodeURIComponent(themeSelect.value),
+      });
+      if (res.ok) {
+        const html = await res.text();
+        if (html) replaceDashboard(html);
+      }
+      return;
+    }
+
     const input = ev.target.closest('input[type=file][data-upload-kind]');
     if (!input || !input.files || !input.files[0]) return;
     const fd = new FormData();
@@ -125,6 +188,13 @@ async fn dashboard_panel(cx: &Cx, snap: ViewerSnapshot) -> Result<impl View> {
 }
 
 pub fn dashboard_view<'a>(cx: &'a Cx, snap: &ViewerSnapshot) -> impl View + use<'a> {
+    let active_theme = Theme::by_name(&snap.theme).unwrap_or_else(Theme::tokyo_night);
+    let theme_css_vars = active_theme.to_css_vars();
+    let theme_options: Vec<(&'static str, bool)> = Theme::all()
+        .into_iter()
+        .map(|t| (t.name, t.name == active_theme.name))
+        .collect();
+
     let traces_count = format!("{} traces", snap.traces.len());
     let logs_count = format!("{} logs", snap.logs.len());
     let metrics_count = format!("{} metric series", snap.metrics.len());
@@ -190,19 +260,91 @@ pub fn dashboard_view<'a>(cx: &'a Cx, snap: &ViewerSnapshot) -> impl View + use<
     let behavior_error = snap.behavior_error.clone();
 
     let waterfall_heading = match &active_trace {
-        Some(t) => format!("Span waterfall — {}", t.service),
-        None => "Span waterfall".to_string(),
+        Some(t) => format!("Trace view — {}", t.service),
+        None => "Trace view".to_string(),
     };
+    let trace_view_mode = snap.trace_view;
+    let selected_span_id = snap.selected_span_id.clone();
+
     let waterfall_rows = active_trace
         .as_ref()
-        .map(waterfall_items)
+        .map(|t| waterfall_items(t, selected_span_id.as_deref()))
         .unwrap_or_default();
+
+    let graph_view_data = active_trace.as_ref().map(|t| {
+        let graph = trace_to_dataflow_graph(t);
+        let summary = GraphSummary::from_graph(&graph);
+        let sel = selected_span_id.as_deref();
+        let dataflow_svg = render_dataflow_svg(&graph, sel, &active_theme);
+        let state_svg = render_state_transition_svg(&graph, sel, &active_theme);
+        let sequence_svg = render_settling_sequence_svg(&graph, sel, &active_theme);
+        let pills: Vec<(String, String, bool)> = graph
+            .sequence
+            .iter()
+            .map(|step| {
+                let is_sel = sel == Some(step.span_id.as_str());
+                let label = if step.iteration > 1 {
+                    format!("{} #{}", step.node, step.iteration)
+                } else {
+                    step.node.clone()
+                };
+                (step.span_id.clone(), label, is_sel)
+            })
+            .collect();
+        let selected_info = sel
+            .and_then(|sid| graph.sequence.iter().find(|s| s.span_id == sid))
+            .map(|step| {
+                let status = if step.settled { "settled" } else { "in-loop" };
+                format!(
+                    "Selected span: {} ({}) · flow={} · iter #{} ({}) · {:.2}ms",
+                    step.node,
+                    step.span_id,
+                    step.flow.as_str(),
+                    step.iteration,
+                    status,
+                    step.duration_ms
+                )
+            });
+        (
+            summary,
+            dataflow_svg,
+            state_svg,
+            sequence_svg,
+            pills,
+            selected_info,
+        )
+    });
 
     let active_id = active_trace.as_ref().map(|t| t.id.clone());
     let agent_trace = active_trace.clone();
     let active_service_filter = snap.service_filter.clone();
 
+    let view_tabs: Vec<(&'static str, &'static str, bool)> = vec![
+        (
+            "waterfall",
+            "Waterfall",
+            trace_view_mode == TraceViewMode::Waterfall,
+        ),
+        (
+            "dataflow",
+            "Dataflow",
+            trace_view_mode == TraceViewMode::Dataflow,
+        ),
+        (
+            "state",
+            "State Machine",
+            trace_view_mode == TraceViewMode::StateMachine,
+        ),
+        (
+            "sequence",
+            "Settling Sequence",
+            trace_view_mode == TraceViewMode::Sequence,
+        ),
+        ("linked", "Linked", trace_view_mode == TraceViewMode::Linked),
+    ];
+
     view! {
+        <style>(Unescaped::new_unchecked(theme_css_vars))</style>
         <header>
             <div>
                 <h1>"spec-ai Monitor"</h1>
@@ -223,6 +365,12 @@ pub fn dashboard_view<'a>(cx: &'a Cx, snap: &ViewerSnapshot) -> impl View + use<
                     let body = format!("service={}", url_encode(&svc));
                     <button class=(cls) data-post="/action/filter" data-body=(body)>(svc)</button>
                 }
+                <select data-theme-select="" aria-label="Theme">
+                    for (name, is_sel) in theme_options {
+                        <option value=(name) selected=(is_sel)>(name)</option>
+                    }
+                </select>
+                <button data-post="/action/trace/load-sample">"Load sample trace"</button>
                 <button data-post="/action/pause">(pause_btn_label)</button>
                 <button data-post="/action/clear">"Clear"</button>
             </div>
@@ -258,14 +406,67 @@ pub fn dashboard_view<'a>(cx: &'a Cx, snap: &ViewerSnapshot) -> impl View + use<
                     agent_turn_view(trace: trace)
                 }
                 <strong>(waterfall_heading)</strong>
-                for row in waterfall_rows {
-                    <div class="span-row">
-                        <div class="small" title=(row.title) style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">(row.name)</div>
-                        <div class="bar-wrap">
-                            <div class="bar" style=(row.bar_style)></div>
-                        </div>
-                        <div class="small muted" style="text-align:right">(row.duration_label)</div>
+
+                <div class="view-tabs" role="tablist" aria-label="Trace visualization views">
+                    for (tab_key, tab_label, is_active) in view_tabs {
+                        let cls = if is_active { "active" } else { "" };
+                        let body = format!("view={tab_key}");
+                        <button class=(cls) role="tab" data-post="/action/view" data-body=(body)>(tab_label)</button>
+                    }
+                </div>
+
+                if let Some((summary, dataflow_svg, state_svg, sequence_svg, pills, selected_info)) = graph_view_data {
+                    let ff_badge = format!("Feedforward: {} nodes · {} edges", summary.feedforward_nodes, summary.feedforward_edges);
+                    let rec_badge = format!("Recurrent: {} nodes · {} edges", summary.recurrent_nodes, summary.recurrent_edges);
+                    let bnd_badge = format!("Boundary: {} nodes · {} edges", summary.boundary_nodes, summary.boundary_edges);
+                    let tr_badge = format!("State transitions: {}", summary.transitions);
+
+                    <div class="summary-badges">
+                        <span class="badge badge-ff">(ff_badge)</span>
+                        <span class="badge badge-rec">(rec_badge)</span>
+                        <span class="badge badge-bnd">(bnd_badge)</span>
+                        <span class="badge">(tr_badge)</span>
                     </div>
+
+                    if trace_view_mode == TraceViewMode::Waterfall {
+                        for row in waterfall_rows {
+                            let row_cls = if row.selected { "span-row selected" } else { "span-row" };
+                            let body = format!("span_id={}", url_encode(&row.span_id));
+                            <button type="button" class=(row_cls) data-post="/action/select-span" data-body=(body)>
+                                <span class="small" title=(row.title) style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">(row.name)</span>
+                                <span class="bar-wrap">
+                                    <span class="bar" style=(row.bar_style)></span>
+                                </span>
+                                <span class="small muted" style="text-align:right">(row.duration_label)</span>
+                            </button>
+                        }
+                    } else {
+                        <div class="span-pills" aria-label="Synchronized span selector">
+                            for (sid, label, is_sel) in pills {
+                                let cls = if is_sel { "span-pill active" } else { "span-pill" };
+                                let body = format!("span_id={}", url_encode(&sid));
+                                <button class=(cls) data-post="/action/select-span" data-body=(body)>(label)</button>
+                            }
+                        </div>
+                        if let Some(info) = selected_info {
+                            <div class="inspector">(info)</div>
+                        }
+                        if trace_view_mode == TraceViewMode::Dataflow {
+                            <div class="svg-frame">(Unescaped::new_unchecked(dataflow_svg))</div>
+                        } else if trace_view_mode == TraceViewMode::StateMachine {
+                            <div class="svg-frame">(Unescaped::new_unchecked(state_svg))</div>
+                        } else if trace_view_mode == TraceViewMode::Sequence {
+                            <div class="svg-frame">(Unescaped::new_unchecked(sequence_svg))</div>
+                        } else {
+                            <div class="linked-grid">
+                                <div class="svg-frame">(Unescaped::new_unchecked(dataflow_svg))</div>
+                                <div class="svg-frame">(Unescaped::new_unchecked(state_svg))</div>
+                                <div class="svg-frame">(Unescaped::new_unchecked(sequence_svg))</div>
+                            </div>
+                        }
+                    }
+                } else {
+                    <p class="muted small">"Select a trace or click \"Load sample trace\" to inspect Waterfall, Dataflow, State Machine, and Settling Sequence views."</p>
                 }
 
                 <div style="margin-top:16px">
@@ -293,7 +494,7 @@ pub fn dashboard_view<'a>(cx: &'a Cx, snap: &ViewerSnapshot) -> impl View + use<
                             <div class="log">
                                 <span class="muted">(prefix)</span>
                                 " "
-                                <span style="color:var(--accent)">(l.service)</span>
+                                <span style="color:var(--purple)">(l.service)</span>
                                 " "
                                 (l.msg)
                             </div>
@@ -306,13 +507,15 @@ pub fn dashboard_view<'a>(cx: &'a Cx, snap: &ViewerSnapshot) -> impl View + use<
 }
 
 struct WaterfallRow {
+    span_id: String,
     name: String,
     title: String,
     bar_style: String,
     duration_label: String,
+    selected: bool,
 }
 
-fn waterfall_items(trace: &Trace) -> Vec<WaterfallRow> {
+fn waterfall_items(trace: &Trace, selected_span_id: Option<&str>) -> Vec<WaterfallRow> {
     let max_dur = (trace.end - trace.start).max(0.001);
     let first_start = trace.spans.first().map(|s| s.start).unwrap_or(trace.start);
     trace
@@ -323,14 +526,16 @@ fn waterfall_items(trace: &Trace) -> Vec<WaterfallRow> {
             let width = ((s.duration / max_dur) * 100.0).max(2.0).min(100.0 - left);
             let color = match s.outcome.as_str() {
                 "error" => "var(--red)",
-                "cancelled" => "var(--amber)",
-                _ => "var(--accent)",
+                "cancelled" => "var(--yellow)",
+                _ => "var(--purple)",
             };
             WaterfallRow {
+                span_id: s.id.clone(),
                 name: s.name.clone(),
                 title: format!("{}: {}", s.service, s.name),
                 bar_style: format!("margin-left:{left:.2}%;width:{width:.2}%;background:{color}"),
                 duration_label: format!("{:.2}ms", s.duration),
+                selected: selected_span_id == Some(s.id.as_str()),
             }
         })
         .collect()

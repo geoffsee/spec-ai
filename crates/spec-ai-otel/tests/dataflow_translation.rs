@@ -1,6 +1,7 @@
 //! Integration tests for `#[dataflow_span]`, `DataflowLayer`, `DataflowGraph`
 //! trace replay, and `LegacySpanCompat`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use opentelemetry::trace::SpanKind as OtelSdkSpanKind;
@@ -8,8 +9,8 @@ use opentelemetry_sdk::trace::InMemorySpanExporter;
 use spec_ai_otel::dataflow::{
     ATTR_CODE_FUNCTION_NAME, ATTR_DATAFLOW_EDGES, ATTR_DATAFLOW_KIND, ATTR_DATAFLOW_PARENT,
     ATTR_DATAFLOW_READS, ATTR_DATAFLOW_STATE, ATTR_DATAFLOW_TRIGGER, ATTR_DATAFLOW_WRITES,
-    ATTR_OTEL_KIND, ATTR_OTEL_NAME, ATTR_OTEL_STATUS_CODE, DataflowGraph, DataflowKind,
-    DataflowLayer, EdgeKind, LegacySpanCompat, OtelSpanKind,
+    ATTR_OTEL_KIND, ATTR_OTEL_NAME, ATTR_OTEL_STATUS_CODE, CapturedSpan, DataflowGraph,
+    DataflowKind, DataflowLayer, EdgeKind, LegacySpanCompat, OtelSpanKind,
 };
 use spec_ai_otel::{SamplingConfig, ToolkitBuilder, ToolkitConfig, dataflow_span};
 use tracing_subscriber::Registry;
@@ -528,6 +529,16 @@ async fn async_return_coercion(fail: bool) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+#[dataflow_span(name = "async.nested_impl_trait", flow = "feedforward")]
+async fn async_nested_impl_trait(
+    fail: bool,
+) -> Result<impl std::fmt::Display, Box<dyn std::error::Error>> {
+    if fail {
+        return Err(Box::new(std::io::Error::other("nested boom")));
+    }
+    Ok("ok")
+}
+
 #[dataflow_span(name = "async_trait.outer", flow = "boundary", kind = "client")]
 fn boxed_async_trait_style() -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>>
 {
@@ -561,6 +572,11 @@ fn macro_supports_const_fn_async_coercion_boxed_futures_open_parent_and_unsettle
         rt.block_on(async {
             assert!(async_return_coercion(true).await.is_err());
             assert!(async_return_coercion(false).await.is_ok());
+            assert!(async_nested_impl_trait(true).await.is_err());
+            assert_eq!(
+                async_nested_impl_trait(false).await.unwrap().to_string(),
+                "ok"
+            );
 
             let res = boxed_async_trait_style().await;
             assert_eq!(res, "result(from_boxed)");
@@ -617,5 +633,156 @@ fn macro_supports_const_fn_async_coercion_boxed_futures_open_parent_and_unsettle
     assert!(
         !failing_steps[1].settled,
         "errored final recurrent iteration must remain unsettled"
+    );
+}
+
+#[dataflow_span(name = "cache_mod", reads = ["module_cache"])]
+mod cache_mod {
+    use spec_ai_otel::dataflow_span;
+
+    pub fn inherits_reads() {}
+
+    #[dataflow_span(reads = [])]
+    pub fn clears_reads() {}
+}
+
+#[test]
+fn explicit_empty_reads_overrides_module_default() {
+    let (dataflow_layer, collector) = DataflowLayer::new();
+    let subscriber = Registry::default().with(dataflow_layer);
+    let dispatch = tracing::Dispatch::new(subscriber);
+
+    tracing::dispatcher::with_default(&dispatch, || {
+        cache_mod::inherits_reads();
+        cache_mod::clears_reads();
+    });
+
+    let captured = collector.captured_spans();
+    let inherited = captured
+        .iter()
+        .find(|s| s.name == "inherits_reads")
+        .expect("inherits_reads span captured");
+    assert_eq!(
+        inherited
+            .attributes
+            .get(ATTR_DATAFLOW_READS)
+            .map(String::as_str),
+        Some("module_cache")
+    );
+
+    let cleared = captured
+        .iter()
+        .find(|s| s.name == "clears_reads")
+        .expect("clears_reads span captured");
+    assert!(
+        !cleared.attributes.contains_key(ATTR_DATAFLOW_READS),
+        "explicit `reads = []` must clear inherited module reads"
+    );
+}
+
+#[dataflow_span(name = "async_trait.with_prefix", flow = "boundary", kind = "client")]
+fn boxed_async_trait_with_prefix()
+-> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>> {
+    let checked = check_policy("prefix_arg");
+    Box::pin(async move {
+        tokio::task::yield_now().await;
+        invoke_tool(&checked).await
+    })
+}
+
+#[test]
+fn boxed_async_trait_parents_sync_prefix_and_awaited_child() {
+    let (dataflow_layer, collector) = DataflowLayer::new();
+    let subscriber = Registry::default().with(dataflow_layer);
+    let dispatch = tracing::Dispatch::new(subscriber);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio current_thread runtime");
+
+    tracing::dispatcher::with_default(&dispatch, || {
+        rt.block_on(async {
+            let out = boxed_async_trait_with_prefix().await;
+            assert_eq!(out, "result(allowed(prefix_arg))");
+        });
+    });
+
+    let graph = collector.snapshot_graph();
+    assert!(
+        graph.edges.iter().any(|e| {
+            e.from == "async_trait.with_prefix"
+                && e.to == "policy.evaluate"
+                && e.kind == EdgeKind::Feedforward
+        }),
+        "sync call in prefix before Box::pin(async move {{ ... }}) must be parented to outer span"
+    );
+    assert!(
+        graph.edges.iter().any(|e| {
+            e.from == "async_trait.with_prefix"
+                && e.to == "tool.run"
+                && e.kind == EdgeKind::Boundary
+        }),
+        "async child after .await must remain parented to outer span"
+    );
+}
+
+#[test]
+fn two_dataflow_layers_on_same_registry_do_not_panic() {
+    let (layer_a, collector_a) = DataflowLayer::new();
+    let (layer_b, collector_b) = DataflowLayer::new();
+    let subscriber = Registry::default().with(layer_a).with(layer_b);
+    let dispatch = tracing::Dispatch::new(subscriber);
+
+    tracing::dispatcher::with_default(&dispatch, || {
+        let mut harness = AgentHarness {
+            model: "dual-layer",
+            turns: 0,
+        };
+        let _ = harness.run_sync_step("dual");
+        failing_recurrent_step(true);
+    });
+
+    let spans_a = collector_a.captured_spans();
+    let spans_b = collector_b.captured_spans();
+    assert_eq!(spans_a.len(), 3);
+    assert_eq!(spans_b.len(), 3);
+
+    let graph_a = collector_a.snapshot_graph();
+    let graph_b = collector_b.snapshot_graph();
+    assert!(graph_a.edges.iter().any(|e| {
+        e.from == "agent.step" && e.to == "policy.evaluate" && e.kind == EdgeKind::Feedforward
+    }));
+    assert!(graph_b.edges.iter().any(|e| {
+        e.from == "agent.step" && e.to == "policy.evaluate" && e.kind == EdgeKind::Feedforward
+    }));
+}
+
+#[test]
+fn replay_preserves_explicit_internal_otel_kind() {
+    let span = CapturedSpan {
+        trace_id: "trace-internal".to_string(),
+        span_id: "span-1".to_string(),
+        parent_span_id: None,
+        parent_name: None,
+        name: "tool.execute".to_string(),
+        otel_kind: OtelSpanKind::Internal,
+        start_ms: 1000,
+        sequence: 1,
+        duration_ms: 1.5,
+        outcome: "ok".to_string(),
+        attributes: BTreeMap::new(),
+    };
+
+    let graph = DataflowGraph::from_captured_spans("trace-internal", &[span]);
+    let node = graph
+        .nodes
+        .iter()
+        .find(|n| n.id == "tool.execute")
+        .expect("tool.execute node present");
+    assert_eq!(
+        node.otel_kind,
+        OtelSpanKind::Internal,
+        "replaying a CapturedSpan with explicit OtelSpanKind::Internal must not be overridden by LegacySpanCompat"
     );
 }

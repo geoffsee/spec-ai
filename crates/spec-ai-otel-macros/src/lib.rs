@@ -26,9 +26,9 @@ struct DataflowArgs {
     kind: Option<LitStr>,
     flow: Option<LitStr>,
     parent: Option<LitStr>,
-    edges: Vec<LitStr>,
-    reads: Vec<LitStr>,
-    writes: Vec<LitStr>,
+    edges: Option<Vec<LitStr>>,
+    reads: Option<Vec<LitStr>>,
+    writes: Option<Vec<LitStr>>,
     state: Option<LitStr>,
     trigger: Option<LitStr>,
     attrs: Vec<(LitStr, Expr)>,
@@ -65,13 +65,13 @@ impl DataflowArgs {
         if merged.trigger.is_none() {
             merged.trigger = module_args.trigger.clone();
         }
-        if merged.edges.is_empty() {
+        if merged.edges.is_none() {
             merged.edges = module_args.edges.clone();
         }
-        if merged.reads.is_empty() {
+        if merged.reads.is_none() {
             merged.reads = module_args.reads.clone();
         }
-        if merged.writes.is_empty() {
+        if merged.writes.is_none() {
             merged.writes = module_args.writes.clone();
         }
         if !module_args.attrs.is_empty() {
@@ -147,15 +147,27 @@ fn validate_one_of(lit: &LitStr, allowed: &[&str], field: &str) -> syn::Result<(
     }
 }
 
-fn validate_edge_spec(lit: &LitStr) -> syn::Result<()> {
+fn validate_list_item(lit: &LitStr, label: &str) -> syn::Result<()> {
     let val = lit.value();
-    let trimmed = val.trim();
-    if trimmed.is_empty() {
+    if val.contains(',') {
         return Err(syn::Error::new(
             lit.span(),
-            "edge specification must not be empty",
+            format!("{label} must not contain `,`: `{val}`"),
         ));
     }
+    if val.trim().is_empty() {
+        return Err(syn::Error::new(
+            lit.span(),
+            format!("{label} must not be empty"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_edge_spec(lit: &LitStr) -> syn::Result<()> {
+    validate_list_item(lit, "edge specification")?;
+    let val = lit.value();
+    let trimmed = val.trim();
     if let Some((prefix, target)) = trimmed.split_once(':') {
         if !VALID_EDGE_KINDS.contains(&prefix) {
             return Err(syn::Error::new(
@@ -236,15 +248,23 @@ impl Parse for DataflowArgs {
                     for item in &list {
                         validate_edge_spec(item)?;
                     }
-                    args.edges.extend(list);
+                    args.edges.get_or_insert_with(Vec::new).extend(list);
                 },
                 "reads" => {
                     let _eq: Token![=] = input.parse()?;
-                    args.reads.extend(parse_string_list(input)?);
+                    let list = parse_string_list(input)?;
+                    for item in &list {
+                        validate_list_item(item, "state key")?;
+                    }
+                    args.reads.get_or_insert_with(Vec::new).extend(list);
                 },
                 "writes" => {
                     let _eq: Token![=] = input.parse()?;
-                    args.writes.extend(parse_string_list(input)?);
+                    let list = parse_string_list(input)?;
+                    for item in &list {
+                        validate_list_item(item, "state key")?;
+                    }
+                    args.writes.get_or_insert_with(Vec::new).extend(list);
                 },
                 "state" => {
                     let _eq: Token![=] = input.parse()?;
@@ -285,32 +305,59 @@ impl Parse for DataflowArgs {
     }
 }
 
-fn contains_impl_trait(ty: &Type) -> bool {
+fn replace_impl_trait_with_infer(ty: &Type) -> Type {
+    let mut cloned = ty.clone();
+    rewrite_impl_trait_in_place(&mut cloned);
+    cloned
+}
+
+fn rewrite_impl_trait_in_place(ty: &mut Type) {
     match ty {
-        Type::ImplTrait(_) => true,
-        Type::Array(t) => contains_impl_trait(&t.elem),
-        Type::Group(t) => contains_impl_trait(&t.elem),
-        Type::Paren(t) => contains_impl_trait(&t.elem),
-        Type::Ptr(t) => contains_impl_trait(&t.elem),
-        Type::Reference(t) => contains_impl_trait(&t.elem),
-        Type::Slice(t) => contains_impl_trait(&t.elem),
-        Type::Tuple(t) => t.elems.iter().any(contains_impl_trait),
-        Type::Path(t) => t.path.segments.iter().any(|seg| match &seg.arguments {
-            PathArguments::AngleBracketed(ab) => ab.args.iter().any(|arg| match arg {
-                GenericArgument::Type(inner) => contains_impl_trait(inner),
-                GenericArgument::AssocType(assoc) => contains_impl_trait(&assoc.ty),
-                _ => false,
-            }),
-            PathArguments::Parenthesized(p) => {
-                p.inputs.iter().any(contains_impl_trait)
-                    || match &p.output {
-                        ReturnType::Type(_, out) => contains_impl_trait(out),
-                        ReturnType::Default => false,
-                    }
-            },
-            PathArguments::None => false,
-        }),
-        _ => false,
+        Type::ImplTrait(impl_trait) => {
+            *ty = Type::Infer(syn::TypeInfer {
+                underscore_token: Token![_](impl_trait.impl_token.span),
+            });
+        },
+        Type::Array(t) => rewrite_impl_trait_in_place(&mut t.elem),
+        Type::Group(t) => rewrite_impl_trait_in_place(&mut t.elem),
+        Type::Paren(t) => rewrite_impl_trait_in_place(&mut t.elem),
+        Type::Ptr(t) => rewrite_impl_trait_in_place(&mut t.elem),
+        Type::Reference(t) => rewrite_impl_trait_in_place(&mut t.elem),
+        Type::Slice(t) => rewrite_impl_trait_in_place(&mut t.elem),
+        Type::Tuple(t) => {
+            for elem in &mut t.elems {
+                rewrite_impl_trait_in_place(elem);
+            }
+        },
+        Type::Path(t) => {
+            for seg in &mut t.path.segments {
+                rewrite_path_arguments(&mut seg.arguments);
+            }
+        },
+        _ => {},
+    }
+}
+
+fn rewrite_path_arguments(arguments: &mut PathArguments) {
+    match arguments {
+        PathArguments::AngleBracketed(ab) => {
+            for arg in &mut ab.args {
+                match arg {
+                    GenericArgument::Type(inner) => rewrite_impl_trait_in_place(inner),
+                    GenericArgument::AssocType(assoc) => rewrite_impl_trait_in_place(&mut assoc.ty),
+                    _ => {},
+                }
+            }
+        },
+        PathArguments::Parenthesized(p) => {
+            for input in &mut p.inputs {
+                rewrite_impl_trait_in_place(input);
+            }
+            if let ReturnType::Type(_, out) = &mut p.output {
+                rewrite_impl_trait_in_place(out);
+            }
+        },
+        PathArguments::None => {},
     }
 }
 
@@ -343,13 +390,24 @@ fn try_instrument_async_trait_tail(
         return None;
     }
     let call_func = &call.func;
-    Some(quote! {
-        #(#prefix)*
-        #call_func(#crate_path::__macro_support::Instrument::instrument(
-            #arg,
-            __spec_ai_span,
-        ))
-    })
+    if prefix.is_empty() {
+        Some(quote! {
+            #call_func(#crate_path::__macro_support::Instrument::instrument(
+                #arg,
+                __spec_ai_span,
+            ))
+        })
+    } else {
+        Some(quote! {
+            let _spec_ai_prefix_guard = __spec_ai_span.enter();
+            #(#prefix)*
+            ::core::mem::drop(_spec_ai_prefix_guard);
+            #call_func(#crate_path::__macro_support::Instrument::instrument(
+                #arg,
+                __spec_ai_span,
+            ))
+        })
+    }
 }
 
 fn expand_fn(func: ItemFn, args: &DataflowArgs) -> proc_macro2::TokenStream {
@@ -381,33 +439,31 @@ fn expand_fn(func: ItemFn, args: &DataflowArgs) -> proc_macro2::TokenStream {
         quote! { "otel.status_code" = #crate_path::__macro_support::tracing::field::Empty },
         quote! { "code.function.name" = ::core::concat!(::core::module_path!(), "::", #fn_name_str) },
         quote! { "spec_ai.dataflow.kind" = #flow_kind },
+        quote! { "spec_ai.dataflow.truncated" = #crate_path::__macro_support::tracing::field::Empty },
     ];
 
     if let Some(parent) = &args.parent {
         let parent_val = parent.value();
         fields.push(quote! { "spec_ai.dataflow.parent" = #parent_val });
     }
-    if !args.edges.is_empty() {
-        let edges_csv = args
-            .edges
+    if let Some(edges) = args.edges.as_deref().filter(|v| !v.is_empty()) {
+        let edges_csv = edges
             .iter()
             .map(LitStr::value)
             .collect::<Vec<_>>()
             .join(",");
         fields.push(quote! { "spec_ai.dataflow.edges" = #edges_csv });
     }
-    if !args.reads.is_empty() {
-        let reads_csv = args
-            .reads
+    if let Some(reads) = args.reads.as_deref().filter(|v| !v.is_empty()) {
+        let reads_csv = reads
             .iter()
             .map(LitStr::value)
             .collect::<Vec<_>>()
             .join(",");
         fields.push(quote! { "spec_ai.dataflow.reads" = #reads_csv });
     }
-    if !args.writes.is_empty() {
-        let writes_csv = args
-            .writes
+    if let Some(writes) = args.writes.as_deref().filter(|v| !v.is_empty()) {
+        let writes_csv = writes
             .iter()
             .map(LitStr::value)
             .collect::<Vec<_>>()
@@ -442,11 +498,14 @@ fn expand_fn(func: ItemFn, args: &DataflowArgs) -> proc_macro2::TokenStream {
     if sig.asyncness.is_some() {
         let stmts = &block.stmts;
         let ret_hint = match &sig.output {
-            ReturnType::Type(_, ty) if !contains_impl_trait(ty) => quote! {
-                #[allow(unreachable_code, clippy::diverging_sub_expression)]
-                if false {
-                    let __spec_ai_ret: #ty = ::core::unreachable!();
-                    return __spec_ai_ret;
+            ReturnType::Type(_, ty) if !matches!(**ty, Type::ImplTrait(_)) => {
+                let hint_ty = replace_impl_trait_with_infer(ty);
+                quote! {
+                    #[allow(unreachable_code, clippy::diverging_sub_expression)]
+                    if false {
+                        let __spec_ai_ret: #hint_ty = ::core::unreachable!();
+                        return __spec_ai_ret;
+                    }
                 }
             },
             _ => quote! {},
@@ -628,5 +687,52 @@ pub fn dataflow_span(attr: TokenStream, item: TokenStream) -> TokenStream {
     match output {
         Ok(tokens) => tokens.into(),
         Err(err) => err.to_compile_error().into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_commas_in_edges_reads_and_writes() {
+        let edge_err = syn::parse_str::<DataflowArgs>(r#"edges = ["feedforward:a,b"]"#)
+            .err()
+            .expect("comma in edge must fail");
+        assert!(edge_err.to_string().contains("must not contain `,`"));
+
+        let read_err = syn::parse_str::<DataflowArgs>(r#"reads = ["cache,disk"]"#)
+            .err()
+            .expect("comma in reads must fail");
+        assert!(read_err.to_string().contains("must not contain `,`"));
+
+        let write_err = syn::parse_str::<DataflowArgs>(r#"writes = ["a,b"]"#)
+            .err()
+            .expect("comma in writes must fail");
+        assert!(write_err.to_string().contains("must not contain `,`"));
+    }
+
+    #[test]
+    fn explicit_empty_list_overrides_module_defaults() {
+        let module_args = syn::parse_str::<DataflowArgs>(
+            r#"reads = ["cache"], writes = ["store"], edges = ["feedforward:next"]"#,
+        )
+        .expect("valid module args");
+        let child_explicit_empty =
+            syn::parse_str::<DataflowArgs>(r#"reads = [], writes = [], edges = []"#)
+                .expect("valid child args");
+        let child_omitted = syn::parse_str::<DataflowArgs>("").expect("valid empty args");
+
+        let merged_cleared =
+            child_explicit_empty.merge_from_module(&module_args, "m", Span::call_site());
+        assert_eq!(merged_cleared.reads.as_ref().map(Vec::len), Some(0));
+        assert_eq!(merged_cleared.writes.as_ref().map(Vec::len), Some(0));
+        assert_eq!(merged_cleared.edges.as_ref().map(Vec::len), Some(0));
+
+        let merged_inherited =
+            child_omitted.merge_from_module(&module_args, "m", Span::call_site());
+        assert_eq!(merged_inherited.reads.as_ref().map(Vec::len), Some(1));
+        assert_eq!(merged_inherited.writes.as_ref().map(Vec::len), Some(1));
+        assert_eq!(merged_inherited.edges.as_ref().map(Vec::len), Some(1));
     }
 }

@@ -361,7 +361,7 @@ impl DataflowGraph {
         for span in &ordered {
             let node_name = resolve_span_name(span);
             let flow = resolve_dataflow_kind(span, &node_name);
-            let otel_kind = resolve_otel_kind(span, &node_name);
+            let otel_kind = resolve_otel_kind(span);
 
             let (code_namespace, code_function) = resolve_code_location(span);
             let reads = parse_csv_attr(span.attributes.get(ATTR_DATAFLOW_READS));
@@ -680,11 +680,20 @@ impl DataflowCollector {
     }
 }
 
+static LAYER_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// Composable [`tracing_subscriber::Layer`] that captures spans into a
 /// [`DataflowCollector`] alongside `Toolkit::tracing_layer()`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct DataflowLayer {
+    layer_id: u64,
     collector: Arc<DataflowCollector>,
+}
+
+impl Clone for DataflowLayer {
+    fn clone(&self) -> Self {
+        Self::with_collector(self.collector.clone())
+    }
 }
 
 impl DataflowLayer {
@@ -702,7 +711,11 @@ impl DataflowLayer {
 
     /// Creates a [`DataflowLayer`] backed by an existing [`DataflowCollector`].
     pub fn with_collector(collector: Arc<DataflowCollector>) -> Self {
-        Self { collector }
+        let layer_id = LAYER_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        Self {
+            layer_id,
+            collector,
+        }
     }
 
     /// Returns a handle to the underlying [`DataflowCollector`].
@@ -710,6 +723,10 @@ impl DataflowLayer {
         self.collector.clone()
     }
 }
+
+/// Container stored in `tracing_subscriber` span extensions so multiple
+/// [`DataflowLayer`] instances can coexist on the same subscriber registry.
+struct ActiveSpanStates(BTreeMap<u64, ActiveSpanState>);
 
 /// Per-span state stored inside the `tracing_subscriber` registry span extensions.
 struct ActiveSpanState {
@@ -806,7 +823,10 @@ where
         {
             Some(parent_span) => {
                 let ext = parent_span.extensions();
-                if let Some(parent_state) = ext.get::<ActiveSpanState>() {
+                if let Some(parent_state) = ext
+                    .get::<ActiveSpanStates>()
+                    .and_then(|states| states.0.get(&self.layer_id))
+                {
                     (
                         parent_state.trace_id.clone(),
                         Some(parent_state.span_id.clone()),
@@ -837,13 +857,23 @@ where
             attributes,
         };
 
-        span.extensions_mut().insert(state);
+        let mut ext = span.extensions_mut();
+        if let Some(states) = ext.get_mut::<ActiveSpanStates>() {
+            states.0.insert(self.layer_id, state);
+        } else {
+            let mut map = BTreeMap::new();
+            map.insert(self.layer_id, state);
+            ext.insert(ActiveSpanStates(map));
+        }
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
         if let Some(span) = ctx.span(id) {
             let mut ext = span.extensions_mut();
-            if let Some(state) = ext.get_mut::<ActiveSpanState>() {
+            if let Some(state) = ext
+                .get_mut::<ActiveSpanStates>()
+                .and_then(|states| states.0.get_mut(&self.layer_id))
+            {
                 values.record(&mut AttributeVisitor {
                     attributes: &mut state.attributes,
                 });
@@ -857,7 +887,14 @@ where
         };
         let state = {
             let mut ext = span.extensions_mut();
-            ext.remove::<ActiveSpanState>()
+            let (removed, remove_container) = match ext.get_mut::<ActiveSpanStates>() {
+                Some(states) => (states.0.remove(&self.layer_id), states.0.is_empty()),
+                None => (None, false),
+            };
+            if remove_container {
+                ext.remove::<ActiveSpanStates>();
+            }
+            removed
         };
         let Some(state) = state else {
             return;
@@ -953,17 +990,11 @@ fn resolve_dataflow_kind(span: &CapturedSpan, node_name: &str) -> DataflowKind {
         .unwrap_or_else(|| LegacySpanCompat::dataflow_kind(node_name))
 }
 
-fn resolve_otel_kind(span: &CapturedSpan, node_name: &str) -> OtelSpanKind {
+fn resolve_otel_kind(span: &CapturedSpan) -> OtelSpanKind {
     span.attributes
         .get(ATTR_OTEL_KIND)
         .and_then(|v| OtelSpanKind::parse(v))
-        .unwrap_or_else(|| {
-            if span.otel_kind != OtelSpanKind::Internal {
-                span.otel_kind
-            } else {
-                LegacySpanCompat::otel_kind(node_name)
-            }
-        })
+        .unwrap_or(span.otel_kind)
 }
 
 fn parse_csv_attr(attr: Option<&String>) -> Vec<String> {

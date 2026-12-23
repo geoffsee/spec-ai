@@ -92,6 +92,7 @@
 //! # }
 //! ```
 
+pub mod dataflow;
 mod env;
 pub mod instrument;
 pub mod propagation;
@@ -100,6 +101,14 @@ pub mod runtime;
 mod types;
 #[cfg(feature = "zmq")]
 pub mod zmq_exporter;
+
+/// Internal re-exports used by the `#[dataflow_span]` procedural macro so
+/// downstream crates only need to depend on `spec-ai-otel`.
+#[doc(hidden)]
+pub mod __macro_support {
+    pub use tracing;
+    pub use tracing::Instrument;
+}
 
 pub use env::{sdk_disabled, toolkit_config_from_env, traces_export_disabled};
 pub use opentelemetry::KeyValue;
@@ -110,6 +119,7 @@ pub use propagation::{
 pub use runtime::{
     InstallError, TelemetryGuard, TelemetryRuntime, flush_before_process_exit, try_global,
 };
+pub use spec_ai_otel_macros::dataflow_span;
 pub use types::{Outcome, SignalKind, SignalOperation};
 #[cfg(feature = "zmq")]
 pub use zmq_exporter::ZmqExporter;
@@ -1017,6 +1027,22 @@ impl Toolkit {
         S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>,
     {
         OpenTelemetryTracingBridge::new(&self.logger_provider)
+    }
+
+    /// A composable `tracing_subscriber::Layer` that captures live spans into a
+    /// [`dataflow::DataflowCollector`] for diagram-ready edge-list projection
+    /// alongside [`Toolkit::tracing_layer`].
+    pub fn dataflow_layer(&self) -> (dataflow::DataflowLayer, Arc<dataflow::DataflowCollector>) {
+        dataflow::DataflowLayer::new()
+    }
+
+    /// A composable [`dataflow::DataflowLayer`] backed by a caller-supplied
+    /// [`dataflow::DataflowCollector`].
+    pub fn dataflow_layer_with_collector(
+        &self,
+        collector: Arc<dataflow::DataflowCollector>,
+    ) -> dataflow::DataflowLayer {
+        dataflow::DataflowLayer::with_collector(collector)
     }
 
     /// Flushes all signals.

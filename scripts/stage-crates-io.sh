@@ -136,6 +136,12 @@ for crate in "${CRATES[@]}"; do
         find "$dir" -type f -name '*.rs' -print0 |
             xargs -0 perl -pi -e 's/(?<![\w:])'"$other"'::/crate::'"$other"'::/g'
     done
+
+    # Step (3): pass `crate = crate::spec_ai_otel` to `#[...::dataflow_span]`
+    # attributes so the proc-macro resolves the inlined `spec_ai_otel` module
+    # instead of an external `::spec_ai_otel` crate.
+    find "$dir" -type f -name '*.rs' -print0 |
+        xargs -0 perl -pi -e 's/#\[crate::spec_ai_otel::dataflow_span\(/#[crate::spec_ai_otel::dataflow_span(crate = crate::spec_ai_otel, /g; s/#\[crate::spec_ai_otel::dataflow_span\]/#[crate::spec_ai_otel::dataflow_span(crate = crate::spec_ai_otel)]/g'
 done
 
 # Emit the staging crate's lib.rs.
@@ -281,6 +287,9 @@ $deps_block
 # but spec-ai-core / spec-ai-tui opt into 'event-stream' inline — we need it
 # enabled here for the merged build.
 crossterm = { version = "0.29", features = ["event-stream"] }
+
+# Proc-macro crates cannot be inlined as modules, so depend on it directly.
+spec-ai-otel-macros = { version = "$VERSION", path = "../../crates/spec-ai-otel-macros" }
 
 # Inline deps declared directly by workspace member crates (not in
 # [workspace.dependencies]). Keep these in sync with crates/*/Cargo.toml.

@@ -21,6 +21,7 @@ members = [
     "crates/spec-ai-sidecar",
     "crates/spec-ai-supervisor",
     "crates/spec-ai-otel",
+    "crates/spec-ai-otel-macros",
     "crates/spec-ai-otel-relay",
     "crates/spec-ai-monitor",
     "crates/spec-ai-sdk",
@@ -158,6 +159,7 @@ spec-ai-tui-bridge = { path = "crates/spec-ai-tui-bridge" }
 spec-ai-tui-app = { path = "crates/spec-ai-tui-app" }
 spec-ai-cli = { path = "crates/spec-ai-cli" }
 spec-ai-otel = { path = "crates/spec-ai-otel" }
+spec-ai-otel-macros = { path = "crates/spec-ai-otel-macros" }
 spec-ai-sidecar = { path = "crates/spec-ai-sidecar" }
 spec-ai-supervisor = { path = "crates/spec-ai-supervisor" }
 

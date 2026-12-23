@@ -7822,11 +7822,24 @@ dependencies = [
  "opentelemetry-proto",
  "opentelemetry_sdk",
  "prost",
+ "serde",
+ "serde_json",
+ "spec-ai-otel-macros",
  "spec-ai-sidecar",
  "thiserror 1.0.69",
+ "tokio",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "spec-ai-otel-macros"
+version = "1.8.4"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

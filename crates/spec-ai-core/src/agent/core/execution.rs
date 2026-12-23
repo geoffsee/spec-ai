@@ -362,6 +362,10 @@ impl AgentCore {
             run_id = %run_id,
             session_id = %session_id,
             agent_name = %agent_name,
+            "otel.kind" = "server",
+            "spec_ai.dataflow.kind" = "recurrent",
+            "spec_ai.dataflow.state" = "turn_active",
+            "spec_ai.dataflow.trigger" = "user_input",
             "cortex.mode" = tracing::field::Empty,
             "cortex.healthy" = tracing::field::Empty,
             "cortex.reward" = tracing::field::Empty,
@@ -681,6 +685,34 @@ impl AgentCore {
         }
     }
 
+    #[spec_ai_otel::dataflow_span(
+        name = "agent.model_loop",
+        kind = "internal",
+        flow = "recurrent",
+        parent = "agent.turn",
+        edges = [
+            "boundary:agent.safety.loop_iteration",
+            "boundary:agent.tool.authorize",
+            "recurrent:agent.model_loop"
+        ],
+        reads = [
+            "tool_loop_transcript",
+            "file_read_ledger",
+            "retry_loop_guard",
+            "safety_budget",
+            "project_instructions",
+            "job_runtime"
+        ],
+        writes = [
+            "tool_loop_transcript",
+            "file_read_ledger",
+            "retry_loop_guard",
+            "graph_nodes",
+            "graph_edges"
+        ],
+        state = "model_loop",
+        trigger = "prompt_ready"
+    )]
     async fn run_model_loop(
         &mut self,
         run_id: &str,
@@ -876,6 +908,7 @@ impl AgentCore {
                         state.tool_invocations.iter().filter(|t| !t.success).count();
                     cortex_outcome.safety_stop = safety.limit_hit().is_some();
                     self.finish_cortex_turn(cortex_outcome, "main").await;
+                    tracing::Span::current().record("otel.status_code", "error");
                     return Err(error).context("Failed to generate response from model");
                 },
             };
@@ -1003,6 +1036,10 @@ impl AgentCore {
 
             // No tool calls found or response includes final answer, break
             break;
+        }
+
+        if safety_stop.is_some() || safety.limit_hit().is_some() {
+            tracing::Span::current().record("spec_ai.dataflow.truncated", "true");
         }
 
         Ok(ModelLoopOutcome {

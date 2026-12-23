@@ -1,0 +1,352 @@
+[
+  {
+    "trace_id": "00000000000000000000000000000119",
+    "span_id": "0000000000000001",
+    "parent_span_id": null,
+    "name": "agent.run",
+    "otel_kind": "server",
+    "start_ms": 1735000000000,
+    "duration_ms": 142.5,
+    "outcome": "ok",
+    "attributes": {
+      "otel.name": "agent.run",
+      "otel.kind": "server",
+      "code.function": "run_step_internal",
+      "code.namespace": "spec_ai_core::agent::core::execution",
+      "spec_ai.dataflow.kind": "recurrent",
+      "spec_ai.dataflow.state": "turn_active",
+      "spec_ai.dataflow.trigger": "user_input"
+    }
+  },
+  {
+    "trace_id": "00000000000000000000000000000119",
+    "span_id": "0000000000000002",
+    "parent_span_id": "0000000000000001",
+    "name": "agent.safety.start_budget",
+    "otel_kind": "internal",
+    "start_ms": 1735000000001,
+    "duration_ms": 0.4,
+    "outcome": "ok",
+    "attributes": {
+      "otel.name": "agent.safety.start_budget",
+      "otel.kind": "internal",
+      "code.function": "start_safety_budget",
+      "code.namespace": "spec_ai_core::agent::core",
+      "spec_ai.dataflow.kind": "boundary",
+      "spec_ai.dataflow.parent": "agent.turn",
+      "spec_ai.dataflow.writes": "safety_budget",
+      "spec_ai.dataflow.state": "budget_initialized",
+      "spec_ai.dataflow.trigger": "turn_start"
+    }
+  },
+  {
+    "trace_id": "00000000000000000000000000000119",
+    "span_id": "0000000000000003",
+    "parent_span_id": "0000000000000001",
+    "name": "cortex.observe",
+    "otel_kind": "internal",
+    "start_ms": 1735000000002,
+    "duration_ms": 4.2,
+    "outcome": "ok",
+    "attributes": {
+      "otel.name": "cortex.observe",
+      "otel.kind": "internal",
+      "code.function": "observe_backend",
+      "code.namespace": "spec_ai_core::agent::core::cortex",
+      "spec_ai.dataflow.kind": "recurrent",
+      "spec_ai.dataflow.parent": "agent.turn",
+      "spec_ai.dataflow.edges": "boundary:cortex.signal_gate",
+      "spec_ai.dataflow.reads": "cortex_state",
+      "spec_ai.dataflow.writes": "cortex_state,cortex_signals",
+      "spec_ai.dataflow.state": "observing",
+      "spec_ai.dataflow.trigger": "turn_start"
+    }
+  },
+  {
+    "trace_id": "00000000000000000000000000000119",
+    "span_id": "0000000000000004",
+    "parent_span_id": "0000000000000001",
+    "name": "cortex.recall_limits",
+    "otel_kind": "internal",
+    "start_ms": 1735000000007,
+    "duration_ms": 0.1,
+    "outcome": "ok",
+    "attributes": {
+      "otel.name": "cortex.recall_limits",
+      "otel.kind": "internal",
+      "code.function": "recall_limits",
+      "code.namespace": "spec_ai_core::agent::core::cortex",
+      "spec_ai.dataflow.kind": "feedforward",
+      "spec_ai.dataflow.parent": "cortex.signal_gate",
+      "spec_ai.dataflow.reads": "cortex_signals"
+    }
+  },
+  {
+    "trace_id": "00000000000000000000000000000119",
+    "span_id": "0000000000000005",
+    "parent_span_id": "0000000000000001",
+    "name": "agent.memory.recall",
+    "otel_kind": "internal",
+    "start_ms": 1735000000008,
+    "duration_ms": 9.8,
+    "outcome": "ok",
+    "attributes": {
+      "otel.name": "agent.memory.recall",
+      "otel.kind": "internal",
+      "code.function": "recall_memories_with_embedding",
+      "code.namespace": "spec_ai_core::agent::core::memory",
+      "spec_ai.dataflow.kind": "boundary",
+      "spec_ai.dataflow.parent": "agent.turn",
+      "spec_ai.dataflow.edges": "boundary:agent.prompt.build",
+      "spec_ai.dataflow.reads": "messages,memory_vectors,context_compactions,graph_nodes,graph_edges,worktree_index,git_history_cache,graph_salience,recalled_graph_hubs,conversation_history",
+      "spec_ai.dataflow.writes": "recalled_graph_hubs,memory_vectors,graph_salience,worktree_index,git_history_cache",
+      "spec_ai.dataflow.state": "recalling",
+      "spec_ai.dataflow.trigger": "turn_start"
+    }
+  },
+  {
+    "trace_id": "00000000000000000000000000000119",
+    "span_id": "0000000000000006",
+    "parent_span_id": "0000000000000001",
+    "name": "agent.prompt.build",
+    "otel_kind": "internal",
+    "start_ms": 1735000000018,
+    "duration_ms": 1.6,
+    "outcome": "ok",
+    "attributes": {
+      "otel.name": "agent.prompt.build",
+      "otel.kind": "internal",
+      "code.function": "build_prompt",
+      "code.namespace": "spec_ai_core::agent::core::prompt",
+      "spec_ai.dataflow.kind": "feedforward",
+      "spec_ai.dataflow.parent": "agent.turn",
+      "spec_ai.dataflow.edges": "feedforward:agent.prompt.bound_context,feedforward:agent.model_loop",
+      "spec_ai.dataflow.reads": "agent_profile,project_instructions,available_skills,tool_registry"
+    }
+  },
+  {
+    "trace_id": "00000000000000000000000000000119",
+    "span_id": "0000000000000007",
+    "parent_span_id": "0000000000000006",
+    "name": "agent.prompt.bound_context",
+    "otel_kind": "internal",
+    "start_ms": 1735000000019,
+    "duration_ms": 0.3,
+    "outcome": "ok",
+    "attributes": {
+      "otel.name": "agent.prompt.bound_context",
+      "otel.kind": "internal",
+      "code.function": "bound_context_messages",
+      "code.namespace": "spec_ai_core::agent::core::pruning",
+      "spec_ai.dataflow.kind": "feedforward",
+      "spec_ai.dataflow.parent": "agent.prompt.build"
+    }
+  },
+  {
+    "trace_id": "00000000000000000000000000000119",
+    "span_id": "0000000000000008",
+    "parent_span_id": "0000000000000001",
+    "name": "agent.model_loop",
+    "otel_kind": "internal",
+    "start_ms": 1735000000021,
+    "duration_ms": 106.0,
+    "outcome": "ok",
+    "attributes": {
+      "otel.name": "agent.model_loop",
+      "otel.kind": "internal",
+      "code.function": "run_model_loop",
+      "code.namespace": "spec_ai_core::agent::core::execution",
+      "spec_ai.dataflow.kind": "recurrent",
+      "spec_ai.dataflow.parent": "agent.turn",
+      "spec_ai.dataflow.edges": "boundary:agent.safety.loop_iteration,boundary:agent.tool.authorize,recurrent:agent.model_loop",
+      "spec_ai.dataflow.reads": "tool_loop_transcript,file_read_ledger,retry_loop_guard,safety_budget,project_instructions,job_runtime",
+      "spec_ai.dataflow.writes": "tool_loop_transcript,file_read_ledger,retry_loop_guard,graph_nodes,graph_edges",
+      "spec_ai.dataflow.state": "model_loop",
+      "spec_ai.dataflow.trigger": "prompt_ready"
+    }
+  },
+  {
+    "trace_id": "00000000000000000000000000000119",
+    "span_id": "0000000000000009",
+    "parent_span_id": "0000000000000008",
+    "name": "agent.safety.loop_iteration",
+    "otel_kind": "internal",
+    "start_ms": 1735000000022,
+    "duration_ms": 0.2,
+    "outcome": "ok",
+    "attributes": {
+      "otel.name": "agent.safety.loop_iteration",
+      "otel.kind": "internal",
+      "code.function": "record_loop_iteration",
+      "code.namespace": "spec_ai_core::agent::safety",
+      "spec_ai.dataflow.kind": "boundary",
+      "spec_ai.dataflow.parent": "agent.model_loop",
+      "spec_ai.dataflow.reads": "safety_budget",
+      "spec_ai.dataflow.writes": "safety_budget",
+      "spec_ai.dataflow.state": "budget_checked",
+      "spec_ai.dataflow.trigger": "loop_iteration"
+    }
+  },
+  {
+    "trace_id": "00000000000000000000000000000119",
+    "span_id": "000000000000000a",
+    "parent_span_id": "0000000000000008",
+    "name": "gen_ai.client.infer",
+    "otel_kind": "client",
+    "start_ms": 1735000000023,
+    "duration_ms": 42.0,
+    "outcome": "ok",
+    "attributes": {
+      "otel.name": "gen_ai.client.infer",
+      "otel.kind": "client",
+      "gen_ai.system": "mock",
+      "gen_ai.operation.name": "chat",
+      "spec_ai.dataflow.kind": "boundary"
+    }
+  },
+  {
+    "trace_id": "00000000000000000000000000000119",
+    "span_id": "000000000000000b",
+    "parent_span_id": "0000000000000008",
+    "name": "agent.tool.authorize",
+    "otel_kind": "internal",
+    "start_ms": 1735000000066,
+    "duration_ms": 1.1,
+    "outcome": "ok",
+    "attributes": {
+      "otel.name": "agent.tool.authorize",
+      "otel.kind": "internal",
+      "code.function": "authorize_tool_call",
+      "code.namespace": "spec_ai_core::agent::core::tools",
+      "spec_ai.dataflow.kind": "boundary",
+      "spec_ai.dataflow.parent": "agent.model_loop",
+      "spec_ai.dataflow.edges": "feedforward:policy.check",
+      "spec_ai.dataflow.reads": "tool_registry,tool_permission_cache,policy_set",
+      "spec_ai.dataflow.writes": "tool_permission_cache",
+      "spec_ai.dataflow.state": "authorizing_tool",
+      "spec_ai.dataflow.trigger": "tool_call_requested"
+    }
+  },
+  {
+    "trace_id": "00000000000000000000000000000119",
+    "span_id": "000000000000000c",
+    "parent_span_id": "000000000000000b",
+    "name": "policy.check",
+    "otel_kind": "internal",
+    "start_ms": 1735000000067,
+    "duration_ms": 0.2,
+    "outcome": "ok",
+    "attributes": {
+      "otel.name": "policy.check",
+      "otel.kind": "internal",
+      "code.function": "check",
+      "code.namespace": "spec_ai_policy::policy",
+      "spec_ai.dataflow.kind": "feedforward",
+      "spec_ai.dataflow.parent": "agent.tool.authorize",
+      "spec_ai.dataflow.reads": "policy_set",
+      "agent_name": "agent",
+      "policy_action": "tool_call",
+      "decision": "allow"
+    }
+  },
+  {
+    "trace_id": "00000000000000000000000000000119",
+    "span_id": "000000000000000d",
+    "parent_span_id": "0000000000000008",
+    "name": "tool.execute",
+    "otel_kind": "client",
+    "start_ms": 1735000000068,
+    "duration_ms": 5.4,
+    "outcome": "ok",
+    "attributes": {
+      "otel.name": "tool.execute",
+      "otel.kind": "client",
+      "tool.name": "echo",
+      "spec_ai.dataflow.kind": "boundary"
+    }
+  },
+  {
+    "trace_id": "00000000000000000000000000000119",
+    "span_id": "000000000000000e",
+    "parent_span_id": "0000000000000008",
+    "name": "agent.safety.loop_iteration",
+    "otel_kind": "internal",
+    "start_ms": 1735000000075,
+    "duration_ms": 0.2,
+    "outcome": "ok",
+    "attributes": {
+      "otel.name": "agent.safety.loop_iteration",
+      "otel.kind": "internal",
+      "code.function": "record_loop_iteration",
+      "code.namespace": "spec_ai_core::agent::safety",
+      "spec_ai.dataflow.kind": "boundary",
+      "spec_ai.dataflow.parent": "agent.model_loop",
+      "spec_ai.dataflow.reads": "safety_budget",
+      "spec_ai.dataflow.writes": "safety_budget",
+      "spec_ai.dataflow.state": "budget_checked",
+      "spec_ai.dataflow.trigger": "loop_iteration"
+    }
+  },
+  {
+    "trace_id": "00000000000000000000000000000119",
+    "span_id": "000000000000000f",
+    "parent_span_id": "0000000000000008",
+    "name": "gen_ai.client.infer",
+    "otel_kind": "client",
+    "start_ms": 1735000000076,
+    "duration_ms": 48.0,
+    "outcome": "ok",
+    "attributes": {
+      "otel.name": "gen_ai.client.infer",
+      "otel.kind": "client",
+      "gen_ai.system": "mock",
+      "gen_ai.operation.name": "chat",
+      "spec_ai.dataflow.kind": "boundary"
+    }
+  },
+  {
+    "trace_id": "00000000000000000000000000000119",
+    "span_id": "0000000000000010",
+    "parent_span_id": "0000000000000001",
+    "name": "agent.graph.evaluate_next_action",
+    "otel_kind": "internal",
+    "start_ms": 1735000000129,
+    "duration_ms": 6.1,
+    "outcome": "ok",
+    "attributes": {
+      "otel.name": "agent.graph.evaluate_next_action",
+      "otel.kind": "internal",
+      "code.function": "evaluate_graph_for_next_action",
+      "code.namespace": "spec_ai_core::agent::core::goals",
+      "spec_ai.dataflow.kind": "recurrent",
+      "spec_ai.dataflow.parent": "agent.turn",
+      "spec_ai.dataflow.reads": "graph_nodes,graph_edges,conversation_history",
+      "spec_ai.dataflow.writes": "graph_nodes,graph_edges",
+      "spec_ai.dataflow.state": "graph_steering",
+      "spec_ai.dataflow.trigger": "post_turn_commit"
+    }
+  },
+  {
+    "trace_id": "00000000000000000000000000000119",
+    "span_id": "0000000000000011",
+    "parent_span_id": "0000000000000001",
+    "name": "cortex.sidecar.finish",
+    "otel_kind": "internal",
+    "start_ms": 1735000000136,
+    "duration_ms": 3.4,
+    "outcome": "ok",
+    "attributes": {
+      "otel.name": "cortex.sidecar.finish",
+      "otel.kind": "internal",
+      "code.function": "finish",
+      "code.namespace": "spec_ai_core::agent::core::cortex",
+      "spec_ai.dataflow.kind": "recurrent",
+      "spec_ai.dataflow.parent": "agent.turn",
+      "spec_ai.dataflow.edges": "recurrent:cortex.observe",
+      "spec_ai.dataflow.reads": "cortex_signals,cortex_state",
+      "spec_ai.dataflow.writes": "cortex_state,cortex_snapshot",
+      "spec_ai.dataflow.state": "feedback_dispatched",
+      "spec_ai.dataflow.trigger": "turn_complete"
+    }
+  }
+]

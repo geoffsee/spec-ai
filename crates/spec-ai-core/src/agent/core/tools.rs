@@ -10,6 +10,17 @@ impl AgentCore {
         self.tool_registry.has(tool_name) && self.is_tool_allowed(tool_name).await
     }
 
+    #[spec_ai_otel::dataflow_span(
+        name = "agent.tool.authorize",
+        kind = "internal",
+        flow = "boundary",
+        parent = "agent.model_loop",
+        edges = ["feedforward:policy.check"],
+        reads = ["tool_registry", "tool_permission_cache", "policy_set"],
+        writes = ["tool_permission_cache"],
+        state = "authorizing_tool",
+        trigger = "tool_call_requested"
+    )]
     async fn authorize_tool_call(
         &self,
         run_id: &str,

@@ -127,6 +127,16 @@ impl AgentCore {
         (0.6 * length_factor + 0.3 * clause_factor + 0.1 * structure_factor).clamp(0.0, 1.0)
     }
 
+    #[spec_ai_otel::dataflow_span(
+        name = "agent.graph.evaluate_next_action",
+        kind = "internal",
+        flow = "recurrent",
+        parent = "agent.turn",
+        reads = ["graph_nodes", "graph_edges", "conversation_history"],
+        writes = ["graph_nodes", "graph_edges"],
+        state = "graph_steering",
+        trigger = "post_turn_commit"
+    )]
     pub(super) fn evaluate_graph_for_next_action(
         &self,
         user_message_id: i64,

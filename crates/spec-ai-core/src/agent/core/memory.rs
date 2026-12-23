@@ -16,6 +16,34 @@ impl AgentCore {
         .await
     }
 
+    #[spec_ai_otel::dataflow_span(
+        name = "agent.memory.recall",
+        kind = "internal",
+        flow = "boundary",
+        parent = "agent.turn",
+        edges = ["boundary:agent.prompt.build"],
+        reads = [
+            "messages",
+            "memory_vectors",
+            "context_compactions",
+            "graph_nodes",
+            "graph_edges",
+            "worktree_index",
+            "git_history_cache",
+            "graph_salience",
+            "recalled_graph_hubs",
+            "conversation_history"
+        ],
+        writes = [
+            "recalled_graph_hubs",
+            "memory_vectors",
+            "graph_salience",
+            "worktree_index",
+            "git_history_cache"
+        ],
+        state = "recalling",
+        trigger = "turn_start"
+    )]
     pub(super) async fn recall_memories_with_embedding(
         &self,
         query: &str,

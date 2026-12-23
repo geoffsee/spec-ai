@@ -982,6 +982,12 @@ fn condense_historical_message(content: &str, max_chars: usize) -> String {
 
 /// Bound a slice of recalled context messages to `max_context_chars` while
 /// preserving any leading compaction summary and the most recent turns.
+#[spec_ai_otel::dataflow_span(
+    name = "agent.prompt.bound_context",
+    kind = "internal",
+    flow = "feedforward",
+    parent = "agent.prompt.build"
+)]
 pub(super) fn bound_context_messages(
     messages: &[Message],
     max_context_chars: usize,

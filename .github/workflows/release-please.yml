@@ -60,6 +60,7 @@ jobs:
           skip-github-release: true
 
       - name: Sync Cargo.lock on release PR
+        id: sync-lock
         if: steps.release-pr.outputs.pr
         env:
           GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
@@ -120,7 +121,33 @@ jobs:
             exit 1
           fi
           COMMIT_OID=$(printf '%s' "$RESPONSE" | jq -er '.data.createCommitOnBranch.commit.oid')
+          echo "superseded_sha=${EXPECTED_OID}" >> "$GITHUB_OUTPUT"
           echo "Synced Cargo.lock via signed GraphQL commit ${COMMIT_OID}."
+
+      - name: Cancel stale CI runs on superseded release commit
+        if: steps.sync-lock.outputs.superseded_sha != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SUPERSEDED_SHA: ${{ steps.sync-lock.outputs.superseded_sha }}
+        run: |
+          set -euo pipefail
+          # release-please's initial bump commit has an unsynced Cargo.lock and
+          # queues a pull_request CI run that will fail --locked (and, if approved
+          # out of order, cancel the HEAD run via the shared PR concurrency group).
+          RUN_IDS=$(gh api "repos/${REPO}/actions/runs?head_sha=${SUPERSEDED_SHA}&event=pull_request&per_page=100" \
+            --jq '.workflow_runs[] | select(.status != "completed") | .id')
+          if [ -z "$RUN_IDS" ]; then
+            echo "No non-completed pull_request runs found for superseded commit ${SUPERSEDED_SHA}."
+            exit 0
+          fi
+          while IFS= read -r run_id; do
+            [ -z "$run_id" ] && continue
+            echo "Cancelling stale pull_request run ${run_id} for superseded commit ${SUPERSEDED_SHA}..."
+            if ! gh api -X POST "repos/${REPO}/actions/runs/${run_id}/cancel" >/dev/null 2>&1; then
+              echo "Warning: could not cancel run ${run_id} (it may have already completed)."
+            fi
+          done <<< "$RUN_IDS"
 
       - name: Trigger CI on release PR
         if: steps.release-pr.outputs.pr && steps.token-mode.outputs.used_pat != 'true'

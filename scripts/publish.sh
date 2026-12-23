@@ -38,12 +38,24 @@ echo "Staged spec-ai@$VERSION"
 
 # Skip if this version is already on crates.io.
 is_published() {
+    local crate="$1"
     local status
-    status=$(curl -s -o /dev/null -w "%{http_code}" "https://crates.io/api/v1/crates/spec-ai/$VERSION")
+    status=$(curl -s -o /dev/null -w "%{http_code}" "https://crates.io/api/v1/crates/$crate/$VERSION")
     [[ "$status" == "200" ]]
 }
 
-if is_published; then
+# Publish the proc-macro helper crate first (proc-macro crates cannot be inlined
+# into the single-crate spec-ai bundle).
+if ! is_published "spec-ai-otel-macros"; then
+    if $DRY_RUN; then
+        cargo publish --manifest-path "$ROOT/crates/spec-ai-otel-macros/Cargo.toml" --dry-run --allow-dirty
+    else
+        cargo publish --manifest-path "$ROOT/crates/spec-ai-otel-macros/Cargo.toml" --no-verify
+        echo "Published spec-ai-otel-macros@$VERSION"
+    fi
+fi
+
+if is_published "spec-ai"; then
     echo "spec-ai@$VERSION is already on crates.io; nothing to do."
     exit 0
 fi

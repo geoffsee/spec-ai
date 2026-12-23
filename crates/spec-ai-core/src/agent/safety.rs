@@ -190,6 +190,16 @@ impl RunSafetyBudget {
         clamped
     }
 
+    #[spec_ai_otel::dataflow_span(
+        name = "agent.safety.loop_iteration",
+        kind = "internal",
+        flow = "boundary",
+        parent = "agent.model_loop",
+        reads = ["safety_budget"],
+        writes = ["safety_budget"],
+        state = "budget_checked",
+        trigger = "loop_iteration"
+    )]
     pub fn record_loop_iteration(&self) -> Result<(), SafetyLimitHit> {
         let mut state = self.inner.lock().expect("safety budget poisoned");
         if !state.config.enabled {

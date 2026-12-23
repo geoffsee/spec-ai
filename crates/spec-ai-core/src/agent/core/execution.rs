@@ -362,6 +362,10 @@ impl AgentCore {
             run_id = %run_id,
             session_id = %session_id,
             agent_name = %agent_name,
+            "otel.kind" = "server",
+            "spec_ai.dataflow.kind" = "recurrent",
+            "spec_ai.dataflow.state" = "turn_active",
+            "spec_ai.dataflow.trigger" = "user_input",
             "cortex.mode" = tracing::field::Empty,
             "cortex.healthy" = tracing::field::Empty,
             "cortex.reward" = tracing::field::Empty,
@@ -681,6 +685,28 @@ impl AgentCore {
         }
     }
 
+    #[spec_ai_otel::dataflow_span(
+        name = "agent.model_loop",
+        kind = "internal",
+        flow = "recurrent",
+        parent = "agent.turn",
+        edges = [
+            "boundary:agent.safety.loop_iteration",
+            "boundary:agent.tool.authorize",
+            "recurrent:agent.model_loop"
+        ],
+        reads = [
+            "tool_loop_transcript",
+            "file_read_ledger",
+            "retry_loop_guard",
+            "safety_budget",
+            "project_instructions",
+            "job_runtime"
+        ],
+        writes = ["tool_loop_transcript", "file_read_ledger", "retry_loop_guard"],
+        state = "model_loop",
+        trigger = "prompt_ready"
+    )]
     async fn run_model_loop(
         &mut self,
         run_id: &str,

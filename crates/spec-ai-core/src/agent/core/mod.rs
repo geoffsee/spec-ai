@@ -660,6 +660,15 @@ impl AgentCore {
         Ok(())
     }
 
+    #[spec_ai_otel::dataflow_span(
+        name = "agent.safety.start_budget",
+        kind = "internal",
+        flow = "boundary",
+        parent = "agent.turn",
+        writes = ["safety_budget"],
+        state = "budget_initialized",
+        trigger = "turn_start"
+    )]
     fn start_safety_budget(&self) -> RunSafetyBudget {
         RunSafetyBudget::new(self.safety_config.clone())
     }

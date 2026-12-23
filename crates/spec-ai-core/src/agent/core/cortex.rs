@@ -146,6 +146,13 @@ pub fn waits_for_signals(mode: CortexMode, config: &CortexConfig) -> bool {
 
 /// Healthy, confident signals can replace the complexity heuristic when
 /// `route_with_cortex` is enabled.
+#[spec_ai_otel::dataflow_span(
+    name = "cortex.advised_route",
+    kind = "internal",
+    flow = "feedforward",
+    parent = "cortex.signal_gate",
+    reads = ["cortex_signals"]
+)]
 pub fn advised_route(
     mode: CortexMode,
     config: &CortexConfig,
@@ -171,6 +178,13 @@ pub fn advised_route(
 
 /// Expand recall only for healthy high-novelty advise observations when
 /// `recall_with_novelty` is enabled.
+#[spec_ai_otel::dataflow_span(
+    name = "cortex.recall_limits",
+    kind = "internal",
+    flow = "feedforward",
+    parent = "cortex.signal_gate",
+    reads = ["cortex_signals"]
+)]
 pub fn recall_limits(
     mode: CortexMode,
     config: &CortexConfig,
@@ -362,6 +376,17 @@ impl CortexSidecar {
         self.observed = Some(done_rx);
         let span = tracing::info_span!(
             "cortex.observe",
+            "otel.name" = "cortex.observe",
+            "otel.kind" = "internal",
+            "code.function" = "observe_backend",
+            "code.namespace" = module_path!(),
+            "spec_ai.dataflow.kind" = "recurrent",
+            "spec_ai.dataflow.parent" = "agent.turn",
+            "spec_ai.dataflow.edges" = "boundary:cortex.signal_gate",
+            "spec_ai.dataflow.reads" = "cortex_state",
+            "spec_ai.dataflow.writes" = "cortex_state,cortex_signals",
+            "spec_ai.dataflow.state" = "observing",
+            "spec_ai.dataflow.trigger" = "turn_start",
             "cortex.mode" = mode_name(self.mode),
             "cortex.healthy" = tracing::field::Empty,
             "cortex.novelty" = tracing::field::Empty,
@@ -426,6 +451,17 @@ impl CortexSidecar {
     }
 
     /// Finish all LLM paths with telemetry and off-thread learning.
+    #[spec_ai_otel::dataflow_span(
+        name = "cortex.sidecar.finish",
+        kind = "internal",
+        flow = "recurrent",
+        parent = "agent.turn",
+        edges = ["recurrent:cortex.observe"],
+        reads = ["cortex_signals", "cortex_state"],
+        writes = ["cortex_state", "cortex_snapshot"],
+        state = "feedback_dispatched",
+        trigger = "turn_complete"
+    )]
     pub async fn finish(&mut self, outcome: TurnOutcome, chosen_route: &str) {
         self.collect(false).await;
         let (reward, route_label) = score_outcome(&outcome, &self.config.outcome_weights);

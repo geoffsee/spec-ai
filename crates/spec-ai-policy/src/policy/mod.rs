@@ -111,15 +111,20 @@ impl PolicyEngine {
     /// Evaluate a policy decision for the given agent, action, and resource
     /// Rules are evaluated in order, and the first matching rule determines the decision
     /// If no rules match, the default is to deny with a reason
-    pub fn check(&self, agent: &str, action: &str, resource: &str) -> PolicyDecision {
-        let start = Instant::now();
-        let _span = tracing::info_span!(
-            "policy.check",
+    #[spec_ai_otel::dataflow_span(
+        name = "policy.check",
+        kind = "internal",
+        flow = "feedforward",
+        parent = "agent.tool.authorize",
+        reads = ["policy_set"],
+        attrs(
             agent_name = agent,
             policy_action = action,
             decision = tracing::field::Empty
         )
-        .entered();
+    )]
+    pub fn check(&self, agent: &str, action: &str, resource: &str) -> PolicyDecision {
+        let start = Instant::now();
 
         let mut decision = PolicyDecision::Deny(format!(
             "No policy rule matches agent '{}', action '{}', resource '{}' (default deny)",
@@ -145,7 +150,7 @@ impl PolicyEngine {
             PolicyDecision::Allow => "allow",
             PolicyDecision::Deny(_) => "deny",
         };
-        _span.record("decision", label);
+        tracing::Span::current().record("decision", label);
         spec_ai_otel::instrument::record_histogram(
             "policy.check",
             duration_ms,

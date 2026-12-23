@@ -43,6 +43,14 @@ impl AgentCore {
     }
 
     /// Build the prompt from system prompt, context, and user input
+    #[spec_ai_otel::dataflow_span(
+        name = "agent.prompt.build",
+        kind = "internal",
+        flow = "feedforward",
+        parent = "agent.turn",
+        edges = ["feedforward:agent.prompt.bound_context", "feedforward:agent.model_loop"],
+        reads = ["agent_profile", "project_instructions", "available_skills", "tool_registry"]
+    )]
     pub(super) async fn build_prompt(
         &self,
         input: &str,

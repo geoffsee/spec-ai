@@ -52,6 +52,51 @@ mod phase4_tests {
             toml::from_str("[model]\nprovider = 'openai'\ndefault_effort = 'off'\n").unwrap();
         assert_eq!(off_eff.model.default_effort, Some(Effort::None));
     }
+
+    #[test]
+    fn first_run_default_templates_allow_coding_tools_and_practical_loop_limit() {
+        for (name, text) in [
+            ("spec-ai-config", DEFAULT_CONFIG),
+            (
+                "spec-ai",
+                include_str!("../../../spec-ai/spec-ai.config.toml"),
+            ),
+            (
+                "spec-ai-tui-app",
+                include_str!("../../../spec-ai-tui-app/spec-ai.config.toml"),
+            ),
+        ] {
+            let config: AppConfig = toml::from_str(text)
+                .unwrap_or_else(|err| panic!("failed to parse {name} template: {err}"));
+            assert!(
+                config.safety.max_tool_loop_iterations >= 25,
+                "{name}: expected max_tool_loop_iterations >= 25, got {}",
+                config.safety.max_tool_loop_iterations
+            );
+            assert!(
+                config.safety.max_model_calls_per_run >= config.safety.max_tool_loop_iterations,
+                "{name}: max_model_calls_per_run ({}) should be >= max_tool_loop_iterations ({})",
+                config.safety.max_model_calls_per_run,
+                config.safety.max_tool_loop_iterations
+            );
+
+            let default_agent = config
+                .agents
+                .get("default")
+                .unwrap_or_else(|| panic!("{name}: missing [agents.default]"));
+            let denied = default_agent.denied_tools.as_deref().unwrap_or(&[]);
+            for coding_tool in ["bash", "shell", "file_write", "file_read"] {
+                assert!(
+                    !denied.iter().any(|t| t == coding_tool),
+                    "{name}: coding tool '{coding_tool}' should not be in [agents.default].denied_tools"
+                );
+                assert!(
+                    default_agent.is_tool_allowed(coding_tool),
+                    "{name}: coding tool '{coding_tool}' should be allowed for default agent"
+                );
+            }
+        }
+    }
 }
 
 /// Top-level application configuration

@@ -6,13 +6,15 @@ use crate::config::{AppConfig, EmbeddingsConfig};
 use anyhow::{Context, Result, anyhow};
 use async_openai::{
     Client as OpenAIClient,
-    config::OpenAIConfig,
+    config::{Config as _, OpenAIConfig},
+    error::OpenAIError,
     types::embeddings::{CreateEmbeddingRequestArgs, CreateEmbeddingResponse},
 };
 use async_trait::async_trait;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tracing::debug;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tracing::{debug, info, warn};
 
 pub use model2vec::Model2VecEmbeddingsService;
 pub use ort_backend::{DEFAULT_ONNX_CANDIDATES, OrtEmbeddingsService};
@@ -153,11 +155,78 @@ fn sanitize_embedding_input(input: &str) -> String {
     processed
 }
 
+/// Returns `true` when `base_url` targets a host known not to expose an
+/// OpenAI-compatible `/embeddings` endpoint (for example Groq or the
+/// `spec-ai.cloud` chat gateway).
+pub fn is_known_unsupported_embeddings_base_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let host = extract_host_lowercase(trimmed);
+    let Some(host) = host else {
+        return false;
+    };
+
+    host == "api.groq.com"
+        || host == "groq.com"
+        || host.ends_with(".groq.com")
+        || host == "spec-ai.cloud"
+        || host.ends_with(".spec-ai.cloud")
+}
+
+fn extract_host_lowercase(raw: &str) -> Option<String> {
+    let without_scheme = raw.split_once("://").map(|(_, rest)| rest).unwrap_or(raw);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn is_unsupported_embeddings_error(err: &OpenAIError) -> bool {
+    match err {
+        OpenAIError::ApiError(resp) => matches!(resp.status_code.as_u16(), 404 | 405 | 501),
+        OpenAIError::JSONDeserialize(_, body) => {
+            let lower = body.to_ascii_lowercase();
+            lower.contains("404")
+                || lower.contains("not found")
+                || lower.contains("405")
+                || lower.contains("method not allowed")
+                || lower.contains("501")
+                || lower.contains("not implemented")
+        },
+        _ => false,
+    }
+}
+
 /// Default service implementation that uses the async-openai client.
 #[derive(Clone)]
 pub struct OpenAIEmbeddingsService {
     client: OpenAIClient<OpenAIConfig>,
     provider_label: String,
+    api_base: String,
+    unsupported: Arc<AtomicBool>,
+    unsupported_logged: Arc<AtomicBool>,
 }
 
 impl Default for OpenAIEmbeddingsService {
@@ -169,10 +238,7 @@ impl Default for OpenAIEmbeddingsService {
 impl OpenAIEmbeddingsService {
     /// Create a service with the default OpenAI configuration.
     pub fn new() -> Self {
-        Self {
-            client: OpenAIClient::new(),
-            provider_label: "openai".to_string(),
-        }
+        Self::with_config(OpenAIConfig::new())
     }
 
     /// Create a service backed by a specific API key.
@@ -191,9 +257,32 @@ impl OpenAIEmbeddingsService {
         config: OpenAIConfig,
         provider_label: impl Into<String>,
     ) -> Self {
+        let api_base = config.api_base().to_string();
+        let known_unsupported = is_known_unsupported_embeddings_base_url(&api_base);
         Self {
             client: OpenAIClient::with_config(config),
             provider_label: provider_label.into(),
+            api_base,
+            unsupported: Arc::new(AtomicBool::new(known_unsupported)),
+            unsupported_logged: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Returns `true` when remote `/embeddings` calls have been circuit-broken
+    /// for this endpoint (either up front for a known unsupported host or after
+    /// receiving an HTTP 404/405/501 response).
+    pub fn is_unsupported(&self) -> bool {
+        self.unsupported.load(Ordering::Acquire)
+    }
+
+    fn log_unsupported_once(&self, reason: &str) {
+        if !self.unsupported_logged.swap(true, Ordering::AcqRel) {
+            warn!(
+                provider = %self.provider_label,
+                api_base = %self.api_base,
+                reason = %reason,
+                "Disabling remote OpenAI /embeddings requests for unsupported endpoint"
+            );
         }
     }
 }
@@ -203,6 +292,14 @@ impl EmbeddingsService for OpenAIEmbeddingsService {
     async fn create_embeddings(&self, model: &str, inputs: Vec<String>) -> Result<Vec<Vec<f32>>> {
         if inputs.is_empty() {
             return Ok(Vec::new());
+        }
+
+        if self.unsupported.load(Ordering::Acquire) {
+            self.log_unsupported_once("endpoint does not support /embeddings");
+            return Err(anyhow!(
+                "OpenAI embeddings disabled: endpoint '{}' does not support /embeddings",
+                self.api_base
+            ));
         }
 
         let sanitized_inputs = inputs
@@ -216,12 +313,20 @@ impl EmbeddingsService for OpenAIEmbeddingsService {
             .build()
             .context("Failed to build embedding request")?;
 
-        let response: CreateEmbeddingResponse = self
-            .client
-            .embeddings()
-            .create(request)
-            .await
-            .context("OpenAI embeddings request failed")?;
+        let response: CreateEmbeddingResponse = match self.client.embeddings().create(request).await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if is_unsupported_embeddings_error(&err) {
+                    self.unsupported.store(true, Ordering::Release);
+                    self.log_unsupported_once(&err.to_string());
+                    return Err(anyhow!(err)).context(
+                            "OpenAI embeddings endpoint does not support /embeddings; disabling further remote requests",
+                        );
+                }
+                return Err(err).context("OpenAI embeddings request failed");
+            },
+        };
 
         let embeddings = response
             .data
@@ -264,6 +369,23 @@ pub fn create_embeddings_client_from_config(
         if embeddings_cfg.is_disabled() {
             return Ok(None);
         }
+        if embeddings_cfg
+            .provider
+            .trim()
+            .eq_ignore_ascii_case("openai")
+        {
+            let env_base = std::env::var("OPENAI_BASE_URL").ok();
+            let effective_base = embeddings_cfg.base_url.as_deref().or(env_base.as_deref());
+            if let Some(base_url) = effective_base
+                && is_known_unsupported_embeddings_base_url(base_url)
+            {
+                info!(
+                    base_url = %base_url,
+                    "Embeddings endpoint does not support OpenAI /embeddings; disabling remote embeddings"
+                );
+                return Ok(None);
+            }
+        }
         return create_from_embeddings_config(embeddings_cfg).map(Some);
     }
 
@@ -282,13 +404,29 @@ pub fn create_embeddings_client_from_config(
             model_name, None, None,
         )?)),
         "openai" => {
-            let client = if let Some(source) = &model.api_key_source {
+            let env_base = std::env::var("OPENAI_BASE_URL").ok();
+            let effective_base = model.base_url.as_deref().or(env_base.as_deref());
+            if let Some(base_url) = effective_base
+                && is_known_unsupported_embeddings_base_url(base_url)
+            {
+                info!(
+                    base_url = %base_url,
+                    "Chat model endpoint does not support OpenAI /embeddings; disabling legacy remote embeddings (configure [embeddings] with provider = \"model2vec\" for local embeddings)"
+                );
+                return Ok(None);
+            }
+            let mut openai_cfg = OpenAIConfig::new();
+            if let Some(ref base_url) = model.base_url {
+                openai_cfg = openai_cfg.with_api_base(base_url.clone());
+            }
+            if let Some(source) = &model.api_key_source {
                 let api_key = resolve_legacy_openai_api_key(source)?;
-                EmbeddingsClient::with_api_key(model_name.clone(), api_key)
-            } else {
-                EmbeddingsClient::new(model_name.clone())
-            };
-            Ok(Some(client))
+                openai_cfg = openai_cfg.with_api_key(api_key);
+            }
+            Ok(Some(EmbeddingsClient::with_config(
+                model_name.clone(),
+                openai_cfg,
+            )))
         },
         other => {
             if model.api_key_source.is_some() {
@@ -725,5 +863,203 @@ mod tests {
         // Direct literal key fallback when neither env var nor file exists.
         let literal = resolve_legacy_openai_api_key("sk-literal-fallback").unwrap();
         assert_eq!(literal, "sk-literal-fallback");
+    }
+
+    #[test]
+    fn known_unsupported_embeddings_base_urls_are_detected() {
+        for url in [
+            "https://api.groq.com/openai/v1",
+            "https://API.GROQ.COM/openai/v1/",
+            "https://groq.com/v1",
+            "https://spec-ai.cloud/v1",
+            "https://api.spec-ai.cloud/v1",
+            "https://dev.spec-ai.cloud:443/v1",
+        ] {
+            assert!(
+                is_known_unsupported_embeddings_base_url(url),
+                "expected {url} to be detected as unsupported"
+            );
+        }
+
+        for url in [
+            "https://api.openai.com/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:1234/v1",
+            "https://mygroq.example.com/v1",
+            "https://not-spec-ai.cloud.example.com/v1",
+            "",
+        ] {
+            assert!(
+                !is_known_unsupported_embeddings_base_url(url),
+                "expected {url} NOT to be detected as unsupported"
+            );
+        }
+    }
+
+    #[test]
+    fn factory_fast_skips_remote_embeddings_for_groq_and_cloud_base_urls() {
+        for base_url in ["https://api.groq.com/openai/v1", "https://spec-ai.cloud/v1"] {
+            // Legacy model.embeddings_model path
+            let mut legacy = AppConfig::default();
+            legacy.model.provider = "openai".to_string();
+            legacy.model.base_url = Some(base_url.to_string());
+            legacy.model.embeddings_model = Some("text-embedding-3-small".to_string());
+            legacy.model.api_key_source = Some("env:SPEC_AI_TEST_MISSING_GROQ_KEY".to_string());
+            assert!(
+                create_embeddings_client_from_config(&legacy)
+                    .unwrap()
+                    .is_none(),
+                "legacy config for {base_url} should fast-skip remote embeddings"
+            );
+
+            // Explicit [embeddings] provider = "openai" path
+            let mut explicit = AppConfig::default();
+            explicit.embeddings = Some(EmbeddingsConfig {
+                provider: "openai".to_string(),
+                model: "text-embedding-3-small".to_string(),
+                base_url: Some(base_url.to_string()),
+                api_key_source: Some("env:SPEC_AI_TEST_MISSING_GROQ_KEY".to_string()),
+                ..Default::default()
+            });
+            assert!(
+                create_embeddings_client_from_config(&explicit)
+                    .unwrap()
+                    .is_none(),
+                "explicit [embeddings] for {base_url} should fast-skip remote embeddings"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_service_fast_skips_known_unsupported_base_url_without_http() {
+        let cfg = OpenAIConfig::new()
+            .with_api_base("https://api.groq.com/openai/v1")
+            .with_api_key("test-key");
+        let service = OpenAIEmbeddingsService::with_config(cfg);
+        assert!(service.is_unsupported());
+
+        let err = service
+            .create_embeddings("text-embedding-3-small", vec!["hello".to_string()])
+            .await
+            .expect_err("known unsupported endpoint should fail immediately without HTTP");
+        assert!(err.to_string().contains("does not support /embeddings"));
+    }
+
+    async fn spawn_mock_embeddings_server(
+        status_line: &'static str,
+        content_type: &'static str,
+        body: &'static str,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        (format!("http://{addr}/v1"), hits)
+    }
+
+    #[tokio::test]
+    async fn openai_service_circuit_breaks_after_http_404_json() {
+        let (base_url, hits) = spawn_mock_embeddings_server(
+            "404 Not Found",
+            "application/json",
+            r#"{"error":{"message":"Unknown request URL: POST /v1/embeddings.","type":"invalid_request_error"}}"#,
+        )
+        .await;
+
+        let cfg = OpenAIConfig::new()
+            .with_api_base(base_url)
+            .with_api_key("test-key");
+        let service = Arc::new(OpenAIEmbeddingsService::with_config(cfg));
+        let client = EmbeddingsClient::with_service("text-embedding-3-small", service.clone());
+
+        assert!(!service.is_unsupported());
+        assert!(client.embed("first turn").await.is_err());
+        assert!(service.is_unsupported());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Subsequent calls must short-circuit without issuing another HTTP request.
+        assert!(client.embed("second turn").await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn openai_service_circuit_breaks_after_http_405_plain_text_and_501() {
+        for (status_line, body) in [
+            ("405 Method Not Allowed", "405 Method Not Allowed"),
+            ("501 Not Implemented", "Not Implemented"),
+        ] {
+            let (base_url, hits) =
+                spawn_mock_embeddings_server(status_line, "text/plain", body).await;
+
+            let cfg = OpenAIConfig::new()
+                .with_api_base(base_url)
+                .with_api_key("test-key");
+            let service = Arc::new(OpenAIEmbeddingsService::with_config(cfg));
+            let client = EmbeddingsClient::with_service("text-embedding-3-small", service.clone());
+
+            assert!(client.embed("first").await.is_err());
+            assert!(
+                service.is_unsupported(),
+                "expected circuit breaker to trip for {status_line}"
+            );
+            let hits_after_first = hits.load(Ordering::SeqCst);
+            assert!(
+                hits_after_first >= 1,
+                "expected at least one HTTP call for {status_line}"
+            );
+
+            assert!(client.embed("second").await.is_err());
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                hits_after_first,
+                "expected no additional HTTP calls after circuit break for {status_line}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_service_does_not_circuit_break_on_transient_500() {
+        let (base_url, hits) = spawn_mock_embeddings_server(
+            "500 Internal Server Error",
+            "text/plain",
+            "upstream temporarily unavailable",
+        )
+        .await;
+
+        let cfg = OpenAIConfig::new()
+            .with_api_base(base_url)
+            .with_api_key("test-key");
+        let service = Arc::new(OpenAIEmbeddingsService::with_config(cfg));
+        let client = EmbeddingsClient::with_service("text-embedding-3-small", service.clone());
+
+        assert!(client.embed("first").await.is_err());
+        assert!(!service.is_unsupported());
+        let hits_after_first = hits.load(Ordering::SeqCst);
+        assert!(hits_after_first >= 1);
+
+        assert!(client.embed("second").await.is_err());
+        assert!(!service.is_unsupported());
+        assert!(hits.load(Ordering::SeqCst) > hits_after_first);
     }
 }

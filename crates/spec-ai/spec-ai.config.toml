@@ -100,10 +100,7 @@ a knowledge graph to track context and relationships."""
 
 # These tools are unavailable to this agent. Use [approval] for prompting behavior.
 denied_tools = [
-    "audio_transcribe",
-    "bash",
-    "file_write",
-    "shell"
+    "audio_transcribe"
 ]
 
 # Temperature for main model responses

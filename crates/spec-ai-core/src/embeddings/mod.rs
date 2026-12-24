@@ -14,6 +14,7 @@ use reqwest_openai::StatusCode;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tracing::{debug, info, warn};
 
 pub use model2vec::Model2VecEmbeddingsService;
@@ -222,6 +223,34 @@ fn is_unsupported_embeddings_response(status: StatusCode, body: &[u8]) -> bool {
     }
 }
 
+const MAX_TRANSIENT_ATTEMPTS: usize = 3;
+const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(200);
+const MAX_RETRY_AFTER_DELAY: Duration = Duration::from_secs(5);
+
+fn is_retryable_embeddings_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS
+        || (status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED)
+}
+
+fn parse_retry_after(headers: &reqwest_openai::header::HeaderMap) -> Option<Duration> {
+    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER_DELAY));
+    }
+    if let Ok(secs) = raw.parse::<f64>()
+        && secs.is_finite()
+        && secs >= 0.0
+    {
+        return Some(Duration::from_secs_f64(secs).min(MAX_RETRY_AFTER_DELAY));
+    }
+    None
+}
+
+fn retry_delay(base: Duration, attempt: usize, retry_after: Option<Duration>) -> Duration {
+    let exp = base.saturating_mul(1u32 << attempt.min(4));
+    retry_after.unwrap_or(exp).min(MAX_RETRY_AFTER_DELAY)
+}
+
 /// Default service implementation that calls an OpenAI-compatible `/embeddings` endpoint.
 #[derive(Clone)]
 pub struct OpenAIEmbeddingsService {
@@ -229,6 +258,7 @@ pub struct OpenAIEmbeddingsService {
     config: OpenAIConfig,
     provider_label: String,
     api_base: String,
+    retry_base_delay: Duration,
     unsupported: Arc<AtomicBool>,
     unsupported_logged: Arc<AtomicBool>,
 }
@@ -268,9 +298,16 @@ impl OpenAIEmbeddingsService {
             config,
             provider_label: provider_label.into(),
             api_base,
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
             unsupported: Arc::new(AtomicBool::new(known_unsupported)),
             unsupported_logged: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(test)]
+    fn with_retry_base_delay(mut self, delay: Duration) -> Self {
+        self.retry_base_delay = delay;
+        self
     }
 
     /// Returns `true` when remote `/embeddings` calls have been circuit-broken
@@ -320,55 +357,106 @@ impl EmbeddingsService for OpenAIEmbeddingsService {
 
         let url = self.config.url("/embeddings");
         let query = self.config.query();
-        let http_response = self
-            .http_client
-            .post(url)
-            .headers(self.config.headers())
-            .query(&query)
-            .json(&request)
-            .send()
-            .await
-            .context("OpenAI embeddings request failed")?;
+        let headers = self.config.headers();
 
-        let status = http_response.status();
-        let bytes = http_response
-            .bytes()
-            .await
-            .context("Failed to read OpenAI embeddings response body")?;
+        for attempt in 0..MAX_TRANSIENT_ATTEMPTS {
+            let has_more_attempts = attempt + 1 < MAX_TRANSIENT_ATTEMPTS;
+            let http_response = match self
+                .http_client
+                .post(&url)
+                .headers(headers.clone())
+                .query(&query)
+                .json(&request)
+                .send()
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if has_more_attempts {
+                        let delay = retry_delay(self.retry_base_delay, attempt, None);
+                        debug!(
+                            provider = %self.provider_label,
+                            attempt = attempt + 1,
+                            delay_ms = delay.as_millis() as u64,
+                            error = %err,
+                            "Transient OpenAI embeddings transport error; retrying"
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(err).context("OpenAI embeddings request failed");
+                },
+            };
 
-        if !status.is_success() {
-            let detail = serde_json::from_slice::<WrappedError>(&bytes)
-                .map(|wrapped| wrapped.error.to_string())
-                .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).trim().to_string());
+            let status = http_response.status();
+            let retry_after = parse_retry_after(http_response.headers());
+            let bytes = match http_response.bytes().await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if has_more_attempts {
+                        let delay = retry_delay(self.retry_base_delay, attempt, retry_after);
+                        debug!(
+                            provider = %self.provider_label,
+                            attempt = attempt + 1,
+                            delay_ms = delay.as_millis() as u64,
+                            error = %err,
+                            "Transient error reading OpenAI embeddings response body; retrying"
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(err).context("Failed to read OpenAI embeddings response body");
+                },
+            };
 
-            if is_unsupported_embeddings_response(status, &bytes) {
-                self.unsupported.store(true, Ordering::Release);
-                let reason = format!("{status}: {detail}");
-                self.log_unsupported_once(&reason);
+            if !status.is_success() {
+                let detail = serde_json::from_slice::<WrappedError>(&bytes)
+                    .map(|wrapped| wrapped.error.to_string())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).trim().to_string());
+
+                if is_unsupported_embeddings_response(status, &bytes) {
+                    self.unsupported.store(true, Ordering::Release);
+                    let reason = format!("{status}: {detail}");
+                    self.log_unsupported_once(&reason);
+                    return Err(anyhow!(
+                        "OpenAI embeddings endpoint does not support /embeddings ({reason}); disabling further remote requests"
+                    ));
+                }
+
+                if is_retryable_embeddings_status(status) && has_more_attempts {
+                    let delay = retry_delay(self.retry_base_delay, attempt, retry_after);
+                    debug!(
+                        provider = %self.provider_label,
+                        status = %status,
+                        attempt = attempt + 1,
+                        delay_ms = delay.as_millis() as u64,
+                        "Transient OpenAI embeddings HTTP error; retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+
                 return Err(anyhow!(
-                    "OpenAI embeddings endpoint does not support /embeddings ({reason}); disabling further remote requests"
+                    "OpenAI embeddings request failed ({status}): {detail}"
                 ));
             }
 
-            return Err(anyhow!(
-                "OpenAI embeddings request failed ({status}): {detail}"
-            ));
+            let response: CreateEmbeddingResponse = serde_json::from_slice(&bytes)
+                .context("Failed to deserialize OpenAI embeddings response")?;
+
+            let embeddings = response
+                .data
+                .into_iter()
+                .map(|item| item.embedding)
+                .collect::<Vec<_>>();
+
+            if embeddings.is_empty() {
+                return Err(anyhow!("OpenAI embeddings response was empty"));
+            }
+            return Ok(embeddings);
         }
 
-        let response: CreateEmbeddingResponse = serde_json::from_slice(&bytes)
-            .context("Failed to deserialize OpenAI embeddings response")?;
-
-        let embeddings = response
-            .data
-            .into_iter()
-            .map(|item| item.embedding)
-            .collect::<Vec<_>>();
-
-        if embeddings.is_empty() {
-            Err(anyhow!("OpenAI embeddings response was empty"))
-        } else {
-            Ok(embeddings)
-        }
+        Err(anyhow!("OpenAI embeddings request failed after retries"))
     }
 
     fn provider_name(&self) -> &str {
@@ -975,10 +1063,8 @@ mod tests {
         assert!(err.to_string().contains("does not support /embeddings"));
     }
 
-    async fn spawn_mock_embeddings_server(
-        status_line: &'static str,
-        content_type: &'static str,
-        body: &'static str,
+    async fn spawn_mock_embeddings_sequence(
+        responses: &'static [(&'static str, &'static str, &'static str)],
     ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -989,13 +1075,12 @@ mod tests {
         let hits_clone = Arc::clone(&hits);
 
         tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                hits_clone.fetch_add(1, Ordering::SeqCst);
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let idx = hits_clone.fetch_add(1, Ordering::SeqCst);
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf).await;
+                let (status_line, content_type, body) =
+                    responses[idx.min(responses.len().saturating_sub(1))];
                 let response = format!(
                     "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -1006,6 +1091,16 @@ mod tests {
         });
 
         (format!("http://{addr}/v1"), hits)
+    }
+
+    async fn spawn_mock_embeddings_server(
+        status_line: &'static str,
+        content_type: &'static str,
+        body: &'static str,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let responses: &'static [(&'static str, &'static str, &'static str)] =
+            Box::leak(Box::new([(status_line, content_type, body)]));
+        spawn_mock_embeddings_sequence(responses).await
     }
 
     #[tokio::test]
@@ -1138,14 +1233,51 @@ mod tests {
         let cfg = OpenAIConfig::new()
             .with_api_base(base_url)
             .with_api_key("test-key");
-        let service = Arc::new(OpenAIEmbeddingsService::with_config(cfg));
+        let service = Arc::new(
+            OpenAIEmbeddingsService::with_config(cfg)
+                .with_retry_base_delay(Duration::from_millis(1)),
+        );
         let client = EmbeddingsClient::with_service("text-embedding-3-small", service.clone());
 
         assert!(client.embed("first").await.is_err());
         assert!(!service.is_unsupported());
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), MAX_TRANSIENT_ATTEMPTS);
 
         assert!(client.embed("second").await.is_err());
+        assert!(!service.is_unsupported());
+        assert_eq!(hits.load(Ordering::SeqCst), MAX_TRANSIENT_ATTEMPTS * 2);
+    }
+
+    #[tokio::test]
+    async fn openai_service_retries_transient_500_and_succeeds_on_second_attempt() {
+        const RESPONSES: &[(&str, &str, &str)] = &[
+            (
+                "500 Internal Server Error",
+                "text/plain",
+                "temporary upstream outage",
+            ),
+            (
+                "200 OK",
+                "application/json",
+                r#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.25,0.5,0.75]}],"model":"text-embedding-3-small","usage":{"prompt_tokens":2,"total_tokens":2}}"#,
+            ),
+        ];
+
+        let (base_url, hits) = spawn_mock_embeddings_sequence(RESPONSES).await;
+        let cfg = OpenAIConfig::new()
+            .with_api_base(base_url)
+            .with_api_key("test-key");
+        let service = Arc::new(
+            OpenAIEmbeddingsService::with_config(cfg)
+                .with_retry_base_delay(Duration::from_millis(1)),
+        );
+        let client = EmbeddingsClient::with_service("text-embedding-3-small", service.clone());
+
+        let embedding = client
+            .embed("retry me")
+            .await
+            .expect("second attempt after transient 500 should succeed");
+        assert_eq!(embedding, vec![0.25, 0.5, 0.75]);
         assert!(!service.is_unsupported());
         assert_eq!(hits.load(Ordering::SeqCst), 2);
     }

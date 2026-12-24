@@ -1217,6 +1217,50 @@ mod tests {
                     .any(|n| n == "jobs")
             );
         }
+
+        #[cfg(feature = "anthropic")]
+        {
+            let anthropic_registry = Arc::new(ToolRegistry::with_builtin_tools_options(
+                None,
+                None,
+                None,
+                Vec::new(),
+                crate::tools::BuiltinToolsOptions { interactive: false },
+            ));
+            let anthropic = Arc::new(
+                crate::agent::providers::AnthropicProvider::with_api_key("test-key")
+                    .with_tools(anthropic_registry.to_anthropic_tools()),
+            );
+            assert!(!anthropic.native_tool_names().iter().any(|n| n == "jobs"));
+            let dir4 = tempdir().unwrap();
+            let p4 = Persistence::new(dir4.path().join("anthropic.duckdb")).unwrap();
+            let mut anthropic_engine = AgentBuilder::new()
+                .with_profile(create_test_profile())
+                .with_config(create_test_config())
+                .with_persistence(p4.clone())
+                .with_provider(anthropic)
+                .with_tool_registry(anthropic_registry)
+                .with_engine_type(EngineType::Llm)
+                .build()
+                .unwrap();
+            let rt4 = crate::jobs::JobRuntime::with_working_root(
+                p4,
+                dir4.path().to_path_buf(),
+                dir4.path().join("jobs"),
+            )
+            .unwrap();
+            anthropic_engine
+                .configure_jobs(create_test_config(), rt4)
+                .unwrap();
+            assert!(
+                anthropic_engine
+                    .model_provider()
+                    .unwrap()
+                    .native_tool_names()
+                    .iter()
+                    .any(|n| n == "jobs")
+            );
+        }
     }
 
     #[cfg(feature = "openai")]

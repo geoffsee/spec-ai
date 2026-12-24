@@ -563,6 +563,20 @@ impl ToolRegistry {
             })
             .collect()
     }
+
+    /// Convert all tools in the registry to Anthropic Tool format.
+    #[cfg(feature = "anthropic")]
+    pub fn to_anthropic_tools(&self) -> Vec<crate::agent::providers::anthropic::Tool> {
+        let tools = self.tools.lock().unwrap();
+        tools
+            .values()
+            .map(|tool| crate::agent::providers::anthropic::Tool {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                input_schema: tool.parameters(),
+            })
+            .collect()
+    }
 }
 
 impl Default for ToolRegistry {

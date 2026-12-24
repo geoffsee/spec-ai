@@ -294,6 +294,8 @@ impl AgentBuilder {
         } else {
             let provider = if let Some(provider) = self.provider {
                 provider
+                    .with_synced_tools(&tool_registry)
+                    .unwrap_or(provider)
             } else if let Some(ref config) = self.config {
                 create_provider_with_tools(config, &tool_registry)?
             } else {
@@ -1259,6 +1261,56 @@ mod tests {
                     .native_tool_names()
                     .iter()
                     .any(|n| n == "jobs")
+            );
+
+            // Text-only AnthropicProvider (no with_tools) must NOT enable native tools after configure_jobs.
+            let text_only_anthropic = Arc::new(
+                crate::agent::providers::AnthropicProvider::with_api_key("test-key"),
+            );
+            let text_only_registry = Arc::new(ToolRegistry::with_builtin_tools_options(
+                None,
+                None,
+                None,
+                Vec::new(),
+                crate::tools::BuiltinToolsOptions { interactive: false },
+            ));
+            assert!(
+                text_only_anthropic
+                    .with_synced_tools(&text_only_registry)
+                    .is_none()
+            );
+            let dir5 = tempdir().unwrap();
+            let p5 = Persistence::new(dir5.path().join("anthropic-text.duckdb")).unwrap();
+            let mut text_only_engine = AgentBuilder::new()
+                .with_profile(create_test_profile())
+                .with_config(create_test_config())
+                .with_persistence(p5.clone())
+                .with_provider(text_only_anthropic)
+                .with_tool_registry(text_only_registry)
+                .with_engine_type(EngineType::Llm)
+                .build()
+                .unwrap();
+            let rt5 = crate::jobs::JobRuntime::with_working_root(
+                p5,
+                dir5.path().to_path_buf(),
+                dir5.path().join("jobs"),
+            )
+            .unwrap();
+            text_only_engine
+                .configure_jobs(create_test_config(), rt5)
+                .unwrap();
+            assert!(
+                !text_only_engine
+                    .model_provider()
+                    .unwrap()
+                    .has_native_tools()
+            );
+            assert!(
+                text_only_engine
+                    .model_provider()
+                    .unwrap()
+                    .native_tool_names()
+                    .is_empty()
             );
         }
     }

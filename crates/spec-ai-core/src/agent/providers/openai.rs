@@ -341,6 +341,7 @@ impl ModelProvider for OpenAIProvider {
         &self,
         registry: &crate::tools::ToolRegistry,
     ) -> Option<std::sync::Arc<dyn ModelProvider>> {
+        self.tools.as_ref()?;
         Some(std::sync::Arc::new(
             self.clone().with_tools(registry.to_openai_tools()),
         ))

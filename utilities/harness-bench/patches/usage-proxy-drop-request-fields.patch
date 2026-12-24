@@ -1,0 +1,51 @@
+diff --git a/src/harness_efficiency_bench/usage_proxy.py b/src/harness_efficiency_bench/usage_proxy.py
+index 7adb887..54ca4e2 100644
+--- a/src/harness_efficiency_bench/usage_proxy.py
++++ b/src/harness_efficiency_bench/usage_proxy.py
+@@ -64,6 +64,10 @@ class UsageProxyConfig:
+     # either; OpenCode Go's converter rejects the first ("requires a native
+     # Gemini target"). Needed by agy; each rewrite is recorded per call.
+     gemini_tool_results_as_user: bool = False
++    # Top-level JSON body fields removed before forwarding, for providers that
++    # reject fields a harness always sends (Groq's Responses API rejects
++    # Codex's client_metadata and include). Each removal is recorded per call.
++    drop_request_fields: tuple[str, ...] = ()
+ 
+ 
+ class UsageProxy:
+@@ -132,6 +136,8 @@ class UsageProxy:
+                 request_payload = _json_object(body)
+                 path, body, requested_model = proxy._apply_force_model(self.path, body, request_payload)
+                 body, rewrites = proxy._apply_gemini_fixes(path, body)
++                body, dropped = proxy._apply_drop_fields(body)
++                rewrites = rewrites + dropped
+                 request_started_at = utc_now()
+                 status, headers, response_body = proxy._forward_request(
+                     method=self.command,
+@@ -268,6 +274,18 @@ class UsageProxy:
+             return body, []
+         return json.dumps(payload).encode("utf-8"), [f"gemini_tool_results_as_user:{moved}"]
+ 
++    def _apply_drop_fields(self, body: bytes) -> tuple[bytes, list[str]]:
++        if not self.config.drop_request_fields:
++            return body, []
++        payload = _json_object(body)
++        if not payload:
++            return body, []
++        dropped = [name for name in self.config.drop_request_fields if name in payload]
++        if not dropped:
++            return body, []
++        kept = {key: value for key, value in payload.items() if key not in dropped}
++        return json.dumps(kept).encode("utf-8"), [f"dropped:{name}" for name in dropped]
++
+     def _apply_force_model(
+         self, path: str, body: bytes, payload: dict[str, Any] | None
+     ) -> tuple[str, bytes, str | None]:
+@@ -387,6 +405,7 @@ def proxy_from_config(workspace: Path, config: dict[str, Any]) -> UsageProxy | N
+             force_model=_optional_str(os.path.expandvars(str(raw["force_model"]))) if raw.get("force_model") else None,
+             client_api_key=_optional_str(raw.get("client_api_key")),
+             gemini_tool_results_as_user=bool(raw.get("gemini_tool_results_as_user", False)),
++            drop_request_fields=_string_tuple(raw.get("drop_request_fields")),
+             listen_host=str(
+                 raw.get("listen_host")
+                 or os.environ.get("BENCH_PROXY_LISTEN_HOST")

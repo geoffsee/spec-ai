@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.9.1](https://github.com/geoffsee/spec-ai/compare/v1.9.0...v1.9.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **config,embeddings:** allow coding tools in default templates and circuit-break unsupported embeddings ([#138](https://github.com/geoffsee/spec-ai/issues/138)) ([a93374c](https://github.com/geoffsee/spec-ai/commit/a93374c80a402e4c9d752cbaa4e9eef65a2c326a))
+* **tools:** treat empty rg/grep path as workspace root and slim rg/file_edit schemas ([#136](https://github.com/geoffsee/spec-ai/issues/136)) ([8324fe9](https://github.com/geoffsee/spec-ai/commit/8324fe91d38a78c875520527ecbf0d597c1686ae))
+
+
+### Performance Improvements
+
+* **agent:** encourage parallel read-only tool batching and reduce blind shell probing ([#139](https://github.com/geoffsee/spec-ai/issues/139)) ([3a91fe9](https://github.com/geoffsee/spec-ai/commit/3a91fe94d26db5380385a71eec8d39305000f1f9))
+* **tools:** omit inactive/unbound builtin tool schemas ([#137](https://github.com/geoffsee/spec-ai/issues/137)) ([c48829f](https://github.com/geoffsee/spec-ai/commit/c48829f0913fe738fed5bcdcfb75b6bac79e393a))
+
 ## [1.9.0](https://github.com/geoffsee/spec-ai/compare/v1.8.4...v1.9.0) (2026-12-23)
 
 

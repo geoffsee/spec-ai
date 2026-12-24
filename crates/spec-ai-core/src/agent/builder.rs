@@ -36,6 +36,7 @@ pub struct AgentBuilder {
     agent_name: Option<String>,
     speak_responses: bool,
     engine_type: Option<EngineType>,
+    web_enabled: Option<bool>,
 }
 
 impl AgentBuilder {
@@ -53,6 +54,7 @@ impl AgentBuilder {
             agent_name: None,
             speak_responses: false,
             engine_type: None,
+            web_enabled: None,
         }
     }
 
@@ -142,6 +144,15 @@ impl AgentBuilder {
         self
     }
 
+    /// Explicitly enable or omit the built-in `web` tool.
+    ///
+    /// When unset, `web` is registered unless `SPEC_AI_OFFLINE` is truthy or the
+    /// agent profile/policy denies `"web"`.
+    pub fn with_web_enabled(mut self, enabled: bool) -> Self {
+        self.web_enabled = Some(enabled);
+        self
+    }
+
     /// Build the agent, validating all required fields
     pub fn build(mut self) -> Result<Box<dyn crate::agent::engine::AgentEngine>> {
         // A10: cold-start span for agent construction.
@@ -222,84 +233,6 @@ impl AgentBuilder {
             None
         };
 
-        // Optional dedicated code model provider (exposed via the generate_code tool)
-        let code_model_provider = if let Some(ref config) = self.config {
-            if let Some(code_model_name) = &config.model.code_model {
-                let mut code_config = config.model.clone();
-                code_config.model_name = Some(code_model_name.clone());
-                code_config.code_model = None;
-
-                match create_provider(&code_config) {
-                    Ok(provider) => Some(provider),
-                    Err(err) => {
-                        warn!(
-                            "Failed to create code model provider {}:{} - {}",
-                            code_config.provider, code_model_name, err
-                        );
-                        None
-                    },
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // Get or create tool registry (defaults to built-in tools)
-        // Create this before the provider so OpenAI can be configured with tools
-        let tool_registry = if let Some(registry) = self.tool_registry {
-            registry
-        } else {
-            let persistence_arc = Arc::new(persistence.clone());
-            let skills_dirs = if let Some(ref config) = self.config {
-                crate::agent::skills::effective_skills_dirs(
-                    &config.skills,
-                    persistence.project_root(),
-                )
-            } else {
-                Vec::new()
-            };
-            let interactive = self
-                .config
-                .as_ref()
-                .is_none_or(|c| c.approval.mode != crate::config::ApprovalMode::AllowAll);
-            let mut registry = ToolRegistry::with_builtin_tools_options(
-                Some(persistence_arc),
-                embeddings_client.clone(),
-                code_model_provider.clone(),
-                skills_dirs,
-                crate::tools::BuiltinToolsOptions { interactive },
-            );
-            info!(
-                "Created tool registry with {} builtin tools",
-                registry.len()
-            );
-            for tool_name in registry.list() {
-                tracing::debug!("  - Registered tool: {}", tool_name);
-            }
-
-            load_registry_plugins(&mut registry, self.config.as_ref())?;
-
-            Arc::new(registry)
-        };
-
-        // The SNN engine does not require an LLM provider or provider credentials.
-        let provider = if profile.cortex_mode == crate::config::agent::CortexMode::Standalone {
-            self.provider
-        } else {
-            let provider = if let Some(provider) = self.provider {
-                provider
-            } else if let Some(ref config) = self.config {
-                create_provider_with_tools(config, &tool_registry)?
-            } else {
-                return Err(anyhow!(
-                    "Either provider or config must be provided to build agent"
-                ));
-            };
-            Some(provider)
-        };
-
         // Get or create policy engine (defaults to empty policy engine, or load from persistence)
         let policy_engine = if let Some(engine) = self.policy_engine {
             engine
@@ -328,6 +261,44 @@ impl AgentBuilder {
             }
 
             Arc::new(engine)
+        };
+
+        // Discover skills once so both the prompt and tool registry agree on whether
+        // `activate_skill` is active.
+        let (available_skills, active_skills_dirs) =
+            discover_active_skills(self.config.as_ref(), persistence.project_root());
+
+        // Get or create tool registry (defaults to built-in tools)
+        // Create this before the provider so OpenAI can be configured with tools
+        let tool_registry = if let Some(registry) = self.tool_registry {
+            registry
+        } else {
+            build_default_tool_registry(
+                &persistence,
+                self.config.as_ref(),
+                &profile,
+                &policy_engine,
+                agent_name.as_deref(),
+                embeddings_client.clone(),
+                active_skills_dirs,
+                self.web_enabled,
+            )?
+        };
+
+        // The SNN engine does not require an LLM provider or provider credentials.
+        let provider = if profile.cortex_mode == crate::config::agent::CortexMode::Standalone {
+            self.provider
+        } else {
+            let provider = if let Some(provider) = self.provider {
+                provider
+            } else if let Some(ref config) = self.config {
+                create_provider_with_tools(config, &tool_registry)?
+            } else {
+                return Err(anyhow!(
+                    "Either provider or config must be provided to build agent"
+                ));
+            };
+            Some(provider)
         };
 
         let fast_provider = if profile.fast_reasoning {
@@ -367,26 +338,6 @@ impl AgentBuilder {
             }
         } else {
             None
-        };
-
-        let available_skills = if let Some(ref config) = self.config {
-            if config.skills.enabled {
-                let scanner = crate::agent::skills::SkillScanner::new(
-                    crate::agent::skills::effective_skills_dirs(
-                        &config.skills,
-                        persistence.project_root(),
-                    ),
-                );
-                let scan = scanner.scan_with_warnings();
-                for warning in &scan.warnings {
-                    warn!("Skipping skill: {warning}");
-                }
-                scan.skills
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
         };
 
         // Use the factory to create the appropriate engine
@@ -588,6 +539,124 @@ fn create_provider_with_tools(
     }
 
     Ok(base_provider)
+}
+
+fn is_offline_env() -> bool {
+    std::env::var("SPEC_AI_OFFLINE")
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Return the configured `code_model` only when it is non-empty and distinct
+/// from the active `model_name`.
+fn resolve_distinct_code_model(model: &ModelConfig) -> Option<&str> {
+    let code_model = model.code_model.as_deref()?.trim();
+    if code_model.is_empty() {
+        return None;
+    }
+    if model
+        .model_name
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|active| active == code_model)
+    {
+        return None;
+    }
+    Some(code_model)
+}
+
+fn discover_active_skills(
+    config: Option<&AppConfig>,
+    project_root: Option<&std::path::Path>,
+) -> (
+    Vec<crate::agent::skills::SkillMetadata>,
+    Vec<std::path::PathBuf>,
+) {
+    let Some(config) = config.filter(|c| c.skills.enabled) else {
+        return (Vec::new(), Vec::new());
+    };
+    let dirs = crate::agent::skills::effective_skills_dirs(&config.skills, project_root);
+    if dirs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let scanner = crate::agent::skills::SkillScanner::new(dirs.clone());
+    let scan = scanner.scan_with_warnings();
+    for warning in &scan.warnings {
+        warn!("Skipping skill: {warning}");
+    }
+    if scan.skills.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        (scan.skills, dirs)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_default_tool_registry(
+    persistence: &Persistence,
+    config: Option<&AppConfig>,
+    profile: &AgentProfile,
+    policy_engine: &PolicyEngine,
+    agent_name: Option<&str>,
+    embeddings_client: Option<EmbeddingsClient>,
+    active_skills_dirs: Vec<std::path::PathBuf>,
+    web_enabled_override: Option<bool>,
+) -> Result<Arc<ToolRegistry>> {
+    // Optional dedicated code model provider (exposed via the generate_code tool only when
+    // configured to a distinct model from the active model_name).
+    let code_model_provider = config.and_then(|cfg| {
+        let code_model_name = resolve_distinct_code_model(&cfg.model)?;
+        let mut code_config = cfg.model.clone();
+        code_config.model_name = Some(code_model_name.to_string());
+        code_config.code_model = None;
+
+        match create_provider(&code_config) {
+            Ok(provider) => Some(provider),
+            Err(err) => {
+                warn!(
+                    "Failed to create code model provider {}:{} - {}",
+                    code_config.provider, code_model_name, err
+                );
+                None
+            },
+        }
+    });
+
+    let persistence_arc = Arc::new(persistence.clone());
+    let interactive =
+        config.is_none_or(|c| c.approval.mode != crate::config::ApprovalMode::AllowAll);
+    let web_enabled = web_enabled_override.unwrap_or_else(|| !is_offline_env())
+        && profile.is_tool_allowed("web")
+        && matches!(
+            policy_engine.check(agent_name.unwrap_or("agent"), "tool_call", "web"),
+            crate::policy::PolicyDecision::Allow
+        );
+
+    let mut registry = ToolRegistry::with_builtin_tools_with_web(
+        Some(persistence_arc),
+        embeddings_client,
+        code_model_provider,
+        active_skills_dirs,
+        crate::tools::BuiltinToolsOptions { interactive },
+        web_enabled,
+    );
+    info!(
+        "Created tool registry with {} builtin tools",
+        registry.len()
+    );
+    for tool_name in registry.list() {
+        tracing::debug!("  - Registered tool: {}", tool_name);
+    }
+
+    load_registry_plugins(&mut registry, config)?;
+
+    Ok(Arc::new(registry))
 }
 
 fn load_registry_plugins(registry: &mut ToolRegistry, config: Option<&AppConfig>) -> Result<()> {
@@ -869,5 +938,229 @@ mod tests {
         assert!(result.is_err());
         let err_msg = result.err().unwrap().to_string();
         assert!(err_msg.contains("No active") || err_msg.contains("active agent"));
+    }
+
+    fn allow_all_policy() -> PolicyEngine {
+        let mut engine = PolicyEngine::new();
+        engine.add_rule(crate::policy::PolicyRule {
+            agent: "*".to_string(),
+            action: "tool_call".to_string(),
+            resource: "*".to_string(),
+            effect: crate::policy::PolicyEffect::Allow,
+        });
+        engine
+    }
+
+    #[test]
+    fn builder_omits_generate_code_when_unset_or_same_as_model_name() {
+        let dir = tempdir().unwrap();
+        let persistence = Persistence::new(dir.path().join("code-model.duckdb")).unwrap();
+        let profile = create_test_profile();
+        let policy = allow_all_policy();
+
+        // Unset code_model -> omitted
+        let mut config = create_test_config();
+        config.model.model_name = Some("main-model".to_string());
+        config.model.code_model = None;
+        let registry = build_default_tool_registry(
+            &persistence,
+            Some(&config),
+            &profile,
+            &policy,
+            Some("test-agent"),
+            None,
+            Vec::new(),
+            Some(true),
+        )
+        .unwrap();
+        assert!(!registry.has("generate_code"));
+        assert!(!registry.has("jobs"));
+
+        // Identical code_model == model_name -> omitted
+        config.model.code_model = Some("main-model".to_string());
+        let same_registry = build_default_tool_registry(
+            &persistence,
+            Some(&config),
+            &profile,
+            &policy,
+            Some("test-agent"),
+            None,
+            Vec::new(),
+            Some(true),
+        )
+        .unwrap();
+        assert!(
+            !same_registry.has("generate_code"),
+            "generate_code should be omitted when code_model matches active model_name"
+        );
+
+        // Distinct code_model -> registered
+        config.model.code_model = Some("dedicated-coder".to_string());
+        let distinct_registry = build_default_tool_registry(
+            &persistence,
+            Some(&config),
+            &profile,
+            &policy,
+            Some("test-agent"),
+            None,
+            Vec::new(),
+            Some(true),
+        )
+        .unwrap();
+        assert!(
+            distinct_registry.has("generate_code"),
+            "generate_code should be registered when code_model differs from active model_name"
+        );
+    }
+
+    #[test]
+    fn builder_omits_activate_skill_when_disabled_or_no_skills_discovered() {
+        let dir = tempdir().unwrap();
+        let persistence = Persistence::new(dir.path().join("skills.duckdb")).unwrap();
+        let profile = create_test_profile();
+        let policy = allow_all_policy();
+        let skills_root = dir.path().join("skills");
+        std::fs::create_dir_all(&skills_root).unwrap();
+
+        // Enabled with 0 skills -> omitted
+        let mut config = create_test_config();
+        config.skills.enabled = true;
+        config.skills.project_skills = false;
+        config.skills.skills_dirs = vec![skills_root.clone()];
+
+        let (skills, active_dirs) = discover_active_skills(Some(&config), None);
+        assert!(skills.is_empty());
+        assert!(active_dirs.is_empty());
+        let empty_registry = build_default_tool_registry(
+            &persistence,
+            Some(&config),
+            &profile,
+            &policy,
+            Some("test-agent"),
+            None,
+            active_dirs,
+            Some(true),
+        )
+        .unwrap();
+        assert!(!empty_registry.has("activate_skill"));
+
+        // Add a skill, but disable skills in config -> still omitted
+        let skill_dir = skills_root.join("sample");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: sample\ndescription: Sample skill\n---\n# Sample\n",
+        )
+        .unwrap();
+
+        config.skills.enabled = false;
+        let (disabled_skills, disabled_dirs) = discover_active_skills(Some(&config), None);
+        assert!(disabled_skills.is_empty());
+        assert!(disabled_dirs.is_empty());
+        let disabled_registry = build_default_tool_registry(
+            &persistence,
+            Some(&config),
+            &profile,
+            &policy,
+            Some("test-agent"),
+            None,
+            disabled_dirs,
+            Some(true),
+        )
+        .unwrap();
+        assert!(!disabled_registry.has("activate_skill"));
+
+        // Enabled with >=1 skill -> registered
+        config.skills.enabled = true;
+        let (found_skills, found_dirs) = discover_active_skills(Some(&config), None);
+        assert_eq!(found_skills.len(), 1);
+        assert!(!found_dirs.is_empty());
+        let active_registry = build_default_tool_registry(
+            &persistence,
+            Some(&config),
+            &profile,
+            &policy,
+            Some("test-agent"),
+            None,
+            found_dirs,
+            Some(true),
+        )
+        .unwrap();
+        assert!(active_registry.has("activate_skill"));
+    }
+
+    #[cfg(any(feature = "api", feature = "web-scraping"))]
+    #[test]
+    fn builder_omits_web_when_disabled_or_denied_and_keeps_when_enabled() {
+        let dir = tempdir().unwrap();
+        let persistence = Persistence::new(dir.path().join("web.duckdb")).unwrap();
+        let config = create_test_config();
+        let profile = create_test_profile();
+        let policy = allow_all_policy();
+
+        // Enabled by default when allowed
+        let enabled = build_default_tool_registry(
+            &persistence,
+            Some(&config),
+            &profile,
+            &policy,
+            Some("test-agent"),
+            None,
+            Vec::new(),
+            Some(true),
+        )
+        .unwrap();
+        assert!(enabled.has("web"));
+
+        // Explicitly disabled (e.g. via with_web_enabled(false) / offline)
+        let disabled = build_default_tool_registry(
+            &persistence,
+            Some(&config),
+            &profile,
+            &policy,
+            Some("test-agent"),
+            None,
+            Vec::new(),
+            Some(false),
+        )
+        .unwrap();
+        assert!(!disabled.has("web"));
+
+        // Denied via profile.denied_tools
+        let mut denied_profile = create_test_profile();
+        denied_profile.denied_tools = Some(vec!["web".to_string()]);
+        let profile_denied = build_default_tool_registry(
+            &persistence,
+            Some(&config),
+            &denied_profile,
+            &policy,
+            Some("test-agent"),
+            None,
+            Vec::new(),
+            Some(true),
+        )
+        .unwrap();
+        assert!(!profile_denied.has("web"));
+
+        // Denied via PolicyEngine
+        let mut deny_policy = PolicyEngine::new();
+        deny_policy.add_rule(crate::policy::PolicyRule {
+            agent: "*".to_string(),
+            action: "tool_call".to_string(),
+            resource: "web".to_string(),
+            effect: crate::policy::PolicyEffect::Deny,
+        });
+        let policy_denied = build_default_tool_registry(
+            &persistence,
+            Some(&config),
+            &profile,
+            &deny_policy,
+            Some("test-agent"),
+            None,
+            Vec::new(),
+            Some(true),
+        )
+        .unwrap();
+        assert!(!policy_denied.has("web"));
     }
 }

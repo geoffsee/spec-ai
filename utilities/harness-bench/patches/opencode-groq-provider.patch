@@ -1,0 +1,32 @@
+diff --git a/docker/opencode/run-agent b/docker/opencode/run-agent
+index 0066303..1355740 100644
+--- a/docker/opencode/run-agent
++++ b/docker/opencode/run-agent
+@@ -13,7 +13,26 @@ if [ -n "${BENCH_API_KEY:-}" ]; then
+ fi
+ mkdir -p "$HOME/.config/opencode"
+ 
+-if [ -n "${OPENROUTER_API_KEY:-}" ]; then
++# OPENCODE_BENCH_PROVIDER=groq: OpenCode's own Groq provider with its base URL pointed at
++# BENCH_BASE_URL. The OpenRouter provider sends a `usage` request field Groq rejects.
++if [ "${OPENCODE_BENCH_PROVIDER:-}" = groq ]; then
++  : "${BENCH_BASE_URL:?BENCH_BASE_URL is required with OPENCODE_BENCH_PROVIDER=groq}"
++  cat > "$HOME/.config/opencode/opencode.json" <<EOF
++{
++  "\$schema": "https://opencode.ai/config.json",
++  "model": "groq/${BENCH_MODEL}",
++  "provider": {
++    "groq": {
++      "options": {
++        "apiKey": "{env:BENCH_API_KEY}",
++        "baseURL": "${BENCH_BASE_URL}"
++      }
++    }
++  },
++  "permission": "allow"
++}
++EOF
++elif [ -n "${OPENROUTER_API_KEY:-}" ]; then
+   : "${OPENROUTER_MODEL:?OPENROUTER_MODEL is required when OPENROUTER_API_KEY is set}"
+   : "${OPENCODE_MODEL:=openrouter/$OPENROUTER_MODEL}"
+   : "${OPENROUTER_BASE_URL:=https://openrouter.ai/api/v1}"

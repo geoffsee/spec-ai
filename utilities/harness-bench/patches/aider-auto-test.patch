@@ -1,0 +1,18 @@
+diff --git a/docker/aider/run-agent b/docker/aider/run-agent
+index e2a99aa..9828b3d 100644
+--- a/docker/aider/run-agent
++++ b/docker/aider/run-agent
+@@ -109,6 +109,13 @@ case "$AIDER_ARCHITECT" in
+     ;;
+ esac
+ 
++# With AIDER_TEST_CMD set, run it after each edit when the task ships a tests/ directory, so a
++# failure goes back to the model (Aider's own test-and-fix loop). Later flags win over the
++# --no-auto-test below.
++if [ -n "${AIDER_TEST_CMD:-}" ] && [ -d tests ]; then
++  set -- --auto-test --test-cmd "$AIDER_TEST_CMD" "$@"
++fi
++
+ status=0
+ if [ -n "${AIDER_MAX_WALL_TIME:-}" ]; then
+   timeout --kill-after=10s "$AIDER_MAX_WALL_TIME" \

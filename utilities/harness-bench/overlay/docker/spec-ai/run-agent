@@ -1,0 +1,152 @@
+#!/bin/sh
+# spec-ai one-shot: `spec-ai "<instruction>" --output-format json --dangerously-allow-all`
+# with a config written to $HOME (never into the workspace), pointing at BENCH_BASE_URL.
+#
+# SPEC_AI_PROFILE:
+#   default  the config spec-ai writes on first run (v1.9.0 template), with the edits
+#            `spec-ai auth login` makes (openai provider, hosted model, base URL, fast
+#            model). code_model is pointed at the same model too: the template's gpt-5
+#            does not exist behind the gateway. The default agent's denied_tools is cut
+#            to audio_transcribe; as shipped it denies bash, shell and file_write.
+#   tuned    the profile used by the spec-ai wiki benchmarks: graph and fast reasoning
+#            off, raised safety limits, local blink-code-16M embeddings, skills/MCP off.
+set -eu
+
+prompt_file="${1:-/workspace/.benchmark_prompt.txt}"
+: "${BENCH_MODEL:?BENCH_MODEL is required}"
+: "${BENCH_BASE_URL:?BENCH_BASE_URL is required}"
+: "${BENCH_API_KEY:?BENCH_API_KEY is required}"
+: "${BENCH_FAST_MODEL:=$BENCH_MODEL}"
+: "${SPEC_AI_PROFILE:=default}"
+export BENCH_MODEL BENCH_BASE_URL BENCH_API_KEY BENCH_FAST_MODEL SPEC_AI_PROFILE
+
+mkdir -p "$HOME/.spec-ai/models"
+cp -R /opt/spec-ai-cache/models/. "$HOME/.spec-ai/models/"
+
+python3 - <<'PY'
+import os, re
+from pathlib import Path
+
+env = os.environ
+out = Path(env["HOME"]) / ".spec-ai" / "bench.config.toml"
+model, fast, base = env["BENCH_MODEL"], env["BENCH_FAST_MODEL"], env["BENCH_BASE_URL"]
+
+
+def set_keys(text: str, section: str, values: dict[str, str]) -> str:
+    """Set `key = "value"` lines inside one [section], adding the ones that are missing."""
+    lines = text.splitlines()
+    start = next(i for i, l in enumerate(lines) if l.strip() == f"[{section}]")
+    end = next((i for i in range(start + 1, len(lines)) if re.match(r"^\[", lines[i])), len(lines))
+    pending = dict(values)
+    for i in range(start + 1, end):
+        m = re.match(r"^\s*#?\s*([A-Za-z_]+)\s*=", lines[i])
+        if m and m.group(1) in pending:
+            lines[i] = f'{m.group(1)} = "{pending.pop(m.group(1))}"'
+    lines[start + 1:start + 1] = [f'{k} = "{v}"' for k, v in pending.items()]
+    return "\n".join(lines) + "\n"
+
+
+def set_ints(text: str, section: str, values: dict[str, object]) -> str:
+    """Set unquoted `key = value` lines (numbers, booleans) inside one [section]."""
+    lines = text.splitlines()
+    start = next(i for i, l in enumerate(lines) if l.strip() == f"[{section}]")
+    end = next((i for i in range(start + 1, len(lines)) if re.match(r"^\[", lines[i])), len(lines))
+    pending = dict(values)
+    for i in range(start + 1, end):
+        m = re.match(r"^\s*#?\s*([A-Za-z_]+)\s*=", lines[i])
+        if m and m.group(1) in pending:
+            lines[i] = f"{m.group(1)} = {pending.pop(m.group(1))}"
+    lines[start + 1:start + 1] = [f"{k} = {v}" for k, v in pending.items()]
+    return "\n".join(lines) + "\n"
+
+
+if env["SPEC_AI_PROFILE"] in ("default", "limits"):
+    text = Path("/opt/harness/default.config.toml").read_text()
+    text = set_keys(text, "model", {
+        "provider": "openai", "model_name": model, "code_model": model,
+        "api_key_source": "env:BENCH_API_KEY", "base_url": base,
+    })
+    text = set_keys(text, "agents.default", {"fast_model_provider": "openai", "fast_model_name": fast})
+    # The template's default agent denies bash, shell and file_write, so it cannot code.
+    start = text.index("\n[agents.default]\n")
+    head, tail = text[:start], text[start:]
+    tail, n = re.subn(r'denied_tools = \[[^\]]*\]', 'denied_tools = ["audio_transcribe"]', tail, count=1)
+    if n != 1:
+        raise SystemExit("could not find [agents.default] denied_tools in the template")
+    text = head + tail
+    if env["SPEC_AI_PROFILE"] == "limits":
+        # Only the run limits change; everything else stays as the template ships it.
+        text = set_ints(text, "safety", {
+            "max_model_calls_per_run": 128, "max_tool_calls_per_run": 256,
+            "max_tool_loop_iterations": 128, "max_repeated_tool_calls": 12,
+            "max_total_tokens_per_run": 800000, "max_output_tokens_per_call": 8192,
+            "max_prompt_bytes_per_run": 4000000, "max_tool_output_bytes": 256000,
+        })
+elif env["SPEC_AI_PROFILE"] == "tuned":
+    text = f'''default_agent = "default"
+
+[database]
+path = "~/.spec-ai/sessions.duckdb"
+
+[model]
+provider = "openai"
+model_name = "{model}"
+code_model = "{model}"
+api_key_source = "env:BENCH_API_KEY"
+base_url = "{base}"
+temperature = 0.2
+
+[embeddings]
+provider = "model2vec"
+model = "minishlab/blink-code-16M"
+
+[audio]
+provider = "mock"
+speak_responses = false
+
+[approval]
+mode = "allow_all"
+
+[safety]
+enabled = true
+cached_token_budget_weight = 0.25
+max_model_calls_per_run = 128
+max_tool_calls_per_run = 256
+max_tool_loop_iterations = 128
+max_repeated_tool_calls = 12
+max_total_tokens_per_run = 800000
+max_output_tokens_per_call = 8192
+max_prompt_bytes_per_run = 4000000
+max_tool_output_bytes = 256000
+max_delegation_depth = 3
+
+[telemetry]
+enabled = false
+
+[plugins]
+enabled = false
+
+[skills]
+enabled = false
+project_skills = false
+
+[mcp]
+enabled = false
+trust_project_servers = false
+
+[agents.default]
+enable_graph = false
+graph_memory = false
+auto_graph = false
+graph_steering = false
+fast_reasoning = false
+memory_k = 20
+'''
+else:
+    raise SystemExit(f"unknown SPEC_AI_PROFILE={env['SPEC_AI_PROFILE']}")
+out.write_text(text)
+PY
+
+cd /workspace
+exec spec-ai -c "$HOME/.spec-ai/bench.config.toml" --output-format json --dangerously-allow-all \
+  "$(cat "$prompt_file")"

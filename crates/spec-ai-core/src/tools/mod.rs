@@ -189,8 +189,9 @@ impl ToolRegistry {
     /// Create a registry populated with the default built-in tool surface.
     ///
     /// Registers flat hot-path coding tools (`file_read`, `file_write`, `file_edit`, `rg`,
-    /// `shell`) plus categorical tools (`jobs`, `web`), and conditionally attaches
+    /// `shell`) plus `web` (when web features are compiled in), and conditionally attaches
     /// `prompt_user`, `activate_skill`, and `generate_code` only when active.
+    /// Supervised job tools (`jobs`) are omitted until bound via `JobRuntime::bind`.
     pub fn with_builtin_tools(
         persistence: Option<Arc<Persistence>>,
         embeddings: Option<EmbeddingsClient>,
@@ -207,13 +208,33 @@ impl ToolRegistry {
     }
 
     /// Create a registry populated with the default built-in tool surface using explicit options.
-    #[allow(unused_variables)]
     pub fn with_builtin_tools_options(
         persistence: Option<Arc<Persistence>>,
         embeddings: Option<EmbeddingsClient>,
         code_model_provider: Option<Arc<dyn ModelProvider>>,
         skills_dirs: Vec<PathBuf>,
         options: BuiltinToolsOptions,
+    ) -> Self {
+        Self::with_builtin_tools_with_web(
+            persistence,
+            embeddings,
+            code_model_provider,
+            skills_dirs,
+            options,
+            true,
+        )
+    }
+
+    /// Create a registry populated with the default built-in tool surface, allowing callers
+    /// to explicitly enable or omit the categorical `web` tool (e.g. for offline/disabled runs).
+    #[allow(unused_variables)]
+    pub fn with_builtin_tools_with_web(
+        persistence: Option<Arc<Persistence>>,
+        embeddings: Option<EmbeddingsClient>,
+        code_model_provider: Option<Arc<dyn ModelProvider>>,
+        skills_dirs: Vec<PathBuf>,
+        options: BuiltinToolsOptions,
+        enable_web: bool,
     ) -> Self {
         let registry = Self::new();
 
@@ -227,17 +248,23 @@ impl ToolRegistry {
         registry.register(Arc::new(RgTool::new()));
         registry.register(Arc::new(ShellTool::new()));
 
-        // Categorical tools for long-tail domains
-        registry.register(Arc::new(crate::jobs::JobsTool::unbound()));
-
+        // Categorical web tool (only attached when enabled and compiled with web features).
+        // Supervised `jobs` tool is intentionally omitted here and registered only when a
+        // `JobRuntime` binds to this registry via `JobRuntime::bind`.
         #[cfg(any(feature = "api", feature = "web-scraping"))]
-        registry.register(Arc::new(WebTool::new(embeddings)));
+        if enable_web {
+            registry.register(Arc::new(WebTool::new(embeddings)));
+        }
 
         // Contextual / interactive tools (only attached when active)
         if options.interactive && PromptUserTool::is_interactive_available() {
             registry.register(Arc::new(PromptUserTool::new()));
         }
-        if !skills_dirs.is_empty() {
+        if !skills_dirs.is_empty()
+            && !crate::agent::skills::SkillScanner::new(skills_dirs.clone())
+                .scan()
+                .is_empty()
+        {
             registry.register(Arc::new(ActivateSkillTool::new(skills_dirs)));
         }
         if let Some(provider) = code_model_provider {
@@ -271,6 +298,11 @@ impl ToolRegistry {
     pub fn register(&self, tool: Arc<dyn Tool>) {
         let name = tool.name().to_string();
         self.tools.lock().unwrap().insert(name, tool);
+    }
+
+    /// Remove a tool from the registry by name, returning it if present.
+    pub fn unregister(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.tools.lock().unwrap().remove(name)
     }
 
     /// Get a tool by name
@@ -531,6 +563,20 @@ impl ToolRegistry {
             })
             .collect()
     }
+
+    /// Convert all tools in the registry to Anthropic Tool format.
+    #[cfg(feature = "anthropic")]
+    pub fn to_anthropic_tools(&self) -> Vec<crate::agent::providers::anthropic::Tool> {
+        let tools = self.tools.lock().unwrap();
+        tools
+            .values()
+            .map(|tool| crate::agent::providers::anthropic::Tool {
+                name: tool.name().to_string(),
+                description: tool.description().to_string(),
+                input_schema: tool.parameters(),
+            })
+            .collect()
+    }
 }
 
 impl Default for ToolRegistry {
@@ -631,20 +677,14 @@ mod tests {
         );
         let names = registry.list();
 
-        // Core flat coding tools + categorical jobs (+ web when feature-enabled)
+        // Core flat coding tools (+ web when feature-enabled); unbound `jobs` and
+        // inactive optional tools (`activate_skill`, `generate_code`, `prompt_user`) are omitted.
         #[cfg(any(feature = "api", feature = "web-scraping"))]
-        assert_eq!(names.len(), 7, "unexpected default tools: {names:?}");
-        #[cfg(not(any(feature = "api", feature = "web-scraping")))]
         assert_eq!(names.len(), 6, "unexpected default tools: {names:?}");
+        #[cfg(not(any(feature = "api", feature = "web-scraping")))]
+        assert_eq!(names.len(), 5, "unexpected default tools: {names:?}");
 
-        for required in [
-            "file_read",
-            "file_write",
-            "file_edit",
-            "rg",
-            "shell",
-            "jobs",
-        ] {
+        for required in ["file_read", "file_write", "file_edit", "rg", "shell"] {
             assert!(
                 registry.has(required),
                 "expected core tool '{required}' in {names:?}"
@@ -657,6 +697,9 @@ mod tests {
         );
 
         for excluded in [
+            "jobs",
+            "activate_skill",
+            "generate_code",
             "bash",
             "grep",
             "search",
@@ -681,8 +724,197 @@ mod tests {
         ] {
             assert!(
                 !registry.has(excluded),
-                "unexpected legacy/redundant tool '{excluded}' in default surface: {names:?}"
+                "unexpected legacy/redundant/inactive tool '{excluded}' in default surface: {names:?}"
             );
         }
+    }
+
+    #[test]
+    fn omits_activate_skill_when_no_skills_discovered_and_includes_when_present() {
+        let empty_dir = tempfile::tempdir().unwrap();
+        let missing_dir = empty_dir.path().join("does-not-exist");
+
+        let empty_registry = ToolRegistry::with_builtin_tools_options(
+            None,
+            None,
+            None,
+            vec![empty_dir.path().to_path_buf(), missing_dir],
+            BuiltinToolsOptions { interactive: false },
+        );
+        assert!(
+            !empty_registry.has("activate_skill"),
+            "activate_skill should be omitted when 0 skills are discovered"
+        );
+        #[cfg(any(feature = "openai", feature = "mlx", feature = "lmstudio"))]
+        assert!(
+            !empty_registry
+                .to_openai_tools()
+                .iter()
+                .any(|t| t.function.name == "activate_skill")
+        );
+
+        let skill_dir = empty_dir.path().join("demo-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: Demo skill\n---\n# Demo\n",
+        )
+        .unwrap();
+
+        let populated_registry = ToolRegistry::with_builtin_tools_options(
+            None,
+            None,
+            None,
+            vec![empty_dir.path().to_path_buf()],
+            BuiltinToolsOptions { interactive: false },
+        );
+        assert!(
+            populated_registry.has("activate_skill"),
+            "activate_skill should be registered when at least one skill is discovered"
+        );
+        #[cfg(any(feature = "openai", feature = "mlx", feature = "lmstudio"))]
+        assert!(
+            populated_registry
+                .to_openai_tools()
+                .iter()
+                .any(|t| t.function.name == "activate_skill")
+        );
+    }
+
+    #[test]
+    fn omits_generate_code_when_unset_and_includes_when_provider_supplied() {
+        let without_code = ToolRegistry::with_builtin_tools_options(
+            None,
+            None,
+            None,
+            Vec::new(),
+            BuiltinToolsOptions { interactive: false },
+        );
+        assert!(!without_code.has("generate_code"));
+        #[cfg(any(feature = "openai", feature = "mlx", feature = "lmstudio"))]
+        assert!(
+            !without_code
+                .to_openai_tools()
+                .iter()
+                .any(|t| t.function.name == "generate_code")
+        );
+
+        let with_code = ToolRegistry::with_builtin_tools_options(
+            None,
+            None,
+            Some(Arc::new(crate::agent::providers::MockProvider::default())),
+            Vec::new(),
+            BuiltinToolsOptions { interactive: false },
+        );
+        assert!(with_code.has("generate_code"));
+        #[cfg(any(feature = "openai", feature = "mlx", feature = "lmstudio"))]
+        assert!(
+            with_code
+                .to_openai_tools()
+                .iter()
+                .any(|t| t.function.name == "generate_code")
+        );
+    }
+
+    #[cfg(any(feature = "api", feature = "web-scraping"))]
+    #[test]
+    fn omits_web_when_disabled_and_includes_when_enabled() {
+        let offline = ToolRegistry::with_builtin_tools_with_web(
+            None,
+            None,
+            None,
+            Vec::new(),
+            BuiltinToolsOptions { interactive: false },
+            false,
+        );
+        assert!(
+            !offline.has("web"),
+            "web tool should be omitted when disabled"
+        );
+        #[cfg(any(feature = "openai", feature = "mlx", feature = "lmstudio"))]
+        assert!(
+            !offline
+                .to_openai_tools()
+                .iter()
+                .any(|t| t.function.name == "web")
+        );
+
+        let online = ToolRegistry::with_builtin_tools_with_web(
+            None,
+            None,
+            None,
+            Vec::new(),
+            BuiltinToolsOptions { interactive: false },
+            true,
+        );
+        assert!(online.has("web"), "web tool should be present when enabled");
+        #[cfg(any(feature = "openai", feature = "mlx", feature = "lmstudio"))]
+        assert!(
+            online
+                .to_openai_tools()
+                .iter()
+                .any(|t| t.function.name == "web")
+        );
+
+        assert!(online.unregister("web").is_some());
+        assert!(!online.has("web"));
+    }
+
+    #[test]
+    fn omits_jobs_until_bound_by_job_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let persistence = Persistence::new(dir.path().join("jobs.duckdb")).unwrap();
+        let tools = Arc::new(ToolRegistry::with_builtin_tools_options(
+            Some(Arc::new(persistence.clone())),
+            None,
+            None,
+            Vec::new(),
+            BuiltinToolsOptions { interactive: false },
+        ));
+        assert!(
+            !tools.has("jobs"),
+            "jobs should be omitted when no JobRuntime is bound"
+        );
+        #[cfg(any(feature = "openai", feature = "mlx", feature = "lmstudio"))]
+        assert!(
+            !tools
+                .to_openai_tools()
+                .iter()
+                .any(|t| t.function.name == "jobs")
+        );
+
+        let runtime = crate::jobs::JobRuntime::with_working_root(
+            persistence.clone(),
+            dir.path().to_path_buf(),
+            dir.path().join("jobs"),
+        )
+        .unwrap();
+        let services = Arc::new(crate::jobs::ParentServices {
+            config: crate::config::AppConfig::default(),
+            profile: crate::config::AgentProfile::default(),
+            agent_name: "parent".into(),
+            session_id: "session-jobs-test".into(),
+            provider: Arc::new(crate::agent::providers::MockProvider::default()),
+            persistence,
+            effort: std::sync::RwLock::new(None),
+            tools: tools.clone(),
+            policy: std::sync::RwLock::new(Arc::new(crate::policy::PolicyEngine::new())),
+            approval_override: std::sync::RwLock::new(None),
+            approval_sender: std::sync::RwLock::new(None),
+            event_sender: std::sync::RwLock::new(None),
+        });
+        runtime.bind(services).unwrap();
+
+        assert!(
+            tools.has("jobs"),
+            "jobs should be registered once JobRuntime binds"
+        );
+        #[cfg(any(feature = "openai", feature = "mlx", feature = "lmstudio"))]
+        assert!(
+            tools
+                .to_openai_tools()
+                .iter()
+                .any(|t| t.function.name == "jobs")
+        );
     }
 }

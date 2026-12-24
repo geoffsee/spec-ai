@@ -236,6 +236,23 @@ pub trait ModelProvider: Send + Sync {
     fn has_native_tools(&self) -> bool {
         false
     }
+
+    /// Return a cloned provider configured with `registry`'s native tool
+    /// definitions, leaving `self` unchanged so shared `Arc<dyn ModelProvider>`
+    /// instances never overwrite another agent's advertised schemas.
+    ///
+    /// Providers that do not snapshot native tool schemas return `None`.
+    fn with_synced_tools(
+        &self,
+        _registry: &crate::tools::ToolRegistry,
+    ) -> Option<std::sync::Arc<dyn ModelProvider>> {
+        None
+    }
+
+    /// Names of native tool definitions currently configured on this provider.
+    fn native_tool_names(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Generate a complete, tool-capable response while delivering optional text deltas.
     /// Providers without tool-capable streaming retain their normal generation path.
     async fn generate_with_deltas(

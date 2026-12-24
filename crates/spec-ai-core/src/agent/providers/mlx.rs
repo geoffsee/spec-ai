@@ -136,6 +136,21 @@ impl ModelProvider for MLXProvider {
     fn has_native_tools(&self) -> bool {
         self.tools.as_ref().is_some_and(|t| !t.is_empty())
     }
+    fn with_synced_tools(
+        &self,
+        registry: &crate::tools::ToolRegistry,
+    ) -> Option<std::sync::Arc<dyn ModelProvider>> {
+        self.tools.as_ref()?;
+        Some(std::sync::Arc::new(
+            self.clone().with_tools(registry.to_openai_tools()),
+        ))
+    }
+    fn native_tool_names(&self) -> Vec<String> {
+        self.tools
+            .as_ref()
+            .map(|tools| tools.iter().map(|t| t.function.name.clone()).collect())
+            .unwrap_or_default()
+    }
     fn model_name(&self) -> Option<String> {
         Some(self.model.clone())
     }

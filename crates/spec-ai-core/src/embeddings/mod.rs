@@ -5,12 +5,12 @@ use crate::agent::factory::resolve_api_key;
 use crate::config::{AppConfig, EmbeddingsConfig};
 use anyhow::{Context, Result, anyhow};
 use async_openai::{
-    Client as OpenAIClient,
     config::{Config as _, OpenAIConfig},
-    error::OpenAIError,
+    error::WrappedError,
     types::embeddings::{CreateEmbeddingRequestArgs, CreateEmbeddingResponse},
 };
 use async_trait::async_trait;
+use reqwest_openai::StatusCode;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -203,26 +203,30 @@ fn extract_host_lowercase(raw: &str) -> Option<String> {
     }
 }
 
-fn is_unsupported_embeddings_error(err: &OpenAIError) -> bool {
-    match err {
-        OpenAIError::ApiError(resp) => matches!(resp.status_code.as_u16(), 404 | 405 | 501),
-        OpenAIError::JSONDeserialize(_, body) => {
-            let lower = body.to_ascii_lowercase();
-            lower.contains("404")
-                || lower.contains("not found")
-                || lower.contains("405")
-                || lower.contains("method not allowed")
-                || lower.contains("501")
-                || lower.contains("not implemented")
+fn is_unsupported_embeddings_response(status: StatusCode, body: &[u8]) -> bool {
+    match status {
+        StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => true,
+        StatusCode::NOT_FOUND => {
+            if let Ok(wrapped) = serde_json::from_slice::<WrappedError>(body)
+                && wrapped
+                    .error
+                    .code
+                    .as_deref()
+                    .is_some_and(|code| code.eq_ignore_ascii_case("model_not_found"))
+            {
+                return false;
+            }
+            true
         },
         _ => false,
     }
 }
 
-/// Default service implementation that uses the async-openai client.
+/// Default service implementation that calls an OpenAI-compatible `/embeddings` endpoint.
 #[derive(Clone)]
 pub struct OpenAIEmbeddingsService {
-    client: OpenAIClient<OpenAIConfig>,
+    http_client: reqwest_openai::Client,
+    config: OpenAIConfig,
     provider_label: String,
     api_base: String,
     unsupported: Arc<AtomicBool>,
@@ -260,7 +264,8 @@ impl OpenAIEmbeddingsService {
         let api_base = config.api_base().to_string();
         let known_unsupported = is_known_unsupported_embeddings_base_url(&api_base);
         Self {
-            client: OpenAIClient::with_config(config),
+            http_client: reqwest_openai::Client::new(),
+            config,
             provider_label: provider_label.into(),
             api_base,
             unsupported: Arc::new(AtomicBool::new(known_unsupported)),
@@ -313,20 +318,45 @@ impl EmbeddingsService for OpenAIEmbeddingsService {
             .build()
             .context("Failed to build embedding request")?;
 
-        let response: CreateEmbeddingResponse = match self.client.embeddings().create(request).await
-        {
-            Ok(resp) => resp,
-            Err(err) => {
-                if is_unsupported_embeddings_error(&err) {
-                    self.unsupported.store(true, Ordering::Release);
-                    self.log_unsupported_once(&err.to_string());
-                    return Err(anyhow!(err)).context(
-                            "OpenAI embeddings endpoint does not support /embeddings; disabling further remote requests",
-                        );
-                }
-                return Err(err).context("OpenAI embeddings request failed");
-            },
-        };
+        let url = self.config.url("/embeddings");
+        let query = self.config.query();
+        let http_response = self
+            .http_client
+            .post(url)
+            .headers(self.config.headers())
+            .query(&query)
+            .json(&request)
+            .send()
+            .await
+            .context("OpenAI embeddings request failed")?;
+
+        let status = http_response.status();
+        let bytes = http_response
+            .bytes()
+            .await
+            .context("Failed to read OpenAI embeddings response body")?;
+
+        if !status.is_success() {
+            let detail = serde_json::from_slice::<WrappedError>(&bytes)
+                .map(|wrapped| wrapped.error.to_string())
+                .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).trim().to_string());
+
+            if is_unsupported_embeddings_response(status, &bytes) {
+                self.unsupported.store(true, Ordering::Release);
+                let reason = format!("{status}: {detail}");
+                self.log_unsupported_once(&reason);
+                return Err(anyhow!(
+                    "OpenAI embeddings endpoint does not support /embeddings ({reason}); disabling further remote requests"
+                ));
+            }
+
+            return Err(anyhow!(
+                "OpenAI embeddings request failed ({status}): {detail}"
+            ));
+        }
+
+        let response: CreateEmbeddingResponse = serde_json::from_slice(&bytes)
+            .context("Failed to deserialize OpenAI embeddings response")?;
 
         let embeddings = response
             .data
@@ -1039,6 +1069,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn openai_service_does_not_circuit_break_on_http_404_model_not_found() {
+        let (base_url, hits) = spawn_mock_embeddings_server(
+            "404 Not Found",
+            "application/json",
+            r#"{"error":{"message":"The model `missing-embed` does not exist","type":"invalid_request_error","code":"model_not_found"}}"#,
+        )
+        .await;
+
+        let cfg = OpenAIConfig::new()
+            .with_api_base(base_url)
+            .with_api_key("test-key");
+        let service = Arc::new(OpenAIEmbeddingsService::with_config(cfg));
+        let client = EmbeddingsClient::with_service("missing-embed", service.clone());
+
+        let err = client
+            .embed("first turn")
+            .await
+            .expect_err("model_not_found should return an error");
+        assert!(err.to_string().contains("missing-embed"));
+        assert!(!service.is_unsupported());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Endpoint must remain enabled for subsequent calls.
+        assert!(client.embed("second turn").await.is_err());
+        assert!(!service.is_unsupported());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn openai_service_does_not_circuit_break_on_http_400_with_status_like_substring() {
+        let (base_url, hits) = spawn_mock_embeddings_server(
+            "400 Bad Request",
+            "text/plain",
+            "Input exceeds 405 tokens",
+        )
+        .await;
+
+        let cfg = OpenAIConfig::new()
+            .with_api_base(base_url)
+            .with_api_key("test-key");
+        let service = Arc::new(OpenAIEmbeddingsService::with_config(cfg));
+        let client = EmbeddingsClient::with_service("text-embedding-3-small", service.clone());
+
+        let err = client
+            .embed("too long input")
+            .await
+            .expect_err("HTTP 400 should return an error");
+        assert!(err.to_string().contains("Input exceeds 405 tokens"));
+        assert!(!service.is_unsupported());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Must NOT trip the circuit breaker despite "405" in the plain-text body.
+        assert!(client.embed("retry").await.is_err());
+        assert!(!service.is_unsupported());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn openai_service_does_not_circuit_break_on_transient_500() {
         let (base_url, hits) = spawn_mock_embeddings_server(
             "500 Internal Server Error",
@@ -1055,11 +1143,10 @@ mod tests {
 
         assert!(client.embed("first").await.is_err());
         assert!(!service.is_unsupported());
-        let hits_after_first = hits.load(Ordering::SeqCst);
-        assert!(hits_after_first >= 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         assert!(client.embed("second").await.is_err());
         assert!(!service.is_unsupported());
-        assert!(hits.load(Ordering::SeqCst) > hits_after_first);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

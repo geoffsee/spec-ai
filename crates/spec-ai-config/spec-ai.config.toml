@@ -50,9 +50,9 @@ level = "info"
 # Recursion and cost safety configuration
 [safety]
 enabled = true
-max_model_calls_per_run = 6
-max_tool_calls_per_run = 12
-max_tool_loop_iterations = 5
+max_model_calls_per_run = 32
+max_tool_calls_per_run = 64
+max_tool_loop_iterations = 25
 max_repeated_tool_calls = 3
 max_total_tokens_per_run = 50000
 max_output_tokens_per_call = 4096
@@ -141,10 +141,7 @@ a knowledge graph to track context and relationships."""
 
 # These tools are unavailable to this agent. Use [approval] for prompting behavior.
 denied_tools = [
-    "audio_transcribe",
-    "bash",
-    "file_write",
-    "shell"
+    "audio_transcribe"
 ]
 
 # Temperature for main model responses

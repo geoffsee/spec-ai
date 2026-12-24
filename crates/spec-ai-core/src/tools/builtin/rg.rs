@@ -102,7 +102,8 @@ impl RgTool {
 
     fn resolve_path(&self, override_path: &Option<String>) -> PathBuf {
         override_path
-            .as_ref()
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| self.root.clone())
     }
@@ -210,7 +211,7 @@ impl Tool for RgTool {
     }
 
     fn description(&self) -> &str {
-        "Search for patterns in files or list matching file paths (files=true) using ripgrep (rg), with automatic fallback to built-in search if 'rg' is not installed. Returns matching lines with file paths and line numbers, or matching file paths when files=true."
+        "Search files with ripgrep or list files (files=true). Returns path:line:match."
     }
 
     fn parameters(&self) -> Value {
@@ -219,70 +220,63 @@ impl Tool for RgTool {
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "Non-empty pattern to search for (regex by default, or literal if fixed_strings=true). Required unless files=true."
+                    "description": "Regex (or literal with fixed_strings). Required unless files=true."
                 },
                 "files": {
                     "type": "boolean",
-                    "description": "List matching file paths only (rg --files) without searching file contents; supports path, glob, type, hidden, and no_ignore filters.",
-                    "default": false
+                    "description": "List matching file paths only."
                 },
                 "path": {
                     "type": "string",
-                    "description": "File or directory to search in (defaults to current workspace)"
+                    "description": "File or dir (default: workspace root)."
                 },
                 "glob": {
                     "type": "string",
-                    "description": "Glob pattern to filter files (e.g., '*.rs', '*.{js,ts}')"
+                    "description": "Glob filter (e.g. '*.rs')."
                 },
                 "type": {
                     "type": "string",
-                    "description": "File type to search (e.g., 'rust', 'py', 'js', 'ts'). Use 'rg --type-list' to see all types."
+                    "description": "File type (e.g. 'rust', 'py', 'ts')."
                 },
                 "case_insensitive": {
                     "type": "boolean",
-                    "description": "Case insensitive search (-i)",
-                    "default": false
+                    "description": "Ignore case (-i)."
                 },
                 "word_regexp": {
                     "type": "boolean",
-                    "description": "Match whole words only (-w)",
-                    "default": false
+                    "description": "Whole words (-w)."
                 },
                 "fixed_strings": {
                     "type": "boolean",
-                    "description": "Treat pattern as literal string, not regex (-F)",
-                    "default": false
+                    "description": "Literal match (-F)."
                 },
                 "context": {
                     "type": "integer",
-                    "description": "Lines of context before and after each match (-C)"
+                    "description": "Context lines (-C)."
                 },
                 "before_context": {
                     "type": "integer",
-                    "description": "Lines of context before each match (-B)"
+                    "description": "Lines before (-B)."
                 },
                 "after_context": {
                     "type": "integer",
-                    "description": "Lines of context after each match (-A)"
+                    "description": "Lines after (-A)."
                 },
                 "max_count": {
                     "type": "integer",
-                    "description": "Maximum matches per file (-m)"
+                    "description": "Max matches/file (-m)."
                 },
                 "hidden": {
                     "type": "boolean",
-                    "description": "Search hidden files and directories (--hidden)",
-                    "default": false
+                    "description": "Include hidden files."
                 },
                 "no_ignore": {
                     "type": "boolean",
-                    "description": "Don't respect .gitignore and other ignore files (--no-ignore)",
-                    "default": false
+                    "description": "Ignore .gitignore."
                 },
                 "multiline": {
                     "type": "boolean",
-                    "description": "Enable multiline matching (-U)",
-                    "default": false
+                    "description": "Multiline (-U)."
                 }
             }
         })
@@ -950,5 +944,89 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("files: true"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_empty_and_whitespace_path_defaults_to_workspace_root() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("sample.rs"), "pub fn needle() {}\n").unwrap();
+
+        let tool = RgTool::new().with_root(dir.path());
+        assert_eq!(tool.resolve_path(&None), dir.path());
+        assert_eq!(tool.resolve_path(&Some(String::new())), dir.path());
+        assert_eq!(tool.resolve_path(&Some("   ".to_string())), dir.path());
+        assert_eq!(tool.resolve_path(&Some("\t\n ".to_string())), dir.path());
+        assert_eq!(
+            tool.resolve_path(&Some("src/lib.rs".to_string())),
+            PathBuf::from("src/lib.rs")
+        );
+
+        for blank_path in ["", "   "] {
+            let res = tool
+                .execute(serde_json::json!({
+                    "pattern": "needle",
+                    "path": blank_path
+                }))
+                .await
+                .unwrap();
+            assert!(res.success, "expected success for path={blank_path:?}");
+            let parsed: Value = serde_json::from_str(&res.output).unwrap();
+            assert_eq!(parsed["match_count"], 1);
+            assert!(
+                parsed["output"]
+                    .as_str()
+                    .unwrap()
+                    .contains("sample.rs:1:pub fn needle() {}")
+            );
+        }
+    }
+
+    #[test]
+    fn test_schema_is_compact_flat_and_preserves_all_parameters() {
+        let tool = RgTool::default();
+        let schema = tool.parameters();
+        assert_eq!(schema["type"], "object");
+        assert!(schema.get("oneOf").is_none());
+        assert!(schema.get("anyOf").is_none());
+        assert!(schema.get("$defs").is_none());
+
+        let props = schema["properties"].as_object().unwrap();
+        for expected in [
+            "pattern",
+            "files",
+            "path",
+            "glob",
+            "type",
+            "case_insensitive",
+            "word_regexp",
+            "fixed_strings",
+            "context",
+            "before_context",
+            "after_context",
+            "max_count",
+            "hidden",
+            "no_ignore",
+            "multiline",
+        ] {
+            assert!(
+                props.contains_key(expected),
+                "missing rg parameter {expected}"
+            );
+        }
+
+        let tool_def = serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": tool.name(),
+                "description": tool.description(),
+                "parameters": schema
+            }
+        });
+        let serialized = serde_json::to_string(&tool_def).unwrap();
+        assert!(
+            serialized.len() <= 1400,
+            "rg tool definition grew too large: {} bytes",
+            serialized.len()
+        );
     }
 }

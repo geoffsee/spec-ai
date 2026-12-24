@@ -34,7 +34,7 @@ pub struct LMStudioProvider {
     /// Optional system message applied to all prompts.
     system_message: Option<String>,
     /// Optional OpenAI tool definitions for native function calling support.
-    tools: Option<Vec<ChatCompletionTool>>,
+    tools: std::sync::Arc<std::sync::RwLock<Option<Vec<ChatCompletionTool>>>>,
 }
 
 impl LMStudioProvider {
@@ -48,7 +48,7 @@ impl LMStudioProvider {
             client: Client::with_config(config),
             model: model.into(),
             system_message: None,
-            tools: None,
+            tools: std::sync::Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -69,7 +69,7 @@ impl LMStudioProvider {
             client: Client::with_config(config),
             model: model.into(),
             system_message: None,
-            tools: None,
+            tools: std::sync::Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -79,7 +79,7 @@ impl LMStudioProvider {
             client: Client::with_config(config),
             model: model.into(),
             system_message: None,
-            tools: None,
+            tools: std::sync::Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -96,9 +96,19 @@ impl LMStudioProvider {
     }
 
     /// Attach OpenAI-native tools for function calling.
-    pub fn with_tools(mut self, tools: Vec<ChatCompletionTool>) -> Self {
-        self.tools = if tools.is_empty() { None } else { Some(tools) };
+    pub fn with_tools(self, tools: Vec<ChatCompletionTool>) -> Self {
+        *self.tools.write().unwrap() = if tools.is_empty() { None } else { Some(tools) };
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tool_names(&self) -> Vec<String> {
+        self.tools
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|tools| tools.iter().map(|t| t.function.name.clone()).collect())
+            .unwrap_or_default()
     }
 
     fn build_messages(&self, prompt: &str) -> Result<Vec<ChatCompletionRequestMessage>> {
@@ -125,7 +135,15 @@ impl LMStudioProvider {
 #[async_trait]
 impl ModelProvider for LMStudioProvider {
     fn has_native_tools(&self) -> bool {
-        self.tools.as_ref().is_some_and(|t| !t.is_empty())
+        self.tools
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|t| !t.is_empty())
+    }
+    fn sync_tools(&self, registry: &crate::tools::ToolRegistry) {
+        let tools = registry.to_openai_tools();
+        *self.tools.write().unwrap() = if tools.is_empty() { None } else { Some(tools) };
     }
     fn model_name(&self) -> Option<String> {
         Some(self.model.clone())
@@ -157,10 +175,9 @@ impl ModelProvider for LMStudioProvider {
             request_builder.stop(stop.clone());
         }
 
-        if let Some(ref tools) = self.tools {
+        if let Some(tools) = self.tools.read().unwrap().clone() {
             let openai_tools: Vec<ChatCompletionTools> = tools
-                .iter()
-                .cloned()
+                .into_iter()
                 .map(ChatCompletionTools::Function)
                 .collect();
             request_builder.tools(openai_tools);

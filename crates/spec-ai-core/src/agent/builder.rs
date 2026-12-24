@@ -268,6 +268,8 @@ impl AgentBuilder {
         let (available_skills, active_skills_dirs) =
             discover_active_skills(self.config.as_ref(), persistence.project_root());
 
+        let active_model_name = self.provider.as_ref().and_then(|p| p.model_name());
+
         // Get or create tool registry (defaults to built-in tools)
         // Create this before the provider so OpenAI can be configured with tools
         let tool_registry = if let Some(registry) = self.tool_registry {
@@ -279,6 +281,7 @@ impl AgentBuilder {
                 &profile,
                 &policy_engine,
                 agent_name.as_deref(),
+                active_model_name.as_deref(),
                 embeddings_client.clone(),
                 active_skills_dirs,
                 self.web_enabled,
@@ -554,18 +557,21 @@ fn is_offline_env() -> bool {
 }
 
 /// Return the configured `code_model` only when it is non-empty and distinct
-/// from the active `model_name`.
-fn resolve_distinct_code_model(model: &ModelConfig) -> Option<&str> {
+/// from the active model name (from a caller-supplied provider when available,
+/// falling back to `config.model.model_name`).
+fn resolve_distinct_code_model<'a>(
+    model: &'a ModelConfig,
+    active_model_name: Option<&str>,
+) -> Option<&'a str> {
     let code_model = model.code_model.as_deref()?.trim();
     if code_model.is_empty() {
         return None;
     }
-    if model
-        .model_name
-        .as_deref()
+    let active = active_model_name
+        .or(model.model_name.as_deref())
         .map(str::trim)
-        .is_some_and(|active| active == code_model)
-    {
+        .filter(|s| !s.is_empty());
+    if active.is_some_and(|active| active == code_model) {
         return None;
     }
     Some(code_model)
@@ -604,14 +610,15 @@ fn build_default_tool_registry(
     profile: &AgentProfile,
     policy_engine: &PolicyEngine,
     agent_name: Option<&str>,
+    active_model_name: Option<&str>,
     embeddings_client: Option<EmbeddingsClient>,
     active_skills_dirs: Vec<std::path::PathBuf>,
     web_enabled_override: Option<bool>,
 ) -> Result<Arc<ToolRegistry>> {
     // Optional dedicated code model provider (exposed via the generate_code tool only when
-    // configured to a distinct model from the active model_name).
+    // configured to a distinct model from the active model name).
     let code_model_provider = config.and_then(|cfg| {
-        let code_model_name = resolve_distinct_code_model(&cfg.model)?;
+        let code_model_name = resolve_distinct_code_model(&cfg.model, active_model_name)?;
         let mut code_config = cfg.model.clone();
         code_config.model_name = Some(code_model_name.to_string());
         code_config.code_model = None;
@@ -969,6 +976,7 @@ mod tests {
             &policy,
             Some("test-agent"),
             None,
+            None,
             Vec::new(),
             Some(true),
         )
@@ -984,6 +992,7 @@ mod tests {
             &profile,
             &policy,
             Some("test-agent"),
+            None,
             None,
             Vec::new(),
             Some(true),
@@ -1003,6 +1012,7 @@ mod tests {
             &policy,
             Some("test-agent"),
             None,
+            None,
             Vec::new(),
             Some(true),
         )
@@ -1011,6 +1021,184 @@ mod tests {
             distinct_registry.has("generate_code"),
             "generate_code should be registered when code_model differs from active model_name"
         );
+    }
+
+    #[test]
+    fn builder_compares_code_model_against_supplied_provider_model_name() {
+        let dir = tempdir().unwrap();
+        let persistence = Persistence::new(dir.path().join("provider-model.duckdb")).unwrap();
+        let profile = create_test_profile();
+        let policy = allow_all_policy();
+
+        // Provider's active model ("mock-model") differs from config.model.model_name ("config-model").
+        let provider = Arc::new(MockProvider::default());
+        let provider_model = provider.model_name();
+        assert_eq!(provider_model.as_deref(), Some("mock-model"));
+
+        // Case 1: code_model matches the supplied provider's active model (even though config.model.model_name differs)
+        // -> generate_code must be omitted.
+        let mut config = create_test_config();
+        config.model.model_name = Some("config-model".to_string());
+        config.model.code_model = Some("mock-model".to_string());
+        let same_as_provider = build_default_tool_registry(
+            &persistence,
+            Some(&config),
+            &profile,
+            &policy,
+            Some("test-agent"),
+            provider_model.as_deref(),
+            None,
+            Vec::new(),
+            Some(true),
+        )
+        .unwrap();
+        assert!(
+            !same_as_provider.has("generate_code"),
+            "generate_code should be omitted when code_model matches supplied provider's model_name"
+        );
+
+        // Case 2: code_model matches config.model.model_name, but differs from the supplied provider's active model
+        // -> generate_code must be registered.
+        config.model.code_model = Some("config-model".to_string());
+        let differs_from_provider = build_default_tool_registry(
+            &persistence,
+            Some(&config),
+            &profile,
+            &policy,
+            Some("test-agent"),
+            provider_model.as_deref(),
+            None,
+            Vec::new(),
+            Some(true),
+        )
+        .unwrap();
+        assert!(
+            differs_from_provider.has("generate_code"),
+            "generate_code should be registered when code_model differs from supplied provider's model_name"
+        );
+    }
+
+    #[cfg(feature = "openai")]
+    #[test]
+    fn configure_jobs_syncs_bound_jobs_tool_to_native_tool_providers() {
+        let dir = tempdir().unwrap();
+        let persistence = Persistence::new(dir.path().join("sync-jobs.duckdb")).unwrap();
+        let config = create_test_config();
+        let profile = create_test_profile();
+
+        let openai = Arc::new(OpenAIProvider::with_api_key("test-key").with_model("gpt-5-mini"));
+        let initial_registry = build_default_tool_registry(
+            &persistence,
+            Some(&config),
+            &profile,
+            &allow_all_policy(),
+            Some("test-agent"),
+            openai.model_name().as_deref(),
+            None,
+            Vec::new(),
+            Some(true),
+        )
+        .unwrap();
+        openai.sync_tools(&initial_registry);
+        assert!(
+            !openai.tool_names().iter().any(|n| n == "jobs"),
+            "jobs should be omitted from OpenAIProvider before configure_jobs: {:?}",
+            openai.tool_names()
+        );
+
+        let mut engine = AgentBuilder::new()
+            .with_profile(profile)
+            .with_config(config.clone())
+            .with_persistence(persistence.clone())
+            .with_provider(openai.clone())
+            .with_tool_registry(initial_registry)
+            .with_engine_type(EngineType::Llm)
+            .build()
+            .unwrap();
+
+        let runtime = crate::jobs::JobRuntime::with_working_root(
+            persistence,
+            dir.path().to_path_buf(),
+            dir.path().join("jobs"),
+        )
+        .unwrap();
+        engine.configure_jobs(config, runtime).unwrap();
+
+        assert!(
+            openai.tool_names().iter().any(|n| n == "jobs"),
+            "jobs should be present on OpenAIProvider after configure_jobs: {:?}",
+            openai.tool_names()
+        );
+
+        #[cfg(feature = "mlx")]
+        {
+            let mlx = Arc::new(MLXProvider::new("mlx-test"));
+            let mlx_registry = Arc::new(ToolRegistry::with_builtin_tools_options(
+                None,
+                None,
+                None,
+                Vec::new(),
+                crate::tools::BuiltinToolsOptions { interactive: false },
+            ));
+            mlx.sync_tools(&mlx_registry);
+            assert!(!mlx.tool_names().iter().any(|n| n == "jobs"));
+            let dir2 = tempdir().unwrap();
+            let p2 = Persistence::new(dir2.path().join("mlx.duckdb")).unwrap();
+            let mut mlx_engine = AgentBuilder::new()
+                .with_profile(create_test_profile())
+                .with_config(create_test_config())
+                .with_persistence(p2.clone())
+                .with_provider(mlx.clone())
+                .with_tool_registry(mlx_registry)
+                .with_engine_type(EngineType::Llm)
+                .build()
+                .unwrap();
+            let rt2 = crate::jobs::JobRuntime::with_working_root(
+                p2,
+                dir2.path().to_path_buf(),
+                dir2.path().join("jobs"),
+            )
+            .unwrap();
+            mlx_engine
+                .configure_jobs(create_test_config(), rt2)
+                .unwrap();
+            assert!(mlx.tool_names().iter().any(|n| n == "jobs"));
+        }
+
+        #[cfg(feature = "lmstudio")]
+        {
+            let lms = Arc::new(LMStudioProvider::new("lms-test"));
+            let lms_registry = Arc::new(ToolRegistry::with_builtin_tools_options(
+                None,
+                None,
+                None,
+                Vec::new(),
+                crate::tools::BuiltinToolsOptions { interactive: false },
+            ));
+            lms.sync_tools(&lms_registry);
+            assert!(!lms.tool_names().iter().any(|n| n == "jobs"));
+            let dir3 = tempdir().unwrap();
+            let p3 = Persistence::new(dir3.path().join("lms.duckdb")).unwrap();
+            let mut lms_engine = AgentBuilder::new()
+                .with_profile(create_test_profile())
+                .with_config(create_test_config())
+                .with_persistence(p3.clone())
+                .with_provider(lms.clone())
+                .with_tool_registry(lms_registry)
+                .with_engine_type(EngineType::Llm)
+                .build()
+                .unwrap();
+            let rt3 = crate::jobs::JobRuntime::with_working_root(
+                p3,
+                dir3.path().to_path_buf(),
+                dir3.path().join("jobs"),
+            )
+            .unwrap();
+            lms_engine
+                .configure_jobs(create_test_config(), rt3)
+                .unwrap();
+            assert!(lms.tool_names().iter().any(|n| n == "jobs"));
+        }
     }
 
     #[test]
@@ -1038,6 +1226,7 @@ mod tests {
             &policy,
             Some("test-agent"),
             None,
+            None,
             active_dirs,
             Some(true),
         )
@@ -1064,6 +1253,7 @@ mod tests {
             &policy,
             Some("test-agent"),
             None,
+            None,
             disabled_dirs,
             Some(true),
         )
@@ -1081,6 +1271,7 @@ mod tests {
             &profile,
             &policy,
             Some("test-agent"),
+            None,
             None,
             found_dirs,
             Some(true),
@@ -1106,6 +1297,7 @@ mod tests {
             &policy,
             Some("test-agent"),
             None,
+            None,
             Vec::new(),
             Some(true),
         )
@@ -1119,6 +1311,7 @@ mod tests {
             &profile,
             &policy,
             Some("test-agent"),
+            None,
             None,
             Vec::new(),
             Some(false),
@@ -1135,6 +1328,7 @@ mod tests {
             &denied_profile,
             &policy,
             Some("test-agent"),
+            None,
             None,
             Vec::new(),
             Some(true),
@@ -1156,6 +1350,7 @@ mod tests {
             &profile,
             &deny_policy,
             Some("test-agent"),
+            None,
             None,
             Vec::new(),
             Some(true),

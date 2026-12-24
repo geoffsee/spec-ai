@@ -236,6 +236,11 @@ pub trait ModelProvider: Send + Sync {
     fn has_native_tools(&self) -> bool {
         false
     }
+
+    /// Refresh the provider's native tool definitions from `registry`
+    /// (for example after `configure_jobs` binds supervised job tools).
+    /// Providers that do not snapshot native tool schemas ignore this call.
+    fn sync_tools(&self, _registry: &crate::tools::ToolRegistry) {}
     /// Generate a complete, tool-capable response while delivering optional text deltas.
     /// Providers without tool-capable streaming retain their normal generation path.
     async fn generate_with_deltas(

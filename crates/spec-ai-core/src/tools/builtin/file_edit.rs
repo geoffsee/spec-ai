@@ -98,7 +98,7 @@ impl Tool for FileEditTool {
     }
 
     fn description(&self) -> &str {
-        "Edits one or more text files by replacing exact old_string matches with new_string. For a single edit, pass path, old_string, and new_string. To batch multiple edits in one call (same file or multiple files), pass edits: [{old_string, new_string, path?}] with an optional top-level default path. All edits for a file are validated and applied atomically. Read each target file in full with file_read first in this session."
+        "Exact search-and-replace in text files (read with file_read first). Pass path, old_string, new_string for one edit, or edits[] (with optional top-level path) to batch atomically."
     }
 
     fn parameters(&self) -> Value {
@@ -107,54 +107,49 @@ impl Tool for FileEditTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Relative or absolute path of the file to edit (required for single edit; optional default path for items in edits)"
+                    "description": "File path (default for edits[])."
                 },
                 "old_string": {
                     "type": "string",
-                    "description": "Exact text to replace, including whitespace and indentation (single-edit mode)"
+                    "description": "Exact text to replace."
                 },
                 "new_string": {
                     "type": "string",
-                    "description": "Replacement text (single-edit mode)"
+                    "description": "Replacement text."
                 },
                 "expected_replacements": {
                     "type": "integer",
-                    "description": "How many occurrences old_string must match (default 1, single-edit mode)",
-                    "minimum": 1
+                    "description": "Expected match count (default 1)."
                 },
                 "replace_all": {
                     "type": "boolean",
-                    "description": "Replace every occurrence of old_string (single-edit mode)",
-                    "default": false
+                    "description": "Replace all matches."
                 },
                 "edits": {
                     "type": "array",
-                    "description": "Batch of edits to apply atomically per file. Each item replaces old_string with new_string and uses its own path if provided, otherwise the top-level path.",
-                    "minItems": 1,
+                    "description": "Atomic batch of edits.",
                     "items": {
                         "type": "object",
                         "properties": {
                             "path": {
                                 "type": "string",
-                                "description": "Optional file path override for this edit (defaults to top-level path)"
+                                "description": "Path override."
                             },
                             "old_string": {
                                 "type": "string",
-                                "description": "Exact text to replace, including whitespace and indentation"
+                                "description": "Exact text to replace."
                             },
                             "new_string": {
                                 "type": "string",
-                                "description": "Replacement text"
+                                "description": "Replacement text."
                             },
                             "expected_replacements": {
                                 "type": "integer",
-                                "description": "How many occurrences old_string must match (default 1)",
-                                "minimum": 1
+                                "description": "Expected match count."
                             },
                             "replace_all": {
                                 "type": "boolean",
-                                "description": "Replace every occurrence of old_string",
-                                "default": false
+                                "description": "Replace all matches."
                             }
                         },
                         "required": ["old_string", "new_string"]
@@ -1092,14 +1087,52 @@ fn gamma() -> i32 {
         assert_eq!(tool.name(), "file_edit");
         assert!(tool.description().contains("edits"));
         let schema = tool.parameters();
+        assert_eq!(schema["type"], "object");
+        assert!(schema.get("oneOf").is_none());
+        assert!(schema.get("anyOf").is_none());
+        assert!(schema.get("$defs").is_none());
+
         let props = schema["properties"].as_object().unwrap();
-        assert!(props.contains_key("path"));
-        assert!(props.contains_key("old_string"));
-        assert!(props.contains_key("new_string"));
-        assert!(props.contains_key("edits"));
+        for expected in [
+            "path",
+            "old_string",
+            "new_string",
+            "expected_replacements",
+            "replace_all",
+            "edits",
+        ] {
+            assert!(
+                props.contains_key(expected),
+                "missing file_edit parameter {expected}"
+            );
+        }
         let item_props = props["edits"]["items"]["properties"].as_object().unwrap();
-        assert!(item_props.contains_key("path"));
-        assert!(item_props.contains_key("old_string"));
-        assert!(item_props.contains_key("new_string"));
+        for expected in [
+            "path",
+            "old_string",
+            "new_string",
+            "expected_replacements",
+            "replace_all",
+        ] {
+            assert!(
+                item_props.contains_key(expected),
+                "missing file_edit edits[] item parameter {expected}"
+            );
+        }
+
+        let tool_def = serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": tool.name(),
+                "description": tool.description(),
+                "parameters": schema
+            }
+        });
+        let serialized = serde_json::to_string(&tool_def).unwrap();
+        assert!(
+            serialized.len() <= 1250,
+            "file_edit tool definition grew too large: {} bytes",
+            serialized.len()
+        );
     }
 }

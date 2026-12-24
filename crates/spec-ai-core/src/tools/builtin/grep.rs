@@ -111,7 +111,8 @@ impl GrepTool {
 
     fn resolve_path(&self, override_path: &Option<String>) -> PathBuf {
         override_path
-            .as_ref()
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| self.root.clone())
     }
@@ -566,5 +567,34 @@ mod tests {
         let payload: GrepResponse = serde_json::from_str(&result.output).unwrap();
         assert_eq!(payload.total_matches, 5);
         assert!(payload.truncated);
+    }
+
+    #[tokio::test]
+    async fn test_grep_empty_and_whitespace_path_defaults_to_workspace_root() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("sample.rs"), "pub fn needle() {}\n").unwrap();
+
+        let tool = GrepTool::new().with_root(dir.path());
+        assert_eq!(tool.resolve_path(&None), dir.path());
+        assert_eq!(tool.resolve_path(&Some(String::new())), dir.path());
+        assert_eq!(tool.resolve_path(&Some("   ".to_string())), dir.path());
+        assert_eq!(tool.resolve_path(&Some("\t\n ".to_string())), dir.path());
+        assert_eq!(
+            tool.resolve_path(&Some("src/lib.rs".to_string())),
+            PathBuf::from("src/lib.rs")
+        );
+
+        for blank_path in ["", "   "] {
+            let args = serde_json::json!({
+                "pattern": "needle",
+                "path": blank_path,
+                "regex": false
+            });
+            let result = tool.execute(args).await.unwrap();
+            assert!(result.success, "expected success for path={blank_path:?}");
+            let payload: GrepResponse = serde_json::from_str(&result.output).unwrap();
+            assert_eq!(payload.total_matches, 1);
+            assert!(payload.matches[0].file.ends_with("sample.rs"));
+        }
     }
 }

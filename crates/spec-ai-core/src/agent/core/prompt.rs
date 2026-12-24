@@ -97,11 +97,11 @@ impl AgentCore {
                 && self.is_tool_allowed("file_read").await;
             if has_rg && has_file_read {
                 prompt.push_str(
-                    "System: Prefer `rg` (or `rg` with `files: true`) and `file_read` over `shell` for discovery. Avoid blind `shell` guesses—check project config or verify the runner once (e.g., `command -v pytest >/dev/null && pytest || python3 -m unittest discover`) instead of retrying failing commands.\n\n",
+                    "System: Prefer `rg` (or `rg` with `files: true`) and `file_read` over `shell` for discovery. Avoid blind `shell` guesses—check project config or verify the runner once (e.g., `if command -v pytest >/dev/null; then pytest; else python3 -m unittest discover; fi`) instead of retrying failing commands.\n\n",
                 );
             } else {
                 prompt.push_str(
-                    "System: Avoid blind `shell` guesses—check project config or verify the runtime/test runner once (e.g., `command -v pytest >/dev/null && pytest || python3 -m unittest discover`) instead of retrying failing commands.\n\n",
+                    "System: Avoid blind `shell` guesses—check project config or verify the runtime/test runner once (e.g., `if command -v pytest >/dev/null; then pytest; else python3 -m unittest discover; fi`) instead of retrying failing commands.\n\n",
                 );
             }
         }
@@ -276,6 +276,12 @@ mod tests {
         assert!(
             first.contains("Avoid blind `shell` guesses"),
             "expected shell probing guidance: {first}"
+        );
+        assert!(
+            first.contains(
+                "if command -v pytest >/dev/null; then pytest; else python3 -m unittest discover; fi"
+            ),
+            "expected failure-preserving runner check: {first}"
         );
     }
 

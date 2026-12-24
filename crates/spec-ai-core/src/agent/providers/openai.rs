@@ -233,13 +233,21 @@ impl OpenAIProvider {
                 .map(|tool| tool.function.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let has_read_examples = tools
-                .iter()
-                .any(|t| matches!(t.function.name.as_str(), "file_read" | "rg"));
-            let batch_hint = if has_read_examples {
-                "Batch independent read-only tool calls (e.g., multiple file_read or rg calls) in a single turn instead of calling them one per turn. "
-            } else {
-                "Batch independent read-only tool calls in a single turn instead of calling them one per turn. "
+            let has_file_read = tools.iter().any(|t| t.function.name == "file_read");
+            let has_rg = tools.iter().any(|t| t.function.name == "rg");
+            let batch_hint = match (has_file_read, has_rg) {
+                (true, true) => {
+                    "Batch independent read-only tool calls (e.g., multiple file_read or rg calls) in a single turn instead of calling them one per turn. "
+                },
+                (true, false) => {
+                    "Batch independent read-only tool calls (e.g., multiple file_read calls) in a single turn instead of calling them one per turn. "
+                },
+                (false, true) => {
+                    "Batch independent read-only tool calls (e.g., multiple rg calls) in a single turn instead of calling them one per turn. "
+                },
+                (false, false) => {
+                    "Batch independent read-only tool calls in a single turn instead of calling them one per turn. "
+                },
             };
             let message = ChatCompletionRequestSystemMessageArgs::default()
                 .content(format!(
@@ -1055,33 +1063,51 @@ mod tests {
 
     #[test]
     fn tool_instructions_include_read_batching_examples_when_present_and_stay_deterministic() {
-        let config = OpenAIConfig::new().with_api_key("test-only");
-        let provider = OpenAIProvider::with_config(config).with_tools(vec![
+        let make_tool = |name: &str| -> ChatCompletionTool {
             serde_json::from_value(serde_json::json!({
                 "type": "function",
-                "function": {"name": "file_read", "description": "Read a file", "parameters": {"type": "object", "properties": {}}}
+                "function": {"name": name, "description": name, "parameters": {"type": "object", "properties": {}}}
             }))
-            .unwrap(),
-            serde_json::from_value(serde_json::json!({
-                "type": "function",
-                "function": {"name": "rg", "description": "Search files", "parameters": {"type": "object", "properties": {}}}
-            }))
-            .unwrap(),
-        ]);
+            .unwrap()
+        };
+        let system_content = |tool_names: &[&str]| -> String {
+            let config = OpenAIConfig::new().with_api_key("test-only");
+            let provider = OpenAIProvider::with_config(config)
+                .with_tools(tool_names.iter().map(|n| make_tool(n)).collect());
+            let first = provider.build_messages("Inspect repo").unwrap();
+            let second = provider.build_messages("Inspect repo").unwrap();
+            assert_eq!(
+                serde_json::to_string(&first).unwrap(),
+                serde_json::to_string(&second).unwrap(),
+                "tool instructions must be byte-stable for prompt caching"
+            );
+            serde_json::to_value(&first[0]).unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
 
-        let first = provider.build_messages("Inspect repo").unwrap();
-        let second = provider.build_messages("Inspect repo").unwrap();
-        assert_eq!(
-            serde_json::to_string(&first).unwrap(),
-            serde_json::to_string(&second).unwrap(),
-            "tool instructions must be byte-stable for prompt caching"
-        );
+        // Both file_read and rg present
+        let both = system_content(&["file_read", "rg"]);
+        assert!(both.contains("The only available function names are: file_read, rg."));
+        assert!(both.contains("multiple file_read or rg calls"));
 
-        let sys_json = serde_json::to_value(&first[0]).unwrap();
-        let content = sys_json["content"].as_str().unwrap();
-        assert!(content.contains("The only available function names are: file_read, rg."));
-        assert!(content.contains("multiple file_read or rg calls"));
-        assert!(content.contains("single turn"));
+        // Only file_read present: must not mention rg
+        let only_read = system_content(&["file_read"]);
+        assert!(only_read.contains("multiple file_read calls"));
+        assert!(!only_read.contains(" rg "));
+        assert!(!only_read.contains("or rg"));
+
+        // Only rg present: must not mention file_read
+        let only_rg = system_content(&["rg"]);
+        assert!(only_rg.contains("multiple rg calls"));
+        assert!(!only_rg.contains("file_read"));
+
+        // Neither present: generic batching guidance without naming either tool
+        let neither = system_content(&["file_write"]);
+        assert!(neither.contains("Batch independent read-only tool calls in a single turn"));
+        assert!(!neither.contains("file_read"));
+        assert!(!neither.contains(" rg "));
     }
 
     #[tokio::test]

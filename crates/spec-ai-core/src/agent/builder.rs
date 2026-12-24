@@ -1086,31 +1086,34 @@ mod tests {
         let config = create_test_config();
         let profile = create_test_profile();
 
-        let openai = Arc::new(OpenAIProvider::with_api_key("test-key").with_model("gpt-5-mini"));
         let initial_registry = build_default_tool_registry(
             &persistence,
             Some(&config),
             &profile,
             &allow_all_policy(),
             Some("test-agent"),
-            openai.model_name().as_deref(),
+            Some("gpt-5-mini"),
             None,
             Vec::new(),
             Some(true),
         )
         .unwrap();
-        openai.sync_tools(&initial_registry);
+        let openai = Arc::new(
+            OpenAIProvider::with_api_key("test-key")
+                .with_model("gpt-5-mini")
+                .with_tools(initial_registry.to_openai_tools()),
+        );
         assert!(
-            !openai.tool_names().iter().any(|n| n == "jobs"),
+            !openai.native_tool_names().iter().any(|n| n == "jobs"),
             "jobs should be omitted from OpenAIProvider before configure_jobs: {:?}",
-            openai.tool_names()
+            openai.native_tool_names()
         );
 
         let mut engine = AgentBuilder::new()
             .with_profile(profile)
             .with_config(config.clone())
             .with_persistence(persistence.clone())
-            .with_provider(openai.clone())
+            .with_provider(openai)
             .with_tool_registry(initial_registry)
             .with_engine_type(EngineType::Llm)
             .build()
@@ -1124,15 +1127,14 @@ mod tests {
         .unwrap();
         engine.configure_jobs(config, runtime).unwrap();
 
+        let provider_tools = engine.model_provider().unwrap().native_tool_names();
         assert!(
-            openai.tool_names().iter().any(|n| n == "jobs"),
-            "jobs should be present on OpenAIProvider after configure_jobs: {:?}",
-            openai.tool_names()
+            provider_tools.iter().any(|n| n == "jobs"),
+            "jobs should be present on OpenAIProvider after configure_jobs: {provider_tools:?}"
         );
 
         #[cfg(feature = "mlx")]
         {
-            let mlx = Arc::new(MLXProvider::new("mlx-test"));
             let mlx_registry = Arc::new(ToolRegistry::with_builtin_tools_options(
                 None,
                 None,
@@ -1140,15 +1142,16 @@ mod tests {
                 Vec::new(),
                 crate::tools::BuiltinToolsOptions { interactive: false },
             ));
-            mlx.sync_tools(&mlx_registry);
-            assert!(!mlx.tool_names().iter().any(|n| n == "jobs"));
+            let mlx =
+                Arc::new(MLXProvider::new("mlx-test").with_tools(mlx_registry.to_openai_tools()));
+            assert!(!mlx.native_tool_names().iter().any(|n| n == "jobs"));
             let dir2 = tempdir().unwrap();
             let p2 = Persistence::new(dir2.path().join("mlx.duckdb")).unwrap();
             let mut mlx_engine = AgentBuilder::new()
                 .with_profile(create_test_profile())
                 .with_config(create_test_config())
                 .with_persistence(p2.clone())
-                .with_provider(mlx.clone())
+                .with_provider(mlx)
                 .with_tool_registry(mlx_registry)
                 .with_engine_type(EngineType::Llm)
                 .build()
@@ -1162,12 +1165,18 @@ mod tests {
             mlx_engine
                 .configure_jobs(create_test_config(), rt2)
                 .unwrap();
-            assert!(mlx.tool_names().iter().any(|n| n == "jobs"));
+            assert!(
+                mlx_engine
+                    .model_provider()
+                    .unwrap()
+                    .native_tool_names()
+                    .iter()
+                    .any(|n| n == "jobs")
+            );
         }
 
         #[cfg(feature = "lmstudio")]
         {
-            let lms = Arc::new(LMStudioProvider::new("lms-test"));
             let lms_registry = Arc::new(ToolRegistry::with_builtin_tools_options(
                 None,
                 None,
@@ -1175,15 +1184,17 @@ mod tests {
                 Vec::new(),
                 crate::tools::BuiltinToolsOptions { interactive: false },
             ));
-            lms.sync_tools(&lms_registry);
-            assert!(!lms.tool_names().iter().any(|n| n == "jobs"));
+            let lms = Arc::new(
+                LMStudioProvider::new("lms-test").with_tools(lms_registry.to_openai_tools()),
+            );
+            assert!(!lms.native_tool_names().iter().any(|n| n == "jobs"));
             let dir3 = tempdir().unwrap();
             let p3 = Persistence::new(dir3.path().join("lms.duckdb")).unwrap();
             let mut lms_engine = AgentBuilder::new()
                 .with_profile(create_test_profile())
                 .with_config(create_test_config())
                 .with_persistence(p3.clone())
-                .with_provider(lms.clone())
+                .with_provider(lms)
                 .with_tool_registry(lms_registry)
                 .with_engine_type(EngineType::Llm)
                 .build()
@@ -1197,8 +1208,85 @@ mod tests {
             lms_engine
                 .configure_jobs(create_test_config(), rt3)
                 .unwrap();
-            assert!(lms.tool_names().iter().any(|n| n == "jobs"));
+            assert!(
+                lms_engine
+                    .model_provider()
+                    .unwrap()
+                    .native_tool_names()
+                    .iter()
+                    .any(|n| n == "jobs")
+            );
         }
+    }
+
+    #[cfg(feature = "openai")]
+    #[test]
+    fn shared_provider_configure_jobs_does_not_leak_schemas_across_agents() {
+        let dir = tempdir().unwrap();
+        let persistence_a = Persistence::new(dir.path().join("agent-a.duckdb")).unwrap();
+        let persistence_b = Persistence::new(dir.path().join("agent-b.duckdb")).unwrap();
+        let config = create_test_config();
+
+        let base_builtin = ToolRegistry::with_builtin_tools_options(
+            None,
+            None,
+            None,
+            Vec::new(),
+            crate::tools::BuiltinToolsOptions { interactive: false },
+        );
+        let registry_a = Arc::new(base_builtin.restricted_to(&["file_read"]));
+        let registry_b = Arc::new(base_builtin.restricted_to(&["file_read", "shell"]));
+
+        // One shared provider handle passed to both agents via with_provider.
+        let shared_provider: Arc<dyn ModelProvider> = Arc::new(
+            OpenAIProvider::with_api_key("test-key")
+                .with_model("gpt-5-mini")
+                .with_tools(registry_a.to_openai_tools()),
+        );
+
+        let agent_a = AgentBuilder::new()
+            .with_profile(create_test_profile())
+            .with_config(config.clone())
+            .with_persistence(persistence_a)
+            .with_provider(shared_provider.clone())
+            .with_tool_registry(registry_a)
+            .with_engine_type(EngineType::Llm)
+            .build()
+            .unwrap();
+
+        let mut agent_b = AgentBuilder::new()
+            .with_profile(create_test_profile())
+            .with_config(config.clone())
+            .with_persistence(persistence_b.clone())
+            .with_provider(shared_provider.clone())
+            .with_tool_registry(registry_b)
+            .with_engine_type(EngineType::Llm)
+            .build()
+            .unwrap();
+
+        // Agent B binds jobs; this must NOT mutate the shared provider used by Agent A.
+        let runtime_b = crate::jobs::JobRuntime::with_working_root(
+            persistence_b,
+            dir.path().to_path_buf(),
+            dir.path().join("jobs-b"),
+        )
+        .unwrap();
+        agent_b.configure_jobs(config, runtime_b).unwrap();
+
+        let tools_a = agent_a.model_provider().unwrap().native_tool_names();
+        assert_eq!(
+            tools_a,
+            vec!["file_read".to_string()],
+            "Agent A's advertised tools must remain isolated after Agent B calls configure_jobs"
+        );
+
+        let tools_b = agent_b.model_provider().unwrap().native_tool_names();
+        assert!(
+            tools_b.iter().any(|n| n == "file_read")
+                && tools_b.iter().any(|n| n == "shell")
+                && tools_b.iter().any(|n| n == "jobs"),
+            "Agent B should advertise its own tools plus bound jobs: {tools_b:?}"
+        );
     }
 
     #[test]

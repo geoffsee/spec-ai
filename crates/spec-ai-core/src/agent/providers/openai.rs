@@ -68,8 +68,8 @@ pub struct OpenAIProvider {
     model: String,
     /// Optional system message for all requests
     system_message: Option<String>,
-    /// Optional tools available for function calling (shared so late-bound tools like `jobs` can sync)
-    tools: std::sync::Arc<std::sync::RwLock<Option<Vec<ChatCompletionTool>>>>,
+    /// Optional tools available for function calling
+    tools: Option<Vec<ChatCompletionTool>>,
     /// Send `reasoning_effort` regardless of model name (for OpenAI-compatible endpoints)
     force_reasoning_effort: bool,
 }
@@ -84,7 +84,7 @@ impl OpenAIProvider {
             client: Client::new(),
             model: "gpt-5-mini".to_string(),
             system_message: None,
-            tools: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            tools: None,
             force_reasoning_effort: false,
         }
     }
@@ -107,7 +107,7 @@ impl OpenAIProvider {
             client: Client::with_config(config),
             model: "gpt-5-mini".to_string(),
             system_message: None,
-            tools: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            tools: None,
             force_reasoning_effort: false,
         }
     }
@@ -118,7 +118,7 @@ impl OpenAIProvider {
             client: Client::with_config(config),
             model: "gpt-5-mini".to_string(),
             system_message: None,
-            tools: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            tools: None,
             force_reasoning_effort: false,
         }
     }
@@ -142,23 +142,9 @@ impl OpenAIProvider {
     }
 
     /// Set tools available for function calling
-    pub fn with_tools(self, tools: Vec<ChatCompletionTool>) -> Self {
-        *self.tools.write().unwrap() = if tools.is_empty() { None } else { Some(tools) };
+    pub fn with_tools(mut self, tools: Vec<ChatCompletionTool>) -> Self {
+        self.tools = if tools.is_empty() { None } else { Some(tools) };
         self
-    }
-
-    fn current_tools(&self) -> Option<Vec<ChatCompletionTool>> {
-        self.tools.read().unwrap().clone()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn tool_names(&self) -> Vec<String> {
-        self.tools
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|tools| tools.iter().map(|t| t.function.name.clone()).collect())
-            .unwrap_or_default()
     }
 
     fn supports_effort(model: &str) -> bool {
@@ -241,7 +227,7 @@ impl OpenAIProvider {
         &self,
         messages: &mut Vec<ChatCompletionRequestMessage>,
     ) -> Result<()> {
-        if let Some(tools) = self.current_tools() {
+        if let Some(tools) = &self.tools {
             let names = tools
                 .iter()
                 .map(|tool| tool.function.name.as_str())
@@ -349,15 +335,21 @@ impl ModelProvider for OpenAIProvider {
         true
     }
     fn has_native_tools(&self) -> bool {
-        self.tools
-            .read()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|t| !t.is_empty())
+        self.tools.as_ref().is_some_and(|t| !t.is_empty())
     }
-    fn sync_tools(&self, registry: &crate::tools::ToolRegistry) {
-        let tools = registry.to_openai_tools();
-        *self.tools.write().unwrap() = if tools.is_empty() { None } else { Some(tools) };
+    fn with_synced_tools(
+        &self,
+        registry: &crate::tools::ToolRegistry,
+    ) -> Option<std::sync::Arc<dyn ModelProvider>> {
+        Some(std::sync::Arc::new(
+            self.clone().with_tools(registry.to_openai_tools()),
+        ))
+    }
+    fn native_tool_names(&self) -> Vec<String> {
+        self.tools
+            .as_ref()
+            .map(|tools| tools.iter().map(|t| t.function.name.clone()).collect())
+            .unwrap_or_default()
     }
     fn model_name(&self) -> Option<String> {
         Some(self.model.clone())
@@ -392,10 +384,11 @@ impl ModelProvider for OpenAIProvider {
                 include_obfuscation: None,
             });
         self.apply_generation_config(&mut builder, config);
-        if let Some(tools) = self.current_tools() {
+        if let Some(tools) = &self.tools {
             builder.tools(
                 tools
-                    .into_iter()
+                    .iter()
+                    .cloned()
                     .map(ChatCompletionTools::Function)
                     .collect::<Vec<_>>(),
             );
@@ -502,9 +495,10 @@ impl ModelProvider for OpenAIProvider {
         self.apply_generation_config(&mut request_builder, config);
 
         // Add tools to the request if available (native function calling)
-        if let Some(tools) = self.current_tools() {
+        if let Some(ref tools) = self.tools {
             let openai_tools: Vec<ChatCompletionTools> = tools
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(ChatCompletionTools::Function)
                 .collect();
             request_builder.tools(openai_tools);
@@ -705,9 +699,10 @@ impl ModelProvider for OpenAIProvider {
 
         self.apply_generation_config(&mut request_builder, config);
 
-        if let Some(tools) = self.current_tools() {
+        if let Some(ref tools) = self.tools {
             let openai_tools: Vec<ChatCompletionTools> = tools
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(ChatCompletionTools::Function)
                 .collect();
             request_builder.tools(openai_tools);
@@ -804,9 +799,10 @@ impl ModelProvider for OpenAIProvider {
 
         self.apply_generation_config(&mut request_builder, config);
 
-        if let Some(tools) = self.current_tools() {
+        if let Some(ref tools) = self.tools {
             let openai_tools: Vec<ChatCompletionTools> = tools
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(ChatCompletionTools::Function)
                 .collect();
             request_builder.tools(openai_tools);

@@ -521,7 +521,9 @@ impl AgentCore {
             event_sender: std::sync::RwLock::new(self.event_sender.clone()),
         });
         runtime.bind(services.clone())?;
-        self.provider.sync_tools(&self.tool_registry);
+        if let Some(updated_provider) = self.provider.with_synced_tools(&self.tool_registry) {
+            self.provider = updated_provider;
+        }
         runtime.set_session_working_dir(&self.session_id, self.working_dir.clone());
         self.job_services = Some(services);
         self.job_runtime = Some(runtime);

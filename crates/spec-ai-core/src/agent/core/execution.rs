@@ -2264,4 +2264,182 @@ mod retry_guard_tests {
         assert!(guard.check_blocked("search", &queries[0]).is_none());
         assert!(guard.check_blocked("search", &queries[1]).is_none());
     }
+
+    struct MultiToolBatchProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        captured_prompts: std::sync::Mutex<Vec<String>>,
+        batch: Vec<ToolCall>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for MultiToolBatchProvider {
+        async fn generate(
+            &self,
+            prompt: &str,
+            _config: &GenerationConfig,
+        ) -> Result<crate::agent::model::ModelResponse> {
+            self.captured_prompts
+                .lock()
+                .unwrap()
+                .push(prompt.to_string());
+            let step = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if step == 0 {
+                Ok(crate::agent::model::ModelResponse {
+                    content: String::new(),
+                    model: "batch-test".to_string(),
+                    usage: None,
+                    reasoning: None,
+                    finish_reason: Some("tool_calls".to_string()),
+                    tool_calls: Some(self.batch.clone()),
+                })
+            } else {
+                Ok(crate::agent::model::ModelResponse {
+                    content: "All batched reads processed.".to_string(),
+                    model: "batch-test".to_string(),
+                    usage: None,
+                    reasoning: None,
+                    finish_reason: Some("stop".to_string()),
+                    tool_calls: None,
+                })
+            }
+        }
+
+        async fn stream(
+            &self,
+            _prompt: &str,
+            _config: &GenerationConfig,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<ModelStreamItem>> + Send>>> {
+            anyhow::bail!("not used")
+        }
+
+        fn metadata(&self) -> crate::agent::model::ProviderMetadata {
+            crate::agent::model::ProviderMetadata {
+                name: "batch-test".to_string(),
+                supported_models: vec!["batch-test".to_string()],
+                supports_streaming: false,
+            }
+        }
+
+        fn kind(&self) -> crate::agent::model::ProviderKind {
+            crate::agent::model::ProviderKind::Mock
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_tool_call_turn_executes_all_calls_and_preserves_transcript_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_a = dir.path().join("alpha.txt");
+        let file_b = dir.path().join("beta.txt");
+        let missing = dir.path().join("missing.txt");
+        std::fs::write(&file_a, "ALPHA_CONTENT_123").unwrap();
+        std::fs::write(&file_b, "BETA_CONTENT_456").unwrap();
+
+        let batch = vec![
+            ToolCall {
+                id: "call_1".to_string(),
+                function_name: "file_read".to_string(),
+                arguments: json!({"path": file_a.to_string_lossy()}),
+            },
+            ToolCall {
+                id: "call_2".to_string(),
+                function_name: "file_read".to_string(),
+                arguments: json!({"path": file_b.to_string_lossy()}),
+            },
+            ToolCall {
+                id: "call_3".to_string(),
+                function_name: "file_read".to_string(),
+                arguments: json!({"path": missing.to_string_lossy()}),
+            },
+        ];
+
+        let provider = Arc::new(MultiToolBatchProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            captured_prompts: std::sync::Mutex::new(Vec::new()),
+            batch,
+        });
+        let db_path = dir.path().join("batch.duckdb");
+        let persistence = Persistence::new(&db_path).unwrap();
+        let registry = Arc::new(ToolRegistry::with_builtin_tools_options(
+            None,
+            None,
+            None,
+            Vec::new(),
+            crate::tools::BuiltinToolsOptions { interactive: false },
+        ));
+        let mut policy_engine = PolicyEngine::new();
+        policy_engine.add_rule(crate::policy::PolicyRule {
+            agent: "*".to_string(),
+            action: "tool_call".to_string(),
+            resource: "*".to_string(),
+            effect: crate::policy::PolicyEffect::Allow,
+        });
+        let mut agent = AgentCore::new(
+            AgentProfile {
+                enable_graph: false,
+                graph_memory: false,
+                auto_graph: false,
+                graph_steering: false,
+                ..AgentProfile::default()
+            },
+            provider.clone(),
+            None,
+            persistence,
+            "multi-tool-batch-session".to_string(),
+            None,
+            registry,
+            Arc::new(policy_engine),
+            false,
+            Vec::new(),
+        );
+        agent.set_working_dir(Some(dir.path().to_path_buf()));
+        agent.set_approval_override(Some(ApprovalMode::AllowAll));
+
+        let output = agent
+            .run_step("Read alpha, beta, and missing")
+            .await
+            .unwrap();
+
+        assert_eq!(output.response, "All batched reads processed.");
+        assert_eq!(
+            provider.calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "all 3 tool calls should complete in a single round-trip before the final turn"
+        );
+        assert_eq!(output.tool_invocations.len(), 3);
+        assert!(output.tool_invocations[0].success);
+        assert!(output.tool_invocations[1].success);
+        assert!(!output.tool_invocations[2].success);
+
+        let prompts = provider.captured_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        let second_prompt = &prompts[1];
+        let pos_call_1 = second_prompt
+            .find("TOOL_CALL call_1: file_read")
+            .expect("call_1 missing from transcript");
+        let pos_alpha = second_prompt
+            .find("ALPHA_CONTENT_123")
+            .expect("alpha content missing from transcript");
+        let pos_call_2 = second_prompt
+            .find("TOOL_CALL call_2: file_read")
+            .expect("call_2 missing from transcript");
+        let pos_beta = second_prompt
+            .find("BETA_CONTENT_456")
+            .expect("beta content missing from transcript");
+        let pos_call_3 = second_prompt
+            .find("TOOL_CALL call_3: file_read")
+            .expect("call_3 missing from transcript");
+        let pos_err_3 = second_prompt[pos_call_3..]
+            .find("TOOL_ERROR:")
+            .expect("call_3 error missing from transcript")
+            + pos_call_3;
+
+        assert!(
+            pos_call_1 < pos_alpha
+                && pos_alpha < pos_call_2
+                && pos_call_2 < pos_beta
+                && pos_beta < pos_call_3
+                && pos_call_3 < pos_err_3,
+            "batched tool calls and results must remain strictly ordered in transcript:\n{second_prompt}"
+        );
+    }
 }

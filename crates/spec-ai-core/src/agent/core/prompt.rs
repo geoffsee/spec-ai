@@ -87,6 +87,25 @@ impl AgentCore {
             prompt.push_str("System: Speech mode is enabled; respond with concise, natural sentences suitable for text-to-speech. Avoid markdown/code fences and keep the reply brief.\n\n");
         }
 
+        // Concise, cache-stable guidance to reduce blind shell environment probing
+        if !plan_mode
+            && self.tool_registry.get("shell").is_some()
+            && self.is_tool_allowed("shell").await
+        {
+            let has_rg = self.tool_registry.get("rg").is_some() && self.is_tool_allowed("rg").await;
+            let has_file_read = self.tool_registry.get("file_read").is_some()
+                && self.is_tool_allowed("file_read").await;
+            if has_rg && has_file_read {
+                prompt.push_str(
+                    "System: Prefer `rg` (or `rg` with `files: true`) and `file_read` over `shell` for discovery. Avoid blind `shell` guesses—check project config or verify the runner once (e.g., `command -v pytest >/dev/null && pytest || python3 -m unittest discover`) instead of retrying failing commands.\n\n",
+                );
+            } else {
+                prompt.push_str(
+                    "System: Avoid blind `shell` guesses—check project config or verify the runtime/test runner once (e.g., `command -v pytest >/dev/null && pytest || python3 -m unittest discover`) instead of retrying failing commands.\n\n",
+                );
+            }
+        }
+
         // Add tool instructions only when the provider does not pass tool schemas natively.
         let system_bytes = prompt.len();
         let available_tools = if self.provider.has_native_tools() {
@@ -188,5 +207,93 @@ impl AgentCore {
         }
 
         Ok(prompt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::agent::core::AgentCore;
+    use crate::agent::providers::MockProvider;
+    use crate::config::AgentProfile;
+    use crate::persistence::Persistence;
+    use crate::policy::PolicyEngine;
+    use crate::tools::{BuiltinToolsOptions, ToolRegistry};
+    use std::sync::Arc;
+    use tempfile::tempdir;
+
+    fn make_prompt_test_agent(with_builtin_tools: bool) -> (AgentCore, tempfile::TempDir) {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("prompt_test.duckdb");
+        let persistence = Persistence::new(&db_path).unwrap();
+        let registry = if with_builtin_tools {
+            ToolRegistry::with_builtin_tools_options(
+                None,
+                None,
+                None,
+                Vec::new(),
+                BuiltinToolsOptions { interactive: false },
+            )
+        } else {
+            ToolRegistry::new()
+        };
+        let mut policy_engine = PolicyEngine::new();
+        policy_engine.add_rule(crate::policy::PolicyRule {
+            agent: "*".to_string(),
+            action: "tool_call".to_string(),
+            resource: "*".to_string(),
+            effect: crate::policy::PolicyEffect::Allow,
+        });
+        let agent = AgentCore::new(
+            AgentProfile {
+                prompt: Some("You are a coding assistant.".to_string()),
+                ..AgentProfile::default()
+            },
+            Arc::new(MockProvider::new("ok")),
+            None,
+            persistence,
+            "prompt-test-session".to_string(),
+            None,
+            Arc::new(registry),
+            Arc::new(policy_engine),
+            false,
+            Vec::new(),
+        );
+        (agent, dir)
+    }
+
+    #[tokio::test]
+    async fn build_prompt_includes_cache_stable_shell_probing_guidance_when_shell_allowed() {
+        let (agent, _dir) = make_prompt_test_agent(true);
+
+        let first = agent.build_prompt("Fix tests", &[]).await.unwrap();
+        let second = agent.build_prompt("Fix tests", &[]).await.unwrap();
+
+        assert_eq!(first, second, "prompt must be byte-stable across calls");
+        assert!(
+            first.contains("Prefer `rg` (or `rg` with `files: true`) and `file_read` over `shell`"),
+            "expected discovery guidance when rg and file_read are available: {first}"
+        );
+        assert!(
+            first.contains("Avoid blind `shell` guesses"),
+            "expected shell probing guidance: {first}"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_prompt_omits_shell_guidance_without_shell_or_in_plan_mode() {
+        let (agent_no_tools, _dir1) = make_prompt_test_agent(false);
+        let prompt_no_tools = agent_no_tools.build_prompt("Hello", &[]).await.unwrap();
+        assert!(
+            !prompt_no_tools.contains("Avoid blind `shell` guesses"),
+            "should omit shell guidance when shell is not registered: {prompt_no_tools}"
+        );
+
+        let (agent_plan, _dir2) = make_prompt_test_agent(true);
+        agent_plan.tool_registry.set_plan_mode(true);
+        let prompt_plan = agent_plan.build_prompt("Plan work", &[]).await.unwrap();
+        assert!(
+            !prompt_plan.contains("Avoid blind `shell` guesses"),
+            "should omit shell guidance in plan mode: {prompt_plan}"
+        );
     }
 }

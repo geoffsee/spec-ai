@@ -241,7 +241,8 @@ fn parse_retry_after(headers: &reqwest_openai::header::HeaderMap) -> Option<Dura
         && secs.is_finite()
         && secs >= 0.0
     {
-        return Some(Duration::from_secs_f64(secs).min(MAX_RETRY_AFTER_DELAY));
+        let capped = secs.min(MAX_RETRY_AFTER_DELAY.as_secs_f64());
+        return Some(Duration::from_secs_f64(capped));
     }
     None
 }
@@ -390,13 +391,28 @@ impl EmbeddingsService for OpenAIEmbeddingsService {
 
             let status = http_response.status();
             let retry_after = parse_retry_after(http_response.headers());
+            if matches!(
+                status,
+                StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+            ) {
+                self.unsupported.store(true, Ordering::Release);
+                let reason = status.to_string();
+                self.log_unsupported_once(&reason);
+                return Err(anyhow!(
+                    "OpenAI embeddings endpoint does not support /embeddings ({reason}); disabling further remote requests"
+                ));
+            }
+
             let bytes = match http_response.bytes().await {
                 Ok(bytes) => bytes,
                 Err(err) => {
-                    if has_more_attempts {
+                    let should_retry =
+                        status.is_success() || is_retryable_embeddings_status(status);
+                    if should_retry && has_more_attempts {
                         let delay = retry_delay(self.retry_base_delay, attempt, retry_after);
                         debug!(
                             provider = %self.provider_label,
+                            status = %status,
                             attempt = attempt + 1,
                             delay_ms = delay.as_millis() as u64,
                             error = %err,
@@ -405,7 +421,9 @@ impl EmbeddingsService for OpenAIEmbeddingsService {
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    return Err(err).context("Failed to read OpenAI embeddings response body");
+                    return Err(err).with_context(|| {
+                        format!("Failed to read OpenAI embeddings response body (HTTP {status})")
+                    });
                 },
             };
 
@@ -1280,5 +1298,21 @@ mod tests {
         assert_eq!(embedding, vec![0.25, 0.5, 0.75]);
         assert!(!service.is_unsupported());
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn parse_retry_after_caps_huge_floats_without_panicking() {
+        for raw in ["18446744073709551616", "1e300", "999999.5"] {
+            let mut headers = reqwest_openai::header::HeaderMap::new();
+            headers.insert("retry-after", raw.parse().unwrap());
+            assert_eq!(parse_retry_after(&headers), Some(MAX_RETRY_AFTER_DELAY));
+        }
+
+        let mut headers = reqwest_openai::header::HeaderMap::new();
+        headers.insert("retry-after", "1.5".parse().unwrap());
+        assert_eq!(
+            parse_retry_after(&headers),
+            Some(Duration::from_millis(1500))
+        );
     }
 }

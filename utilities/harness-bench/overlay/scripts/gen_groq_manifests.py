@@ -19,6 +19,7 @@ defined below. Rerun after changing a pin:
 from __future__ import annotations
 
 import copy
+import os
 import re
 from pathlib import Path
 
@@ -26,7 +27,12 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 V1 = ROOT / "examples" / "harnesses"
-OUT = V1 / "groq"
+# GROQ_ROUND=fair writes a second set of manifests (examples/harnesses/groq-fair) for the follow-up
+# round: the proxy resends requests Groq rejects with tool_use_failed, Aider runs the task's tests,
+# spec-ai gains a "limits" profile, and Codex runs on a custom model catalog.
+FAIR = os.environ.get("GROQ_ROUND") == "fair"
+OUT = V1 / ("groq-fair" if FAIR else "groq")
+CODEX_CATALOG_DIR = ROOT / "runs" / "groq" / ".codex-catalog"
 GROQ = "https://api.groq.com/openai"
 # Groq has no Anthropic Messages endpoint; Claude Code goes through a local LiteLLM
 # bridge (scripts/groq/litellm.yaml) that translates to Groq's chat completions.
@@ -233,7 +239,7 @@ def new_harnesses() -> list[dict]:
 def spec_ai() -> list[dict]:
     v = dockerfile_version("spec-ai")
     manifests = []
-    for profile in ("default", "tuned"):
+    for profile in (("default", "limits", "tuned") if FAIR else ("default", "tuned")):
         manifest = agent_cli(f"spec-ai-{profile}-go", docker_config(
             "spec-ai", v, "/spec-ai-home", version_command=["spec-ai", "--version"], parser="none",
             prx=proxy("openai", ["BENCH_BASE_URL"], agent=f"spec-ai/{v}"),
@@ -241,6 +247,27 @@ def spec_ai() -> list[dict]:
         manifest["env"] = {"SPEC_AI_PROFILE": profile}
         manifests.append(manifest)
     return manifests
+
+
+def fair_round(manifests: list[dict]) -> list[dict]:
+    out = []
+    for manifest in manifests:
+        if manifest["id"] == "codex-go":
+            # Stock Codex cannot run gpt-oss on Groq at all (it must declare apply_patch as a custom tool).
+            manifest["id"] = "codex-catalog-go"
+            manifest["command"] = manifest["command"].replace(
+                "codex exec --json", "codex exec --json -c 'model_catalog_json=\"/cat/groq-catalog.json\"'", 1
+            ).replace(" -c include_apply_patch_tool=true", "")
+            manifest["config"]["docker_mounts"] = [f"{CODEX_CATALOG_DIR}:/cat:ro"]
+        if manifest["id"].startswith("aider"):
+            manifest["config"]["docker_env_passthrough"].append("AIDER_TEST_CMD")
+            manifest.setdefault("env", {})["AIDER_TEST_CMD"] = "python3 -m unittest discover -s tests"
+        proxy_cfg = manifest["config"].get("trace", {}).get("proxy")
+        if proxy_cfg:
+            proxy_cfg["retry_on"] = ["tool_use_failed"]
+            proxy_cfg["max_retries"] = 4
+        out.append(manifest)
+    return out
 
 
 def main() -> None:
@@ -251,6 +278,8 @@ def main() -> None:
         "pi", v, "/pi-home", version_command=["pi", "--version"], parser="generic_json",
         prx=proxy("openai", ["BENCH_BASE_URL"], agent=f"pi/{v}")))]
     manifests = [from_v1(*spec) for spec in wanted_v1] + [claude_code(), codex()] + pi + spec_ai()
+    if FAIR:
+        manifests = fair_round(manifests)
     for manifest in manifests:
         manifest["id"] = manifest["id"].removesuffix("-go") + "-groq"
         if manifest["id"] == "opencode-groq":

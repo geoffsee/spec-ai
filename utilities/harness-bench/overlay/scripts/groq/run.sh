@@ -26,7 +26,7 @@ export LITELLM_MASTER_KEY="${LITELLM_MASTER_KEY:-sk-bench-local}"
 export BENCH_PROXY_LISTEN_HOST="${BENCH_PROXY_LISTEN_HOST:-127.0.0.1}"
 JOBS="${JOBS:-1}"
 
-base="runs/groq/$run_name"
+base="runs/${RUNS_DIR:-groq}/$run_name"
 logs="$base/logs"
 mkdir -p "$logs"
 
@@ -34,7 +34,7 @@ if [ $# -gt 0 ]; then
   ids=("$@")
 else
   ids=()
-  for f in examples/harnesses/groq/*.yaml; do ids+=("$(basename "$f" .yaml)"); done
+  for f in examples/harnesses/${MANIFESTS:-groq}/*.yaml; do ids+=("$(basename "$f" .yaml)"); done
 fi
 
 {
@@ -57,7 +57,7 @@ run_one() {
   else
     cmd+=(run-suite --tasks-dir examples/tasks --include-tag score-facing)
   fi
-  cmd+=(--harness "examples/harnesses/groq/$id.yaml" --require-docker-isolation)
+  cmd+=(--harness "examples/harnesses/${MANIFESTS:-groq}/$id.yaml" --require-docker-isolation)
   [ "${KEEP_WORKSPACE:-0}" = 1 ] || cmd+=(--delete-workspace)
   PYTHONPATH=src "${cmd[@]}" > "$logs/$id.json" 2> "$logs/$id.stderr"
   echo "$(date -u +%FT%TZ) done $id exit=$?" >> "$logs/driver.log"

@@ -46,7 +46,21 @@ def set_keys(text: str, section: str, values: dict[str, str]) -> str:
     return "\n".join(lines) + "\n"
 
 
-if env["SPEC_AI_PROFILE"] == "default":
+def set_ints(text: str, section: str, values: dict[str, object]) -> str:
+    """Set unquoted `key = value` lines (numbers, booleans) inside one [section]."""
+    lines = text.splitlines()
+    start = next(i for i, l in enumerate(lines) if l.strip() == f"[{section}]")
+    end = next((i for i in range(start + 1, len(lines)) if re.match(r"^\[", lines[i])), len(lines))
+    pending = dict(values)
+    for i in range(start + 1, end):
+        m = re.match(r"^\s*#?\s*([A-Za-z_]+)\s*=", lines[i])
+        if m and m.group(1) in pending:
+            lines[i] = f"{m.group(1)} = {pending.pop(m.group(1))}"
+    lines[start + 1:start + 1] = [f"{k} = {v}" for k, v in pending.items()]
+    return "\n".join(lines) + "\n"
+
+
+if env["SPEC_AI_PROFILE"] in ("default", "limits"):
     text = Path("/opt/harness/default.config.toml").read_text()
     text = set_keys(text, "model", {
         "provider": "openai", "model_name": model, "code_model": model,
@@ -60,6 +74,14 @@ if env["SPEC_AI_PROFILE"] == "default":
     if n != 1:
         raise SystemExit("could not find [agents.default] denied_tools in the template")
     text = head + tail
+    if env["SPEC_AI_PROFILE"] == "limits":
+        # Only the run limits change; everything else stays as the template ships it.
+        text = set_ints(text, "safety", {
+            "max_model_calls_per_run": 128, "max_tool_calls_per_run": 256,
+            "max_tool_loop_iterations": 128, "max_repeated_tool_calls": 12,
+            "max_total_tokens_per_run": 800000, "max_output_tokens_per_call": 8192,
+            "max_prompt_bytes_per_run": 4000000, "max_tool_output_bytes": 256000,
+        })
 elif env["SPEC_AI_PROFILE"] == "tuned":
     text = f'''default_agent = "default"
 

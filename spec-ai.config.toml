@@ -13,6 +13,7 @@ turn_reserve_tokens = 16000
 task_timeout_secs = 600
 
 # Opt in to the Rust relay. The separate Bun viewer subscribes to port 47111.
+# `enabled = false` exports nothing; remove the key to use the standard OTEL_* env defaults.
 [telemetry]
 enabled = false
 ingest_endpoint = "tcp://127.0.0.1:47110"

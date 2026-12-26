@@ -31,13 +31,43 @@ pub fn init_for_tui(instance_id: Option<String>, path: Option<&Path>) -> Result<
     init_config(instance_id, path, false)
 }
 
+/// What `init_config` installs besides the local tracing subscriber.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TelemetryMode {
+    /// Local logging only; no exporter of any kind.
+    LocalOnly,
+    /// The exporter described by the standard `OTEL_*` environment variables.
+    EnvDefaults,
+    /// The ZeroMQ exporter and relay sidecar from the `[telemetry]` table.
+    Relay,
+}
+
+/// Picks the telemetry mode from `telemetry.enabled` as written in the config
+/// file (`None` when there is no file or the key is unset) and `OTEL_SDK_DISABLED`.
+///
+/// An explicit `enabled = false` must not export anything: falling back to the
+/// environment defaults would still install the default OTLP HTTP exporter.
+fn telemetry_mode(configured_enabled: Option<bool>, sdk_disabled: bool) -> TelemetryMode {
+    match configured_enabled {
+        _ if sdk_disabled => TelemetryMode::LocalOnly,
+        Some(false) => TelemetryMode::LocalOnly,
+        None => TelemetryMode::EnvDefaults,
+        Some(true) => TelemetryMode::Relay,
+    }
+}
+
 fn init_config(instance_id: Option<String>, path: Option<&Path>, console: bool) -> Result<()> {
     if GUARD.get().is_some() {
         return Ok(());
     }
     let settings = TelemetrySettings::load(path)?;
-    if !settings.telemetry.enabled || spec_ai_otel::sdk_disabled() {
-        return install_env(instance_id, console).map_err(Into::into);
+    let configured = TelemetrySettings::configured_enabled(path)?;
+    match telemetry_mode(configured, spec_ai_otel::sdk_disabled()) {
+        TelemetryMode::LocalOnly => return install_subscriber(None, console).map_err(Into::into),
+        TelemetryMode::EnvDefaults => {
+            return install_env(instance_id, console).map_err(Into::into);
+        },
+        TelemetryMode::Relay => {},
     }
 
     let telemetry = &settings.telemetry;
@@ -181,6 +211,83 @@ impl Drop for ShutdownOnDrop {
 
 #[cfg(test)]
 mod tests {
+    use super::{TelemetryMode, telemetry_mode};
+
+    #[test]
+    fn telemetry_mode_exports_nothing_when_config_disables_it() {
+        assert_eq!(telemetry_mode(Some(false), false), TelemetryMode::LocalOnly);
+        assert_eq!(telemetry_mode(Some(false), true), TelemetryMode::LocalOnly);
+        // No config file, or no `telemetry.enabled` key: OTEL_* defaults apply.
+        assert_eq!(telemetry_mode(None, false), TelemetryMode::EnvDefaults);
+        assert_eq!(telemetry_mode(Some(true), false), TelemetryMode::Relay);
+        // OTEL_SDK_DISABLED wins over everything.
+        assert_eq!(telemetry_mode(None, true), TelemetryMode::LocalOnly);
+        assert_eq!(telemetry_mode(Some(true), true), TelemetryMode::LocalOnly);
+    }
+
+    /// Runs `init_with_config` in a child process (the installer is global
+    /// state) with an environment that would otherwise install the default
+    /// OTLP exporter, and checks whether a telemetry runtime was installed.
+    fn check_runtime_installed(test_name: &str, config: Option<&str>, expect_runtime: bool) {
+        const PROBE: &str = "SPEC_AI_TELEMETRY_GATE_PROBE";
+        if let Some(path) = std::env::var_os(PROBE) {
+            super::init_with_config(None, Some(std::path::Path::new(&path))).unwrap();
+            tracing::error!("gate-probe-event");
+            let installed = spec_ai_otel::runtime::try_global().is_some();
+            assert_eq!(installed, expect_runtime);
+            super::flush_before_exit(0);
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spec-ai.config.toml");
+        if let Some(content) = config {
+            std::fs::write(&path, content).unwrap();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test_name, "--exact", "--nocapture"])
+            .env(PROBE, &path)
+            .env("OTEL_SDK_DISABLED", "false")
+            .env_remove("OTEL_TRACES_EXPORTER")
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
+            .env("OTEL_EXPORTER_OTLP_TIMEOUT", "100")
+            .env("RUST_LOG", "error")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        // Local logging keeps working in every mode.
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("gate-probe-event"),
+            "{output:?}"
+        );
+    }
+
+    #[test]
+    fn config_disabled_telemetry_installs_no_exporter() {
+        check_runtime_installed(
+            "telemetry::tests::config_disabled_telemetry_installs_no_exporter",
+            Some("[telemetry]\nenabled = false\n"),
+            false,
+        );
+    }
+
+    #[test]
+    fn config_without_telemetry_key_keeps_env_defaults() {
+        check_runtime_installed(
+            "telemetry::tests::config_without_telemetry_key_keeps_env_defaults",
+            Some("[model]\nprovider = \"mock\"\n"),
+            true,
+        );
+    }
+
+    #[test]
+    fn missing_config_keeps_env_defaults() {
+        check_runtime_installed(
+            "telemetry::tests::missing_config_keeps_env_defaults",
+            None,
+            true,
+        );
+    }
+
     #[test]
     fn default_http_logs_can_be_emitted_from_tokio() {
         const PROBE: &str = "SPEC_AI_ASYNC_LOG_PROBE";

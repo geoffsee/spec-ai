@@ -665,8 +665,12 @@ impl AgentCore {
         message_id: i64,
         input: &str,
         persist: bool,
+        tools_available: bool,
     ) -> Result<GoalContext> {
-        let requires_tool = Self::goal_requires_tool(input);
+        // A goal can only require a tool the agent is able to call. With no
+        // callable tool the requirement could never be met and the model loop
+        // would ask for a tool call until a safety limit stops the run.
+        let requires_tool = tools_available && Self::goal_requires_tool(input);
         let node_id = if self.profile.enable_graph {
             if persist {
                 let properties = json!({
@@ -894,44 +898,56 @@ impl AgentCore {
         Ok(())
     }
 
+    /// Heuristic: does this user request ask the agent to act through a tool?
+    ///
+    /// Action verbs count only as whole words in imperative position: at the
+    /// start of the input or of a sentence/clause, optionally after a short
+    /// request lead-in ("please", "can you", ...). Substring hits such as
+    /// "latest" (test), "already" (read) or "truncate" (run) do not count.
+    ///
+    /// This looks at the text only. Whether the agent can call any tool at all
+    /// is applied by [`Self::create_goal_context`].
     pub(super) fn goal_requires_tool(input: &str) -> bool {
         let normalized = input.to_lowercase();
-        const ACTION_VERBS: [&str; 18] = [
-            "list", "show", "read", "write", "create", "update", "delete", "run", "execute",
-            "open", "search", "fetch", "download", "scan", "compile", "test", "build", "inspect",
-        ];
+        let words = goal_words(&normalized);
 
-        if ACTION_VERBS
-            .iter()
-            .any(|verb| normalized.contains(verb) && normalized.contains(' '))
-        {
+        // A bare verb ("list") is too ambiguous to demand a tool call.
+        if words.len() > 1 && goal_clauses(&normalized).any(starts_with_action_verb) {
             return true;
         }
 
         // Treat common "what is the project here" style questions
         // as requiring a tool so the agent can inspect the local workspace.
-        let mentions_local_context = normalized.contains("this directory")
-            || normalized.contains("current directory")
-            || normalized.contains("this folder")
-            || normalized.contains("here");
+        let has_word = |needle: &str| words.contains(&needle);
+        // Pairs must sit in one clause: `this: "project management"` is not "this project".
+        let clause_words: Vec<Vec<&str>> = goal_clauses(&normalized).map(goal_words).collect();
+        let has_pair = |a: &str, b: &str| {
+            clause_words
+                .iter()
+                .any(|clause| clause.windows(2).any(|w| w == [a, b]))
+        };
 
-        let mentions_project = normalized.contains("this project")
-            || normalized.contains("this repo")
-            || normalized.contains("this repository")
-            || normalized.contains("this codebase")
+        let mentions_local_context = has_pair("this", "directory")
+            || has_pair("current", "directory")
+            || has_pair("this", "folder")
+            || has_word("here");
+
+        let mentions_project = has_pair("this", "project")
+            || has_pair("this", "repo")
+            || has_pair("this", "repository")
+            || has_pair("this", "codebase")
             // e.g., "project in this directory", "repo in the current directory"
-            || ((normalized.contains("project")
-                || normalized.contains("repo")
-                || normalized.contains("repository")
-                || normalized.contains("codebase"))
+            || (["project", "projects", "repo", "repos", "repository", "repositories", "codebase"]
+                .iter()
+                .any(|noun| has_word(noun))
                 && mentions_local_context);
 
-        let asks_about_project = normalized.contains("what can")
-            || normalized.contains("what is")
-            || normalized.contains("what does")
-            || normalized.contains("tell me")
-            || normalized.contains("describe")
-            || normalized.contains("about");
+        let asks_about_project = has_pair("what", "can")
+            || has_pair("what", "is")
+            || has_pair("what", "does")
+            || has_pair("tell", "me")
+            || has_word("describe")
+            || has_word("about");
 
         mentions_project && asks_about_project
     }
@@ -977,6 +993,87 @@ impl AgentCore {
             answer
         }
     }
+}
+
+const ACTION_VERBS: [&str; 18] = [
+    "list", "show", "read", "write", "create", "update", "delete", "run", "execute", "open",
+    "search", "fetch", "download", "scan", "compile", "test", "build", "inspect",
+];
+
+/// Single words that may precede an imperative verb ("please list ...").
+const REQUEST_FILLERS: [&str; 12] = [
+    "please", "pls", "kindly", "now", "then", "also", "and", "just", "first", "next", "finally",
+    "ok",
+];
+
+/// Request lead-ins that may precede an imperative verb ("can you list ...").
+const REQUEST_LEAD_INS: [&[&str]; 14] = [
+    &["can", "you"],
+    &["could", "you"],
+    &["would", "you"],
+    &["will", "you"],
+    &["i", "want", "you", "to"],
+    &["i", "need", "you", "to"],
+    &["i'd", "like", "you", "to"],
+    &["i", "would", "like", "you", "to"],
+    &["you", "should"],
+    &["you", "need", "to"],
+    &["go", "ahead", "and"],
+    &["help", "me"],
+    &["let's"],
+    &["lets"],
+];
+
+/// Splits lowercased text into words, dropping punctuation around them.
+fn goal_words(text: &str) -> Vec<&str> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '_'))
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// Splits lowercased text into sentences/clauses. A '.' only ends a clause
+/// when followed by whitespace or the end, so "main.rs" stays in one piece.
+fn goal_clauses(text: &str) -> impl Iterator<Item = &str> {
+    let mut clauses = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
+        let boundary = match c {
+            '!' | '?' | ';' | ':' | ',' | '\n' => true,
+            '.' => chars.peek().is_none_or(|(_, next)| next.is_whitespace()),
+            _ => false,
+        };
+        if boundary {
+            clauses.push(&text[start..idx]);
+            start = idx + c.len_utf8();
+        }
+    }
+    clauses.push(&text[start..]);
+    clauses.into_iter()
+}
+
+/// Drops leading single-word request fillers ("please", "then", ...).
+fn skip_request_fillers<'a, 'b>(mut words: &'a [&'b str]) -> &'a [&'b str] {
+    while let Some((first, tail)) = words.split_first() {
+        if !REQUEST_FILLERS.contains(first) {
+            break;
+        }
+        words = tail;
+    }
+    words
+}
+
+/// True when the clause's first word, after any request lead-in, is an action verb.
+fn starts_with_action_verb(clause: &str) -> bool {
+    let words = goal_words(clause);
+    let mut rest = skip_request_fillers(&words);
+    if let Some(lead_in) = REQUEST_LEAD_INS
+        .iter()
+        .find(|lead_in| rest.starts_with(lead_in))
+    {
+        rest = skip_request_fillers(&rest[lead_in.len()..]);
+    }
+    rest.first().is_some_and(|word| ACTION_VERBS.contains(word))
 }
 
 fn attach_prompt_user_payload(properties: &mut Value, payload: &Value) {

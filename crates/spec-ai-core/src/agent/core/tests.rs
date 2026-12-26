@@ -1849,6 +1849,140 @@ fn test_goal_requires_tool_detection() {
 }
 
 #[test]
+fn test_goal_requires_tool_matches_imperative_verbs_only() {
+    // Imperatives at the start of the input or of a sentence/clause.
+    for input in [
+        "List three prime numbers greater than 100, comma separated.",
+        "Please run the tests",
+        "Can you list the files?",
+        "Could you please show me the config",
+        "Explain the design, then run the tests.",
+        "First, read main.rs. Then update the README.",
+        "I need you to build the project",
+        "1. Create a file\n2. Delete the old one",
+    ] {
+        assert!(AgentCore::goal_requires_tool(input), "{input}");
+    }
+
+    // Verbs as substrings, or as whole words outside imperative position.
+    for input in [
+        "What is the latest version of Rust?",
+        "I already answered that question",
+        "How do I truncate a string in Python?",
+        "Summarize the brunch options",
+        "Explain how unit tests are run",
+        "What does a build system do?",
+        "Give me a reading list for compilers",
+        "list",
+        "test",
+    ] {
+        assert!(!AgentCore::goal_requires_tool(input), "{input}");
+    }
+}
+
+#[test]
+fn test_goal_requires_tool_local_context_uses_whole_words() {
+    for input in [
+        "What is this project?",
+        "Describe the repo here",
+        "What can the codebase here do?",
+        "Tell me about the repository in the current directory",
+    ] {
+        assert!(AgentCore::goal_requires_tool(input), "{input}");
+    }
+
+    // "here" must not match inside "there", "where" or "adhere".
+    for input in [
+        "Tell me about the project management theory there",
+        "Where does the word repository come from? Tell me about it",
+        "Describe how a project can adhere to semver",
+        "What is a report about?",
+        "What is meant by this: \"project management\"?",
+    ] {
+        assert!(!AgentCore::goal_requires_tool(input), "{input}");
+    }
+}
+
+#[test]
+fn test_goal_context_requires_tool_only_when_a_tool_is_callable() {
+    let (agent, _dir) = create_test_agent("goal-tools-available");
+
+    let prime = "List three prime numbers greater than 100, comma separated.";
+    let goal = agent.create_goal_context(1, prime, false, false).unwrap();
+    assert!(!goal.requires_tool);
+    assert!(goal.satisfied);
+
+    let files = "List the files in this directory";
+    let goal = agent.create_goal_context(2, files, false, false).unwrap();
+    assert!(!goal.requires_tool);
+    let goal = agent.create_goal_context(3, files, false, true).unwrap();
+    assert!(goal.requires_tool);
+    assert!(!goal.satisfied);
+
+    let goal = agent
+        .create_goal_context(4, "Explain recursion", false, true)
+        .unwrap();
+    assert!(!goal.requires_tool);
+}
+
+#[tokio::test]
+async fn test_has_callable_tool_follows_registry_profile_and_policy() {
+    // Empty registry: nothing to call.
+    let (agent, _dir) = create_test_agent("callable-empty-registry");
+    assert!(!agent.has_callable_tool().await);
+
+    // Registered and unrestricted.
+    agent.tool_registry.register(Arc::new(EchoTool::new()));
+    assert!(agent.has_callable_tool().await);
+
+    // Registered but `allowed_tools = []`.
+    let (mut agent, _dir) = create_test_agent("callable-empty-allowlist");
+    agent.profile.allowed_tools = Some(Vec::new());
+    agent.tool_registry.register(Arc::new(EchoTool::new()));
+    assert!(!agent.has_callable_tool().await);
+
+    // Registered but denied.
+    let (mut agent, _dir) = create_test_agent("callable-denied");
+    agent.profile.denied_tools = Some(vec!["echo".to_string()]);
+    agent.tool_registry.register(Arc::new(EchoTool::new()));
+    assert!(!agent.has_callable_tool().await);
+
+    // Registered, profile-allowed, but no policy rule allows it.
+    let (mut agent, _dir) = create_test_agent("callable-policy-denied");
+    agent.policy_engine = Arc::new(PolicyEngine::new());
+    agent.tool_registry.register(Arc::new(EchoTool::new()));
+    assert!(!agent.has_callable_tool().await);
+}
+
+#[tokio::test]
+async fn run_step_without_callable_tools_answers_in_one_model_call() {
+    // Regression: with `allowed_tools = []` an imperative prompt used to be
+    // marked as requiring a tool, and the loop asked for a tool call until a
+    // safety limit stopped the run.
+    let (mut agent, _dir) = create_test_agent("no-tools-imperative");
+    agent.profile.allowed_tools = Some(Vec::new());
+    agent.tool_registry.register(Arc::new(EchoTool::new()));
+
+    let output = agent
+        .run_step("List three prime numbers greater than 100, comma separated.")
+        .await
+        .unwrap();
+
+    assert_eq!(output.response, "This is a test response.");
+    assert_eq!(output.safety.model_calls, 1);
+    assert!(output.tool_invocations.is_empty());
+    assert!(
+        !output
+            .finish_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("safety"),
+        "{:?}",
+        output.finish_reason
+    );
+}
+
+#[test]
 fn test_infer_goal_tool_action_project_description() {
     let query = "Tell me about the project in this directory";
     let inferred = AgentCore::infer_goal_tool_action(query)

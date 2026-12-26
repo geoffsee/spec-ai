@@ -436,8 +436,13 @@ impl AgentCore {
         self.log_timing("run_step.store_user_message", store_user_timer);
 
         // Track user goal context (graph-driven planning)
-        let mut goal_context =
-            Some(self.create_goal_context(user_message_id, input, self.profile.enable_graph)?);
+        let tools_available = self.has_callable_tool().await;
+        let mut goal_context = Some(self.create_goal_context(
+            user_message_id,
+            input,
+            self.profile.enable_graph,
+            tools_available,
+        )?);
 
         // Step 4: Agent loop with tool execution
         let mut tool_invocations = Vec::new();

@@ -20,8 +20,9 @@ pub const OTEL_RELAY_SIDECAR: &str = "otel-relay";
 /// The `[telemetry]` table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TelemetryConfig {
-    /// Export telemetry over ZeroMQ to the relay sidecar. When false, the
-    /// standard `OTEL_*` environment variables still apply.
+    /// Export telemetry over ZeroMQ to the relay sidecar. An explicit `false`
+    /// turns telemetry export off entirely. When the key (or the config file)
+    /// is absent, the standard `OTEL_*` environment variables still apply.
     #[serde(default)]
     pub enabled: bool,
     /// Endpoint the relay binds for producers; spec-ai PUSHes here.
@@ -96,10 +97,36 @@ impl TelemetrySettings {
         toml::from_str(&content).with_context(|| format!("Failed to parse {}", path.display()))
     }
 
+    /// The `telemetry.enabled` value as written in the config file spec-ai
+    /// would use: `None` when there is no config file or it does not set the
+    /// key. Lets callers tell "explicitly disabled" from "not configured".
+    pub fn configured_enabled(explicit: Option<&Path>) -> Result<Option<bool>> {
+        let Some(path) = find_config_file(explicit) else {
+            return Ok(None);
+        };
+        let content = std::fs::read_to_string(&path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        configured_enabled_in(&content)
+            .with_context(|| format!("Failed to parse {}", path.display()))
+    }
+
     /// Settings for sidecar `name`, or defaults when it has no table.
     pub fn sidecar(&self, name: &str) -> SidecarConfig {
         self.sidecars.get(name).cloned().unwrap_or_default()
     }
+}
+
+fn configured_enabled_in(content: &str) -> Result<Option<bool>> {
+    #[derive(Deserialize)]
+    struct File {
+        telemetry: Option<Table>,
+    }
+    #[derive(Deserialize)]
+    struct Table {
+        enabled: Option<bool>,
+    }
+    let file: File = toml::from_str(content)?;
+    Ok(file.telemetry.and_then(|table| table.enabled))
 }
 
 /// The config file spec-ai reads, in `AppConfig::load` order: an explicit
@@ -159,6 +186,39 @@ mod tests {
         assert_eq!(
             relay.path,
             Some(PathBuf::from("/usr/local/bin/spec-ai-otel-relay"))
+        );
+    }
+
+    #[test]
+    fn test_configured_enabled_distinguishes_explicit_false_from_unset() {
+        for (content, expected) in [
+            ("[telemetry]\nenabled = false\n", Some(false)),
+            ("[telemetry]\nenabled = true\n", Some(true)),
+            ("[telemetry]\nsample_ratio = 0.5\n", None),
+            ("[model]\nprovider = \"mock\"\n", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                configured_enabled_in(content).unwrap(),
+                expected,
+                "{content}"
+            );
+        }
+        assert!(configured_enabled_in("[telemetry]\nenabled = \"no\"\n").is_err());
+    }
+
+    #[test]
+    fn test_configured_enabled_reads_the_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE_NAME);
+        std::fs::write(&path, "[telemetry]\nenabled = false\n").unwrap();
+        assert_eq!(
+            TelemetrySettings::configured_enabled(Some(&path)).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            TelemetrySettings::configured_enabled(Some(&dir.path().join("missing.toml"))).unwrap(),
+            None
         );
     }
 

@@ -10,6 +10,17 @@ impl AgentCore {
         self.tool_registry.has(tool_name) && self.is_tool_allowed(tool_name).await
     }
 
+    /// Whether at least one registered tool is callable under the agent
+    /// profile (`allowed_tools`/`denied_tools`) and the policy engine.
+    pub(super) async fn has_callable_tool(&self) -> bool {
+        for tool_name in self.tool_registry.list() {
+            if self.is_tool_allowed(&tool_name).await {
+                return true;
+            }
+        }
+        false
+    }
+
     #[spec_ai_otel::dataflow_span(
         name = "agent.tool.authorize",
         kind = "internal",

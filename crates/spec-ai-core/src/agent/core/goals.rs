@@ -919,7 +919,13 @@ impl AgentCore {
         // Treat common "what is the project here" style questions
         // as requiring a tool so the agent can inspect the local workspace.
         let has_word = |needle: &str| words.contains(&needle);
-        let has_pair = |a: &str, b: &str| words.windows(2).any(|w| w == [a, b]);
+        // Pairs must sit in one clause: `this: "project management"` is not "this project".
+        let clause_words: Vec<Vec<&str>> = goal_clauses(&normalized).map(goal_words).collect();
+        let has_pair = |a: &str, b: &str| {
+            clause_words
+                .iter()
+                .any(|clause| clause.windows(2).any(|w| w == [a, b]))
+        };
 
         let mentions_local_context = has_pair("this", "directory")
             || has_pair("current", "directory")

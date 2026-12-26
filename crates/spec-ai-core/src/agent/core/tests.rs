@@ -1897,6 +1897,7 @@ fn test_goal_requires_tool_local_context_uses_whole_words() {
         "Where does the word repository come from? Tell me about it",
         "Describe how a project can adhere to semver",
         "What is a report about?",
+        "What is meant by this: \"project management\"?",
     ] {
         assert!(!AgentCore::goal_requires_tool(input), "{input}");
     }
